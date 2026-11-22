@@ -70,6 +70,13 @@ class SettingsActivity : AppCompatActivity() {
             GuardService.applyInvert()
         }
 
+        val switchSensor = findViewById<MaterialSwitch>(R.id.switchSensor)
+        switchSensor.isChecked = prefs.sensorAssist
+        switchSensor.setOnCheckedChangeListener { _, checked ->
+            prefs.sensorAssist = checked
+            GuardService.applyInvert() // 触发窗口重排，传感器随开随关
+        }
+
         findViewById<MaterialButton>(R.id.btnAddApp).setOnClickListener { showAppPicker() }
         findViewById<MaterialButton>(R.id.btnRefreshMode).setOnClickListener {
             GuardService.refreshDetection()

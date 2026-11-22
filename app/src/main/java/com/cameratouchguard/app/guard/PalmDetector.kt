@@ -18,6 +18,7 @@ class PalmDetector(private val prefs: Prefs) {
     fun score(e: MotionEvent, density: Float, viewWidth: Float): Float {
         val n = e.pointerCount
         var contactMax = 0f
+        var contactSum = 0f
         var pressureSum = 0f
         var contactsLarge = 0
         var minX = Float.MAX_VALUE
@@ -28,6 +29,7 @@ class PalmDetector(private val prefs: Prefs) {
             val contact = if (sizeNorm > majorNorm) sizeNorm else majorNorm
             if (contact > contactMax) contactMax = contact
             if (contact >= 0.22f) contactsLarge++
+            contactSum += contact
             pressureSum += e.getPressure(i)
             val x = e.getX(i)
             if (x < minX) minX = x
@@ -43,6 +45,8 @@ class PalmDetector(private val prefs: Prefs) {
         if (n == 2) {
             // 双指且两个触点都很大 => 手掌边缘+手指
             if (contactsLarge == 2) score = maxOf(score, 0.9f)
+            // 双指接触面之和异常大（捏合缩放两指约 0.1~0.3）
+            if (contactSum >= 0.45f) score = maxOf(score, 0.85f)
             // 双指跨度大且至少一个大触点 => 整只手掌平放
             if (spanX >= 0.28f && contactsLarge >= 1) score = maxOf(score, 0.8f)
             // 压强之和异常高（每指上限 1.0）

@@ -51,6 +51,15 @@ class GuardService : Service() {
     private var streamActive = false
     private var prevScore = 0f
     private var lockoutUntil = 0L
+    private var sensorMonitor: PalmSensorMonitor? = null
+
+    /** 传感器恢复（手掌移开）后的延迟退出检查 */
+    private val sensorReleaseCheck = Runnable {
+        if (state == STATE_ENGAGED) {
+            ErrorLog.log("Guard", "传感器恢复且无持续覆盖 => 退出防误触")
+            disengage()
+        }
+    }
 
     private val notifManager get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -101,12 +110,29 @@ class GuardService : Service() {
 
     // ---------------- 状态机 ----------------
 
+    /**
+     * 迟滞复核：过渡界面（多任务/通知栏/桌面瞬间）消失后，重新查询"真实前台"再决定去留。
+     * 修复悬浮窗"触发几次后消失"：此前仅凭最后一条事件盲目拆除，且检测器只在
+     * 前台变化时回调，回不到名单就一直不重挂。
+     */
     private val disarmCheck = Runnable {
-        val pkg = GuardBus.foregroundPkg
-        val inList = pkg != null && pkg in prefs.whitelist
-        if (!inList && state != STATE_IDLE) {
-            ErrorLog.log("Guard", "迟滞期满仍未回名单（前台=$pkg），退出防护")
-            disarmAll()
+        if (state == STATE_IDLE) return@Runnable
+        ErrorLog.log("Guard", "迟滞复核：重新查询真实前台 …")
+        fgManager?.queryForeground { fresh ->
+            val inList = fresh != null && fresh in prefs.whitelist
+            if (!inList && state != STATE_IDLE) {
+                ErrorLog.log("Guard", "迟滞复核：前台=${fresh ?: "null"} 不在名单，退出防护")
+                disarmAll()
+            } else if (inList && state == STATE_IDLE) {
+                // 复核发现其实还在相机里：重新武装（自愈）
+                GuardBus.foregroundPkg = fresh
+                ErrorLog.log("Guard", "迟滞复核：真实前台=$fresh 在名单，重新武装")
+                arm()
+            } else {
+                GuardBus.foregroundPkg = fresh
+                ErrorLog.log("Guard", "迟滞复核：真实前台=$fresh 在名单，保持防护")
+                updateNotification()
+            }
         }
     }
 
@@ -185,6 +211,32 @@ class GuardService : Service() {
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         GuardBus.notifyUi()
+
+        // 传感器辅助判定（距离/光线），即使触摸启发式不达标也能触发
+        if (prefs.sensorAssist) {
+            sensorMonitor?.stop()
+            sensorMonitor = PalmSensorMonitor(this) { covered ->
+                main.post { handleSensorCovered(covered) }
+            }.also { it.start() }
+        }
+    }
+
+    /** 传感器判定入口：覆盖=>触发；移开=>延迟退出（触摸启发式仍并行生效） */
+    private fun handleSensorCovered(covered: Boolean) {
+        when {
+            covered && state == STATE_ARMED &&
+                System.currentTimeMillis() >= lockoutUntil -> {
+                ErrorLog.log("Guard", "传感器判定手掌覆盖 => 触发防误触")
+                engage()
+            }
+
+            !covered && state == STATE_ENGAGED -> {
+                main.removeCallbacks(sensorReleaseCheck)
+                main.postDelayed(sensorReleaseCheck, 600)
+            }
+
+            covered && state == STATE_ENGAGED -> main.removeCallbacks(sensorReleaseCheck)
+        }
     }
 
     /** 反转开关变化后立即重排窗口（仅实例内部使用） */
@@ -208,6 +260,8 @@ class GuardService : Service() {
     }
 
     private fun detachWindows() {
+        sensorMonitor?.stop()
+        sensorMonitor = null
         val manager = wm ?: return
         listOfNotNull(interceptView, islandView).forEach {
             try {

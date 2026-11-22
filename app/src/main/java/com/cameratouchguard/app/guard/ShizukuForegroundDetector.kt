@@ -19,6 +19,19 @@ class ShizukuForegroundDetector : ForegroundDetector {
 
     override fun isAvailable(): Boolean = ShellRunner.probeShizuku()
 
+    override fun pollOnce(): String? {
+        return try {
+            ForegroundParser.parse(
+                ShellRunner.exec(
+                    "dumpsys activity activities | grep -m3 -E \"topResumedActivity|mResumedActivity\";" +
+                        "dumpsys window | grep -m1 \"mCurrentFocus\""
+                )
+            )
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     override fun start(onResult: (String?) -> Unit) {
         callback = onResult
         running = true

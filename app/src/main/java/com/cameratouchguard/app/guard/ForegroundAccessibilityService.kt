@@ -26,6 +26,7 @@ class ForegroundAccessibilityService : AccessibilityService() {
         if (pkg == packageName) return
         // 过滤输入法等系统窗口
         if (pkg.contains("inputmethod", ignoreCase = true)) return
+        GuardBus.a11yLastPkg = pkg
         GuardBus.onA11yForeground(pkg)
     }
 

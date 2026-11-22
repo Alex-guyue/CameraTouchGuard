@@ -16,4 +16,10 @@ interface ForegroundDetector {
 
     /** 停止检测 */
     fun stop()
+
+    /**
+     * 单次同步查询当前前台包名（勿在主线程调用）。
+     * 用于迟滞期复核：过渡界面消失后确认真实前台，避免悬浮窗被误拆。
+     */
+    fun pollOnce(): String? = null
 }

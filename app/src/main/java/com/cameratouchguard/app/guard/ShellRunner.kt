@@ -84,7 +84,9 @@ object ShellRunner {
         val latch = CountDownLatch(1)
         val args = Shizuku.UserServiceArgs(
             ComponentName("com.cameratouchguard.app", "com.cameratouchguard.app.service.ShellService")
-        ).version(1)
+        )
+            .processNameSuffix("cameratouchguard_shell") // Shizuku 要求必填，缺失会 NPE
+            .version(1)
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 synchronized(lock) {

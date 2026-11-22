@@ -35,6 +35,25 @@ class UsageStatsForegroundDetector(private val context: Context) : ForegroundDet
         }
     }
 
+    override fun pollOnce(): String? {
+        return try {
+            val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val end = System.currentTimeMillis()
+            val events = usm.queryEvents(end - 15000, end)
+            var last: String? = null
+            val e = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(e)
+                if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                    last = e.packageName
+                }
+            }
+            last
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     override fun start(onResult: (String?) -> Unit) {
         callback = onResult
         running = true

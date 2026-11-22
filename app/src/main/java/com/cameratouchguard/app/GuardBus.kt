@@ -20,6 +20,10 @@ object GuardBus {
     @Volatile
     var a11yService: ForegroundAccessibilityService? = null
 
+    /** 无障碍服务最近一次上报的窗口包名（迟滞复核用） */
+    @Volatile
+    var a11yLastPkg: String? = null
+
     /** 无障碍服务上报的前台包名监听（由 AccessibilityForegroundDetector 注册） */
     private var a11yListener: ((String) -> Unit)? = null
 

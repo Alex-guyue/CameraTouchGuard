@@ -32,6 +32,9 @@ class AccessibilityForegroundDetector(
         }
     }
 
+    /** 无障碍模式复核：取服务最近上报的窗口包名 */
+    override fun pollOnce(): String? = GuardBus.a11yLastPkg
+
     override fun start(onResult: (String?) -> Unit) {
         callback = onResult
         GuardBus.setA11yListener { pkg ->

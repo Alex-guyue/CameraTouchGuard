@@ -41,6 +41,11 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_PREF_MODE, "auto") ?: "auto"
         set(v) = sp.edit().putString(KEY_PREF_MODE, v).apply()
 
+    /** 传感器辅助判定（距离/光线）：覆盖即触发，不依赖触摸启发式 */
+    var sensorAssist: Boolean
+        get() = sp.getBoolean(KEY_SENSOR_ASSIST, true)
+        set(v) = sp.edit().putBoolean(KEY_SENSOR_ASSIST, v).apply()
+
     /** 防误触应用白名单（默认含魅族相机） */
     val whitelist: MutableSet<String>
         get() = sp.getStringSet(KEY_WHITELIST, DEFAULT_WHITELIST)?.toMutableSet()
@@ -57,6 +62,7 @@ class Prefs(context: Context) {
         private const val KEY_STRIP_H = "strip_height_dp"
         private const val KEY_INVERTED = "inverted"
         private const val KEY_PREF_MODE = "preferred_mode"
+        private const val KEY_SENSOR_ASSIST = "sensor_assist"
         private const val KEY_WHITELIST = "whitelist"
 
         /** 默认名单：魅族相机 */

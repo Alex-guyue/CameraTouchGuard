@@ -41,6 +41,20 @@ class ForegroundManager(
         if (started) pick()
     }
 
+    /** 单次复核当前前台（后台线程执行，主线程回调），用于迟滞期确认真实前台 */
+    fun queryForeground(onResult: (String?) -> Unit) {
+        val d = current ?: run { onResult(null); return }
+        Thread {
+            val pkg = try {
+                d.pollOnce()
+            } catch (t: Throwable) {
+                ErrorLog.err("FG", "复核查询异常", t)
+                null
+            }
+            main.post { onResult(pkg) }
+        }.start()
+    }
+
     fun stop() {
         started = false
         current?.stop()

@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 图标色底：取自图标主体（手机屏幕深靛蓝）；
+         Android 13+ 启动器开启"主题图标"时，monochrome 层会按壁纸自动取色 -->
     <color name="ic_launcher_background">#E8DEF8</color>
     <color name="brand_primary">#6750A4</color>
     <color name="island_base">#202124</color>
