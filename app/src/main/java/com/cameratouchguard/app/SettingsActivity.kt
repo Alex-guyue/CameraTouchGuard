@@ -19,6 +19,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.cameratouchguard.app.guard.GuardService
@@ -124,13 +125,13 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 查看运行日志（等宽字体 + 复制） */
     private fun showLogsDialog() {
-        val text = ErrorLog.dump().ifBlank { getString(R.string.logs_empty) }
+        val logText = ErrorLog.dump().ifBlank { getString(R.string.logs_empty) }
         val tv = TextView(this).apply {
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
             setPadding(36, 24, 36, 24)
-            textIsSelectable = true
-            text = text
+            setTextIsSelectable(true)
+            setText(logText)
         }
         val scroll = android.widget.ScrollView(this).apply { addView(tv) }
         MaterialAlertDialogBuilder(this)
@@ -139,9 +140,7 @@ class SettingsActivity : AppCompatActivity() {
             .setPositiveButton("关闭", null)
             .setNeutralButton("复制全部") { _, _ ->
                 val cm = getSystemService(android.content.ClipboardManager::class.java)
-                cm.setPrimaryClip(
-                    android.content.ClipData.newPlainText("guard_log", text)
-                )
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("guard_log", logText))
                 Toast.makeText(this, R.string.logs_copied, Toast.LENGTH_SHORT).show()
             }
             .show()
