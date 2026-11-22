@@ -1,0 +1,53 @@
+package com.cameratouchguard.app
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * 全局配置存取（SharedPreferences）。
+ */
+class Prefs(context: Context) {
+
+    private val sp: SharedPreferences =
+        context.getSharedPreferences("guard_prefs", Context.MODE_PRIVATE)
+
+    /** 防误触总开关（与主界面 Switch 同步） */
+    var guardEnabled: Boolean
+        get() = sp.getBoolean(KEY_ENABLED, false)
+        set(v) = sp.edit().putBoolean(KEY_ENABLED, v).apply()
+
+    /** 手掌判定阈值：触点评分 >= 该值判定为手掌 */
+    var sensitivity: Float
+        get() = sp.getFloat(KEY_SENSITIVITY, 0.22f)
+        set(v) = sp.edit().putFloat(KEY_SENSITIVITY, v).apply()
+
+    /** 灵动岛面板顶部实色区域不透明度 0.30~0.95 */
+    var opacity: Float
+        get() = sp.getFloat(KEY_OPACITY, 0.72f)
+        set(v) = sp.edit().putFloat(KEY_OPACITY, v).apply()
+
+    /** 顶部传感条高度（dp） */
+    var stripHeightDp: Int
+        get() = sp.getInt(KEY_STRIP_H, 48)
+        set(v) = sp.edit().putInt(KEY_STRIP_H, v).apply()
+
+    /** 防误触应用白名单（默认含魅族相机） */
+    val whitelist: MutableSet<String>
+        get() = sp.getStringSet(KEY_WHITELIST, DEFAULT_WHITELIST)?.toMutableSet()
+            ?: DEFAULT_WHITELIST.toMutableSet()
+
+    fun saveWhitelist(set: Set<String>) {
+        sp.edit().putStringSet(KEY_WHITELIST, set).apply()
+    }
+
+    companion object {
+        private const val KEY_ENABLED = "guard_enabled"
+        private const val KEY_SENSITIVITY = "sensitivity"
+        private const val KEY_OPACITY = "opacity"
+        private const val KEY_STRIP_H = "strip_height_dp"
+        private const val KEY_WHITELIST = "whitelist"
+
+        /** 默认名单：魅族相机 */
+        val DEFAULT_WHITELIST: Set<String> = setOf("com.meizu.media.camera")
+    }
+}
