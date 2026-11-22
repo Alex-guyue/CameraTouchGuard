@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import com.cameratouchguard.app.ErrorLog
 import com.cameratouchguard.app.service.IShellService
 import com.topjohnwu.superuser.Shell
 import rikka.shizuku.Shizuku
@@ -32,8 +33,11 @@ object ShellRunner {
     fun probeRoot(): Boolean {
         return try {
             Shell.getShell()
-            Shell.isAppGrantedRoot() == true
+            val ok = Shell.isAppGrantedRoot() == true
+            ErrorLog.log("Shell", "probeRoot=$ok")
+            ok
         } catch (t: Throwable) {
+            ErrorLog.err("Shell", "probeRoot 异常", t)
             false
         }
     }
@@ -41,11 +45,35 @@ object ShellRunner {
     /** 是否具备 Shizuku 通道（binder 存活、已授权且 UserService 可用） */
     fun probeShizuku(): Boolean {
         return try {
-            Shizuku.pingBinder() &&
-                Shizuku.checkSelfPermission() ==
-                PackageManager.PERMISSION_GRANTED &&
-                ensureRemote()
+            if (!Shizuku.pingBinder()) {
+                ErrorLog.log("Shell", "probeShizuku: binder 不可用")
+                return false
+            }
+            val granted = Shizuku.checkSelfPermission() ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ErrorLog.log("Shell", "probeShizuku: 已授权判定=否")
+                return false
+            }
+            if (!ensureRemote()) {
+                ErrorLog.err("Shell", "probeShizuku: UserService 绑定失败")
+                return false
+            }
+            val echo = try {
+                remote?.exec("echo __probe__")?.trim()
+            } catch (t: Throwable) {
+                ErrorLog.err("Shell", "probeShizuku: 远程调用异常", t)
+                null
+            }
+            if (echo == "__probe__") {
+                ErrorLog.log("Shell", "probeShizuku: 通道就绪")
+                true
+            } else {
+                ErrorLog.err("Shell", "probeShizuku: 远程回声异常 echo=$echo")
+                false
+            }
         } catch (t: Throwable) {
+            ErrorLog.err("Shell", "probeShizuku 异常", t)
             false
         }
     }
@@ -62,6 +90,7 @@ object ShellRunner {
                 synchronized(lock) {
                     remote = IShellService.Stub.asInterface(binder)
                 }
+                ErrorLog.log("Shell", "UserService 已连接")
                 latch.countDown()
             }
 
@@ -69,14 +98,29 @@ object ShellRunner {
                 synchronized(lock) {
                     remote = null
                 }
+                ErrorLog.log("Shell", "UserService 断开")
             }
         }
         Shizuku.bindUserService(args, conn)
         val ok = latch.await(6, TimeUnit.SECONDS) && synchronized(lock) { remote != null }
         if (!ok) {
+            ErrorLog.err("Shell", "UserService 绑定超时(6s)，请确认 Shizuku 服务端为较新版本")
             try { Shizuku.unbindUserService(args, conn, true) } catch (_: Throwable) {}
         }
         return ok
+    }
+
+    /** 服务启动时后台预绑定，加速首次切换与探测 */
+    fun preBind() {
+        try {
+            if (Shizuku.pingBinder() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            ) {
+                ensureRemote()
+            }
+        } catch (t: Throwable) {
+            ErrorLog.err("Shell", "preBind 异常", t)
+        }
     }
 
     /**
@@ -96,6 +140,7 @@ object ShellRunner {
                 Channel.NONE -> ""
             }
         } catch (t: Throwable) {
+            ErrorLog.err("Shell", "exec 失败 channel=$channel cmd=${cmd.take(80)}", t)
             ""
         }
     }

@@ -31,6 +31,16 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_STRIP_H, 48)
         set(v) = sp.edit().putInt(KEY_STRIP_H, v).apply()
 
+    /** 上下反转：开启后屏蔽下半屏，灵动岛显示在底部 */
+    var inverted: Boolean
+        get() = sp.getBoolean(KEY_INVERTED, false)
+        set(v) = sp.edit().putBoolean(KEY_INVERTED, v).apply()
+
+    /** 首选检测模式：auto / Root / Shizuku / 无障碍 / 普通模式 */
+    var preferredMode: String
+        get() = sp.getString(KEY_PREF_MODE, "auto") ?: "auto"
+        set(v) = sp.edit().putString(KEY_PREF_MODE, v).apply()
+
     /** 防误触应用白名单（默认含魅族相机） */
     val whitelist: MutableSet<String>
         get() = sp.getStringSet(KEY_WHITELIST, DEFAULT_WHITELIST)?.toMutableSet()
@@ -45,6 +55,8 @@ class Prefs(context: Context) {
         private const val KEY_SENSITIVITY = "sensitivity"
         private const val KEY_OPACITY = "opacity"
         private const val KEY_STRIP_H = "strip_height_dp"
+        private const val KEY_INVERTED = "inverted"
+        private const val KEY_PREF_MODE = "preferred_mode"
         private const val KEY_WHITELIST = "whitelist"
 
         /** 默认名单：魅族相机 */

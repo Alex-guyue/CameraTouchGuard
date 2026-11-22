@@ -3,7 +3,9 @@ package com.cameratouchguard.app.guard
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.cameratouchguard.app.ErrorLog
 import com.cameratouchguard.app.GuardBus
+import com.cameratouchguard.app.Prefs
 
 /**
  * 前台检测策略管理器：
@@ -47,23 +49,50 @@ class ForegroundManager(
         GuardBus.modeName = "已停止"
     }
 
+    private fun buildChain(): List<ForegroundDetector> = listOf<ForegroundDetector>(
+        RootForegroundDetector(),
+        ShizukuForegroundDetector(),
+        a11yDetector,
+        UsageStatsForegroundDetector(context)
+    )
+
     private fun pick() {
         Thread {
-            val candidates = listOf<ForegroundDetector>(
-                RootForegroundDetector(),
-                ShizukuForegroundDetector(),
-                a11yDetector,
-                UsageStatsForegroundDetector(context)
-            )
+            val chain = buildChain()
+            val pref = Prefs(context).preferredMode
+            // 首选模式优先探测；不可用再回退自动链
+            var candidates = if (pref != "auto") {
+                val first = chain.filter { it.modeName == pref }
+                if (first.isNotEmpty()) first else chain
+            } else chain
             var chosen: ForegroundDetector? = null
             for (c in candidates) {
                 try {
-                    if (c.isAvailable()) {
+                    ErrorLog.log("FG", "探测 ${c.modeName} …")
+                    val ok = c.isAvailable()
+                    ErrorLog.log("FG", "探测 ${c.modeName} => $ok")
+                    if (ok) {
                         chosen = c
                         break
                     }
                 } catch (t: Throwable) {
-                    // 探测失败则尝试下一级
+                    ErrorLog.err("FG", "探测 ${c.modeName} 异常", t)
+                }
+            }
+            if (chosen == null && pref != "auto") {
+                ErrorLog.log("FG", "首选模式 $pref 不可用，回退自动链")
+                candidates = chain
+                for (c in candidates) {
+                    try {
+                        val ok = c.isAvailable()
+                        ErrorLog.log("FG", "回退探测 ${c.modeName} => $ok")
+                        if (ok) {
+                            chosen = c
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        ErrorLog.err("FG", "回退探测 ${c.modeName} 异常", t)
+                    }
                 }
             }
             main.post {
@@ -79,6 +108,7 @@ class ForegroundManager(
                 } else {
                     current = d
                     GuardBus.modeName = d.modeName
+                    ErrorLog.log("FG", "选定模式=${d.modeName}")
                     onModeChanged(d.modeName)
                     GuardBus.notifyUi()
                     d.start { pkg ->

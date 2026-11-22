@@ -62,6 +62,14 @@ class DynamicIslandView(context: Context) : View(context) {
     /** 面板顶部实色区不透明度（设置页可调 0.30~0.95） */
     private var opacity = 0.72f
 
+    /** 上下反转：胶囊/面板锚定到视图底部（屏蔽下半屏时使用） */
+    private var bottomAnchored = false
+
+    fun setBottomAnchored(b: Boolean) {
+        bottomAnchored = b
+        invalidate()
+    }
+
     private var dp = 1f
 
     init {
@@ -126,6 +134,9 @@ class DynamicIslandView(context: Context) : View(context) {
         expandAnim?.cancel()
     }
 
+    /** 垂直镜像坐标：bottomAnchored 时把绘制位置翻转到视图底部 */
+    private fun fy(y: Float, h: Float): Float = if (bottomAnchored) h - y else y
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -145,11 +156,13 @@ class DynamicIslandView(context: Context) : View(context) {
 
         val left = (w - curW) / 2f
         val bottom = curTop + curH
-        rect.set(left, curTop, left + curW, bottom)
+        val mapTop = fy(curTop, h)
+        val mapBottom = fy(bottom, h)
+        rect.set(left, minOf(mapTop, mapBottom), left + curW, maxOf(mapTop, mapBottom))
 
-        // 渐变：顶部实色 -> 中部略淡 -> 底部全透明
+        // 渐变：靠屏幕边缘一端实色 -> 向屏幕中央渐变到全透明
         panelPaint.shader = LinearGradient(
-            0f, curTop, 0f, bottom,
+            0f, mapTop, 0f, mapBottom,
             intArrayOf(
                 applyAlpha(baseColor, opacity),
                 applyAlpha(baseColor, opacity * 0.72f),
@@ -160,7 +173,14 @@ class DynamicIslandView(context: Context) : View(context) {
         )
 
         val path = Path().apply {
-            addRoundRect(rect, floatArrayOf(topR, topR, topR, topR, bottomR, bottomR, bottomR, bottomR), Path.Direction.CW)
+            // 反转时圆角端对调：小圆角(胶囊端)朝屏幕边缘，大圆角(淡出端)朝中央
+            val edgeR = if (bottomAnchored) bottomR else topR
+            val fadeR = if (bottomAnchored) topR else bottomR
+            addRoundRect(
+                rect,
+                floatArrayOf(edgeR, edgeR, edgeR, edgeR, fadeR, fadeR, fadeR, fadeR),
+                Path.Direction.CW
+            )
         }
         val bodyAlpha = if (p < 0.02f) breath else 1f
         panelPaint.alpha = (255f * bodyAlpha).toInt()
@@ -172,16 +192,16 @@ class DynamicIslandView(context: Context) : View(context) {
             val textW = pillTextPaint.measureText(pillText)
             val dotX = (w - textW) / 2f - 10f * dp
             canvas.saveLayerAlpha(rect, (255f * bodyAlpha).toInt())
-            canvas.drawCircle(dotX, cy, 3.5f * dp, dotPaint)
-            canvas.drawText(pillText, w / 2f + 6f * dp, cy + 4.5f * dp, pillTextPaint)
+            canvas.drawCircle(dotX, fy(cy, h), 3.5f * dp, dotPaint)
+            canvas.drawText(pillText, w / 2f + 6f * dp, fy(cy + 4.5f * dp, h), pillTextPaint)
             canvas.restore()
         } else {
             // 展开内容：标题 + 副标题（随展开进度淡入）
             val a = ((p - 0.6f) / 0.4f).coerceIn(0f, 1f)
             canvas.saveLayerAlpha(rect, (255f * a).toInt())
             val cx = w / 2f
-            canvas.drawText(expandedTitle, cx, curTop + 42f * dp, titlePaint)
-            canvas.drawText(expandedSub, cx, curTop + 64f * dp, subPaint)
+            canvas.drawText(expandedTitle, cx, fy(curTop + 42f * dp, h), titlePaint)
+            canvas.drawText(expandedSub, cx, fy(curTop + 64f * dp, h), subPaint)
             canvas.restore()
         }
     }

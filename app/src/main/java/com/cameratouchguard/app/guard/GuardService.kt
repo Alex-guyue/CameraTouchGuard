@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import com.cameratouchguard.app.ErrorLog
 import com.cameratouchguard.app.MainActivity
 import com.cameratouchguard.app.Prefs
 import com.cameratouchguard.app.GuardBus
@@ -23,11 +24,11 @@ import com.cameratouchguard.app.overlay.DynamicIslandView
 
 /**
  * 核心守护服务：
- *  1. 前台应用检测（策略链 Root -> Shizuku -> 无障碍 -> 普通模式）
- *  2. 前台在白名单中 => “武装”：添加顶部传感条 + 上半屏拦截窗 + 灵动岛提示
- *  3. 传感条捕获触摸：手掌（面积/多指评分达阈值）=> 展开灵动岛并拦截上半屏触摸
- *  4. 未触发时手指操作通过手势回放透传给下层应用
- *  5. 手掌离开/面积瞬间变小 => 取消防误触并播放退出动画
+ *  1. 前台应用检测（首选模式 -> 自动链 Root/Shizuku/无障碍/普通）
+ *  2. 前台在白名单中 => "武装"：整个半屏拦截窗（可触摸，负责手掌判定+手势透传）+ 灵动岛提示
+ *  3. 触发热区 = 整个半屏：手掌（多指/大面积/压强和/跨度评分达阈值）=> 展开灵动岛并拦截
+ *  4. 普通手指操作通过手势回放透传给下层应用
+ *  5. 前台短暂切换到多任务/通知栏等过渡界面时带迟滞，不立即退出
  */
 class GuardService : Service() {
 
@@ -40,20 +41,15 @@ class GuardService : Service() {
     private var windowContext: Context? = null
     private var density = 3f
     private var halfHeightPx = 0
-    private var stripHeightPx = 0
 
-    private var interceptView: View? = null
-    private var stripView: View? = null
+    private var interceptView: InterceptView? = null
     private var islandView: DynamicIslandView? = null
     private var lpIntercept: WindowManager.LayoutParams? = null
-    private var lpStrip: WindowManager.LayoutParams? = null
     private var lpIsland: WindowManager.LayoutParams? = null
 
     private var state = STATE_IDLE
-    private var stripStreamActive = false
-    private var interceptStreamActive = false
-    private var prevStripScore = 0f
-    private var prevInterceptScore = 0f
+    private var streamActive = false
+    private var prevScore = 0f
     private var lockoutUntil = 0L
 
     private val notifManager get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -67,6 +63,7 @@ class GuardService : Service() {
         createChannel()
         GuardBus.serviceRunning = true
         instance = this
+        ErrorLog.log("Guard", "服务创建")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -90,6 +87,10 @@ class GuardService : Service() {
     private fun ensureStarted() {
         if (fgManager == null) {
             ShellRunner.channel = ShellRunner.Channel.NONE
+            // 后台预绑定 Shizuku UserService，加速模式切换
+            Thread {
+                ShellRunner.preBind()
+            }.start()
             fgManager = ForegroundManager(
                 this,
                 onForeground = { pkg -> main.post { handleForeground(pkg) } },
@@ -100,12 +101,31 @@ class GuardService : Service() {
 
     // ---------------- 状态机 ----------------
 
+    private val disarmCheck = Runnable {
+        val pkg = GuardBus.foregroundPkg
+        val inList = pkg != null && pkg in prefs.whitelist
+        if (!inList && state != STATE_IDLE) {
+            ErrorLog.log("Guard", "迟滞期满仍未回名单（前台=$pkg），退出防护")
+            disarmAll()
+        }
+    }
+
     private fun handleForeground(pkg: String?) {
         GuardBus.foregroundPkg = pkg
         val inList = pkg != null && pkg in prefs.whitelist
+        main.removeCallbacks(disarmCheck)
         when {
-            inList && state == STATE_IDLE -> arm()
-            !inList && state != STATE_IDLE -> disarmAll()
+            inList && state == STATE_IDLE -> {
+                ErrorLog.log("Guard", "前台在名单($pkg) => 武装")
+                arm()
+            }
+            inList && state != STATE_IDLE -> {
+                // 已武装：保持常驻，不重复添加窗口（防闪烁）
+            }
+            !inList && state != STATE_IDLE -> {
+                // 迟滞：多任务/通知栏/桌面等过渡界面不立即退出
+                main.postDelayed(disarmCheck, HYST_MS)
+            }
         }
         updateNotification()
         GuardBus.notifyUi()
@@ -117,6 +137,7 @@ class GuardService : Service() {
             "Shizuku" -> ShellRunner.Channel.SHIZUKU
             else -> ShellRunner.Channel.NONE
         }
+        ErrorLog.log("Guard", "检测模式 => $mode (shell通道=${ShellRunner.channel})")
         updateNotification()
         GuardBus.notifyUi()
     }
@@ -125,25 +146,40 @@ class GuardService : Service() {
         val manager = wm ?: return
         if (interceptView != null) return
 
-        halfHeightPx = manager.currentWindowMetrics.bounds.height() / 2
-        stripHeightPx = (prefs.stripHeightDp * density).toInt().coerceIn(24, 400)
+        val screenH = try {
+            manager.currentWindowMetrics.bounds.height()
+        } catch (t: Throwable) {
+            resources.displayMetrics.heightPixels
+        }
+        halfHeightPx = screenH / 2
+        val topY = if (prefs.inverted) screenH - halfHeightPx else 0
+        ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
-        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
-        val lpS = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, stripHeightPx, touchable = true)
+        // 整个半屏都是可触摸热区（手掌判定 + 手指透传都在这里发生）
+        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
+        lpI.y = topY
         val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+        lpW.y = topY
 
         interceptView = InterceptView(this).also {
             lpIntercept = lpI
-            manager.addView(it, lpI)
-        }
-        stripView = StripView(this).also {
-            lpStrip = lpS
-            manager.addView(it, lpS)
+            try {
+                manager.addView(it, lpI)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "添加拦截窗失败", t)
+                interceptView = null
+                return
+            }
         }
         islandView = DynamicIslandView(this).also { iv ->
             iv.setOpacity(prefs.opacity)
+            iv.setBottomAnchored(prefs.inverted)
             lpIsland = lpW
-            manager.addView(iv, lpW)
+            try {
+                manager.addView(iv, lpW)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "添加灵动岛失败", t)
+            }
             iv.onShownAsPill()
         }
         state = STATE_ARMED
@@ -151,28 +187,38 @@ class GuardService : Service() {
         GuardBus.notifyUi()
     }
 
+    /** 反转开关变化后立即重排窗口（仅实例内部使用） */
+    private fun applyInvertNow() {
+        main.post {
+            val pkg = GuardBus.foregroundPkg
+            if (state != STATE_IDLE && pkg != null && pkg in prefs.whitelist) {
+                ErrorLog.log("Guard", "应用反转设置: 重排窗口")
+                detachWindows()
+                arm()
+            }
+        }
+    }
+
     private fun disarmAll() {
         detachWindows()
         state = STATE_IDLE
-        stripStreamActive = false
-        interceptStreamActive = false
+        streamActive = false
         GuardBus.guardState = GuardBus.STATE_IDLE
         GuardBus.notifyUi()
     }
 
     private fun detachWindows() {
         val manager = wm ?: return
-        listOfNotNull(interceptView, stripView, islandView).forEach {
+        listOfNotNull(interceptView, islandView).forEach {
             try {
                 manager.removeView(it)
             } catch (t: Throwable) {
+                ErrorLog.err("Guard", "移除窗口失败", t)
             }
         }
         interceptView = null
-        stripView = null
         islandView = null
         lpIntercept = null
-        lpStrip = null
         lpIsland = null
     }
 
@@ -181,15 +227,10 @@ class GuardService : Service() {
         if (state != STATE_ARMED) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
-        stripView?.let { strip ->
-            (strip as StripView).cancelReplay()
-        }
-        lpIntercept?.let { lp ->
-            lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            wm?.updateViewLayout(interceptView, lp)
-        }
+        interceptView?.cancelReplay()
         islandView?.setOpacity(prefs.opacity)
         islandView?.expand()
+        ErrorLog.log("Guard", "防误触生效（手掌覆盖，屏蔽半屏）")
         updateNotification()
         GuardBus.notifyUi()
     }
@@ -199,15 +240,9 @@ class GuardService : Service() {
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
-        lpIntercept?.let { lp ->
-            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            interceptView?.let { wm?.updateViewLayout(it, lp) }
-        }
         islandView?.collapse()
-        stripStreamActive = false
-        interceptStreamActive = false
-        prevStripScore = 0f
-        prevInterceptScore = 0f
+        streamActive = false
+        prevScore = 0f
         lockoutUntil = System.currentTimeMillis() + LOCKOUT_MS
         updateNotification()
         GuardBus.notifyUi()
@@ -215,53 +250,48 @@ class GuardService : Service() {
 
     // ---------------- 触摸事件入口 ----------------
 
-    fun onTouch(e: MotionEvent, fromStrip: Boolean) {
-        val sc = detector.score(e, density)
+    fun onTouch(e: MotionEvent) {
         val action = e.actionMasked
-        val now = System.currentTimeMillis()
-
-        if (fromStrip) {
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                stripStreamActive = true
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                stripStreamActive = false
-            }
-        } else {
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-                interceptStreamActive = true
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                interceptStreamActive = false
-            }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            streamActive = true
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            streamActive = false
         }
+
+        val sc = detector.score(e, density, (interceptView?.width ?: 0).toFloat())
+        val now = System.currentTimeMillis()
 
         when (state) {
             STATE_ARMED -> {
-                if (fromStrip && action == MotionEvent.ACTION_DOWN) {
-                    (stripView as? StripView)?.beginGesture(e)
+                if (action == MotionEvent.ACTION_DOWN) {
+                    interceptView?.beginGesture(e)
                 }
-                if (fromStrip && sc >= prefs.sensitivity && now >= lockoutUntil) {
+                if (sc >= prefs.sensitivity && now >= lockoutUntil) {
+                    ErrorLog.log(
+                        "Guard",
+                        "手掌判定命中 sc=${String.format(java.util.Locale.US, "%.2f", sc)} " +
+                            "pts=${e.pointerCount} 阈值=${prefs.sensitivity}"
+                    )
                     engage()
                     return
                 }
             }
             STATE_ENGAGED -> {
-                val prev = if (fromStrip) prevStripScore else prevInterceptScore
-                // 面积瞬间变小 => 立即取消（带退出动画）
-                val collapsed = detector.collapsed(prev, sc)
-                val allUp = !stripStreamActive && !interceptStreamActive
-                if (collapsed || allUp) {
+                // 面积瞬间变小或全部抬起 => 立即取消（带退出动画）
+                val collapsed = detector.collapsed(prevScore, sc)
+                if (collapsed || !streamActive) {
                     disengage()
                     return
                 }
             }
             else -> Unit
         }
-        if (fromStrip) prevStripScore = sc else prevInterceptScore = sc
+        prevScore = sc
     }
 
     // ---------------- 视图 ----------------
 
-    private inner class StripView(ctx: Context) : View(ctx) {
+    private inner class InterceptView(ctx: Context) : View(ctx) {
         private var downX = 0f
         private var downY = 0f
         private var lastX = 0f
@@ -270,10 +300,10 @@ class GuardService : Service() {
         private var tracking = false
 
         fun beginGesture(e: MotionEvent) {
-            downX = e.x
-            downY = e.y
-            lastX = e.x
-            lastY = e.y
+            downX = e.rawX
+            downY = e.rawY
+            lastX = downX
+            lastY = downY
             downAt = System.currentTimeMillis()
             tracking = true
         }
@@ -285,10 +315,10 @@ class GuardService : Service() {
         override fun onTouchEvent(e: MotionEvent): Boolean {
             val action = e.actionMasked
             if (tracking && action == MotionEvent.ACTION_MOVE) {
-                lastX = e.x
-                lastY = e.y
+                lastX = e.rawX
+                lastY = e.rawY
             }
-            onTouch(e, fromStrip = true)
+            onTouch(e)
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 if (action == MotionEvent.ACTION_UP && tracking && state == STATE_ARMED) {
                     maybeReplay()
@@ -298,7 +328,7 @@ class GuardService : Service() {
             return true
         }
 
-        /** 手指操作透传：点按/滑动回放 */
+        /** 手指操作透传：点按/滑动回放（raw 坐标为屏幕绝对坐标，兼容上下反转） */
         private fun maybeReplay() {
             val dt = System.currentTimeMillis() - downAt
             val dist = kotlin.math.hypot(
@@ -327,13 +357,6 @@ class GuardService : Service() {
                     }
                 }
             }
-        }
-    }
-
-    private inner class InterceptView(ctx: Context) : View(ctx) {
-        override fun onTouchEvent(e: MotionEvent): Boolean {
-            onTouch(e, fromStrip = false)
-            return true
         }
     }
 
@@ -432,6 +455,7 @@ class GuardService : Service() {
         private const val CHANNEL_ID = "guard_channel"
         private const val NOTIF_ID = 1
         private const val LOCKOUT_MS = 350L
+        private const val HYST_MS = 1800L
 
         const val STATE_IDLE = 0
         const val STATE_ARMED = 1
@@ -442,6 +466,10 @@ class GuardService : Service() {
 
         fun refreshDetection() {
             instance?.fgManager?.refresh()
+        }
+
+        fun applyInvert() {
+            instance?.applyInvertNow()
         }
     }
 }

@@ -62,4 +62,16 @@
     <string name="mode_a11y">无障碍</string>
     <string name="mode_usage">普通模式</string>
     <string name="mode_none_short">无可用模式</string>
+
+    <!-- 新增：反转 / 首选模式 / 日志 -->
+    <string name="invert_title">上下反转</string>
+    <string name="invert_desc">开启后防误触区域变为下半屏，灵动岛提示显示在屏幕底部</string>
+    <string name="mode_btn_pref">选择首选检测模式</string>
+    <string name="mode_pick_title">首选检测模式</string>
+    <string name="sec_logs">运行日志</string>
+    <string name="logs_desc">记录模式切换、手掌判定与异常信息，便于排查问题（可直接复制发给我）</string>
+    <string name="logs_btn_view">查看日志</string>
+    <string name="logs_btn_clear">清空日志</string>
+    <string name="logs_empty">暂无日志</string>
+    <string name="logs_copied">日志已复制</string>
 </resources>

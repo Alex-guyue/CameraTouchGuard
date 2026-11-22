@@ -19,6 +19,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.cameratouchguard.app.guard.GuardService
 
@@ -42,15 +43,12 @@ class SettingsActivity : AppCompatActivity() {
 
         val tvSensitivity = findViewById<TextView>(R.id.tvSensitivity)
         val tvOpacity = findViewById<TextView>(R.id.tvOpacity)
-        val tvStrip = findViewById<TextView>(R.id.tvStrip)
 
         val sliderSensitivity = findViewById<Slider>(R.id.sliderSensitivity)
         val sliderOpacity = findViewById<Slider>(R.id.sliderOpacity)
-        val sliderStrip = findViewById<Slider>(R.id.sliderStrip)
 
         sliderSensitivity.value = prefs.sensitivity
         sliderOpacity.value = prefs.opacity
-        sliderStrip.value = prefs.stripHeightDp.toFloat()
 
         sliderSensitivity.addOnChangeListener { _, v, fromUser ->
             prefs.sensitivity = v
@@ -60,19 +58,27 @@ class SettingsActivity : AppCompatActivity() {
             prefs.opacity = v
             tvOpacity.text = currentOpacityText(v)
         }
-        sliderStrip.addOnChangeListener { _, v, _ ->
-            prefs.stripHeightDp = v.toInt()
-            tvStrip.text = currentStripText(v.toInt())
-        }
 
         tvSensitivity.text = currentSensitivityText(prefs.sensitivity)
         tvOpacity.text = currentOpacityText(prefs.opacity)
-        tvStrip.text = currentStripText(prefs.stripHeightDp)
+
+        val switchInvert = findViewById<MaterialSwitch>(R.id.switchInvert)
+        switchInvert.isChecked = prefs.inverted
+        switchInvert.setOnCheckedChangeListener { _, checked ->
+            prefs.inverted = checked
+            GuardService.applyInvert()
+        }
 
         findViewById<MaterialButton>(R.id.btnAddApp).setOnClickListener { showAppPicker() }
         findViewById<MaterialButton>(R.id.btnRefreshMode).setOnClickListener {
             GuardService.refreshDetection()
             Toast.makeText(this, "已重新检测", Toast.LENGTH_SHORT).show()
+        }
+        findViewById<MaterialButton>(R.id.btnPrefMode).setOnClickListener { showModePicker() }
+        findViewById<MaterialButton>(R.id.btnViewLogs).setOnClickListener { showLogsDialog() }
+        findViewById<MaterialButton>(R.id.btnClearLogs).setOnClickListener {
+            ErrorLog.clear()
+            Toast.makeText(this, "日志已清空", Toast.LENGTH_SHORT).show()
         }
 
         rebuildWhitelistChips()
@@ -99,8 +105,47 @@ class SettingsActivity : AppCompatActivity() {
     private fun currentOpacityText(v: Float): String =
         getString(R.string.opacity_desc) + "\n当前浓度：" + (v * 100).toInt() + "%"
 
-    private fun currentStripText(dp: Int): String =
-        getString(R.string.strip_height_desc) + "\n当前高度：" + dp + "dp"
+    /** 首选检测模式：auto / Root / Shizuku / 无障碍 / 普通模式 */
+    private fun showModePicker() {
+        val names = arrayOf("自动（按优先级）", "Root", "Shizuku", "无障碍", "普通模式")
+        val values = arrayOf("auto", "Root", "Shizuku", "无障碍", "普通模式")
+        val cur = values.indexOf(prefs.preferredMode).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.mode_pick_title))
+            .setSingleChoiceItems(names, cur) { d, which ->
+                prefs.preferredMode = values[which]
+                d.dismiss()
+                GuardService.refreshDetection()
+                Toast.makeText(this, "首选模式：${names[which]}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 查看运行日志（等宽字体 + 复制） */
+    private fun showLogsDialog() {
+        val text = ErrorLog.dump().ifBlank { getString(R.string.logs_empty) }
+        val tv = TextView(this).apply {
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(36, 24, 36, 24)
+            textIsSelectable = true
+            text = text
+        }
+        val scroll = android.widget.ScrollView(this).apply { addView(tv) }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.sec_logs))
+            .setView(scroll)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("复制全部") { _, _ ->
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText("guard_log", text)
+                )
+                Toast.makeText(this, R.string.logs_copied, Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
 
     private fun rebuildWhitelistChips() {
         chipGroupWhitelist.removeAllViews()
