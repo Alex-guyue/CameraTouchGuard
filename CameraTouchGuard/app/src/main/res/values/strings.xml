@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">相机防误触</string>
+
+    <!-- 主界面 -->
+    <string name="main_subtitle">手掌覆盖上半屏时，自动屏蔽触摸并提示</string>
+    <string name="main_switch_title">启动防误触</string>
+    <string name="main_status_idle">未启动</string>
+    <string name="main_btn_settings">设置</string>
+    <string name="perm_chip_overlay">悬浮窗</string>
+    <string name="perm_chip_shizuku">Shizuku</string>
+    <string name="perm_chip_a11y">无障碍</string>
+    <string name="perm_chip_usage">使用记录</string>
+    <string name="main_note_title">工作原理</string>
+    <string name="main_note_body">应用检测到前台为白名单相机时，会在屏幕顶部布置一条极窄的“触摸传感条”：手掌盖过顶部即判定为防误触，灵动岛样式提示展开并屏蔽上半屏触摸；普通手指操作则原样透传给相机，不影响任何功能。</string>
+
+    <!-- 设置页 -->
+    <string name="settings_title">设置</string>
+    <string name="sec_guard">防护参数</string>
+    <string name="sec_whitelist">防误触应用名单</string>
+    <string name="sec_mode">检测模式</string>
+    <string name="sec_about">说明</string>
+    <string name="sensitivity_title">手掌判定灵敏度</string>
+    <string name="sensitivity_desc">触点面积大于该阈值即视为手掌。调低更灵敏（易误触发），调高更保守（可能漏触发）。默认 22%。</string>
+    <string name="opacity_title">提示悬浮窗不透明度</string>
+    <string name="opacity_desc">触发后灵动岛面板顶部实色区域的浓度。</string>
+    <string name="strip_height_title">顶部传感条高度</string>
+    <string name="strip_height_desc">手掌必经的检测区域高度。越高越容易拦住手掌，但会占用更多相机顶部操作区（区域内手指操作会被回放转发）。默认 48dp。</string>
+    <string name="whitelist_add">添加应用</string>
+    <string name="whitelist_empty">名单为空，请添加需要防误触的应用</string>
+    <string name="whitelist_default_hint">已内置默认名单：相机 (com.meizu.media.camera)</string>
+    <string name="mode_current">当前生效模式：%1$s</string>
+    <string name="mode_none">当前生效模式：无可用模式</string>
+    <string name="mode_btn_refresh">重新检测</string>
+    <string name="about_body">· 仅支持 Android 16（API 36）\n· 模式优先级：Root → Shizuku → 无障碍 → 普通模式（使用情况访问权限）\n· Root / Shizuku / 无障碍模式下，传感条内的手指点按与滑动会以系统手势回放，透传给下层应用\n· 触点面积瞬间变小或全部抬起时，拦截自动解除并播放退出动画\n· 提示悬浮窗仅为视觉提示，不响应任何点击</string>
+
+    <!-- 应用选择 -->
+    <string name="app_picker_title">选择防误触应用</string>
+    <string name="app_picker_confirm">添加所选应用</string>
+
+    <!-- 无障碍 -->
+    <string name="a11y_service_label">相机防误触 - 前台识别</string>
+    <string name="a11y_service_desc">用于识别当前前台应用是否在防误触名单中，并在传感条内回放手指手势以透传操作。不会读取或上传任何屏幕内容。</string>
+
+    <!-- 通知 -->
+    <string name="notif_channel_name">防误触守护</string>
+    <string name="notif_title">相机防误触运行中</string>
+    <string name="notif_text">检测模式：%1$s · 前台：%2$s</string>
+
+    <!-- 灵动岛 -->
+    <string name="island_pill_text">防误触已就绪</string>
+    <string name="island_expanded_title">已启用防误触</string>
+    <string name="island_expanded_sub">手掌已屏蔽上半屏触摸</string>
+
+    <!-- 状态 -->
+    <string name="state_idle">守护未启动</string>
+    <string name="state_armed">已武装 · 前台在名单中，等待手掌</string>
+    <string name="state_armed_off_list">监控中 · 前台不在名单</string>
+    <string name="state_engaged">防误触生效中 · 已屏蔽上半屏</string>
+    <string name="mode_root">Root</string>
+    <string name="mode_shizuku">Shizuku</string>
+    <string name="mode_a11y">无障碍</string>
+    <string name="mode_usage">普通模式</string>
+    <string name="mode_none_short">无可用模式</string>
+</resources>

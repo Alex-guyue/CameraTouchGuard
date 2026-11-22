@@ -5,7 +5,7 @@ class ShellService : IShellService.Stub() {
     override fun exec(cmd: String): String {
         return try {
             val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
-            val out = p.inputStream.readText()
+            val out = p.inputStream.bufferedReader().readText()
             p.waitFor()
             try { p.destroy() } catch (_: Throwable) {}
             out
