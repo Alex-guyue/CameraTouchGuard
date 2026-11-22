@@ -19,15 +19,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # 不使用 android-actions/setup-android——其尝试安装的 'tools' 包
+      # 已从 SDK 仓库下架。GitHub 运行器自带 SDK，直接使用即可。
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
+          yes | "$SDKM" --licenses > /dev/null || true
 
       - name: Install Android 16 (API 36) SDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-36" > /dev/null
-          sdkmanager "build-tools;36.0.0" > /dev/null || true
-          sdkmanager "platform-tools" > /dev/null
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager)"
+          "$SDKM" "platforms;android-36" > /dev/null
+          "$SDKM" "build-tools;36.0.0" > /dev/null || true
+          "$SDKM" "platform-tools" > /dev/null || true
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
