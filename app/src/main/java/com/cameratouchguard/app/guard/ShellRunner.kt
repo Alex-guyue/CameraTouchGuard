@@ -1,7 +1,7 @@
 package com.cameratouchguard.app.guard
 
 import com.topjohnwu.superuser.Shell
-import dev.rikka.shizuku.Shizuku
+import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
 

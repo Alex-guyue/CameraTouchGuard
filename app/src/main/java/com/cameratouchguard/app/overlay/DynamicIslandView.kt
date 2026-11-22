@@ -163,26 +163,27 @@ class DynamicIslandView(context: Context) : View(context) {
             addRoundRect(rect, floatArrayOf(topR, topR, topR, topR, bottomR, bottomR, bottomR, bottomR), Path.Direction.CW)
         }
         val bodyAlpha = if (p < 0.02f) breath else 1f
-        canvas.save()
-        canvas.alpha = bodyAlpha
+        panelPaint.alpha = (255f * bodyAlpha).toInt()
         canvas.drawPath(path, panelPaint)
 
         if (p < 0.05f) {
-            // 胶囊内容：品牌色小圆点 + 文字
+            // 胶囊内容：品牌色小圆点 + 文字（与面板同步呼吸）
             val cy = curTop + pillH / 2f
             val textW = pillTextPaint.measureText(pillText)
             val dotX = (w - textW) / 2f - 10f * dp
+            canvas.saveLayerAlpha(rect, (255f * bodyAlpha).toInt())
             canvas.drawCircle(dotX, cy, 3.5f * dp, dotPaint)
             canvas.drawText(pillText, w / 2f + 6f * dp, cy + 4.5f * dp, pillTextPaint)
+            canvas.restore()
         } else {
-            // 展开内容：标题 + 副标题
+            // 展开内容：标题 + 副标题（随展开进度淡入）
             val a = ((p - 0.6f) / 0.4f).coerceIn(0f, 1f)
-            canvas.alpha = a
+            canvas.saveLayerAlpha(rect, (255f * a).toInt())
             val cx = w / 2f
             canvas.drawText(expandedTitle, cx, curTop + 42f * dp, titlePaint)
             canvas.drawText(expandedSub, cx, curTop + 64f * dp, subPaint)
+            canvas.restore()
         }
-        canvas.restore()
     }
 
     private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t

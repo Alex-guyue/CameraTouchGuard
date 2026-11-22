@@ -18,7 +18,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.cameratouchguard.app.guard.GuardService
-import dev.rikka.shizuku.Shizuku
+import rikka.shizuku.Shizuku
 
 /**
  * 主界面：仅显示启动/关闭 + 状态 + 权限入口。
