@@ -34,6 +34,11 @@ android {
         }
     }
 
+    buildFeatures {
+        // AGP 8 默认关闭 AIDL 编译，UserService 接口需要它
+        aidl = true
+    }
+
     lint {
         abortOnError = false
     }
