@@ -168,6 +168,14 @@ class GuardService : Service() {
             else -> ShellRunner.Channel.NONE
         }
         ErrorLog.log("Guard", "检测模式 => $mode (shell通道=${ShellRunner.channel})")
+        // 修复通道竞态：模式就绪晚于武装时，此刻补启动原始触摸流（此前只会静默失败，永不重试）
+        if (state == STATE_ARMED && !rawStreamOn &&
+            (ShellRunner.channel == ShellRunner.Channel.ROOT ||
+                ShellRunner.channel == ShellRunner.Channel.SHIZUKU)
+        ) {
+            ErrorLog.log("Raw", "通道就绪，补启动原始触摸流")
+            startRawStream()
+        }
         updateNotification()
         GuardBus.notifyUi()
     }
@@ -201,9 +209,15 @@ class GuardService : Service() {
             sensorMonitor = PalmSensorMonitor(this) { covered ->
                 main.post { handleSensorCovered(covered) }
             }.also { it.start() }
+        } else {
+            sensorMonitor?.stop()
+            sensorMonitor = null
         }
 
-        // Shizuku/Root 通道：启动驱动级原始触摸流（多指/重压判定）
+        // 灵敏度接线到原始流阈值 + 启动驱动级原始触摸流（带重试，防通道竞态）
+        rawJudge.configure(prefs.sensitivity)
+        rawFrames = 0
+        rawContacts = 0
         startRawStream()
     }
 
@@ -242,14 +256,20 @@ class GuardService : Service() {
         lpPill = null
     }
 
-    /** 传感器判定入口：持续覆盖 1.5s 才触发（防握持误报）；移开=>延迟退出 */
+    /** 传感器判定入口：持续覆盖才触发（延迟随灵敏度 800~2400ms）；移开=>延迟退出 */
     private var sensorCoveredNow = false
+
+    /** 传感器触发延迟随灵敏度缩放：灵敏度高 => 更快触发 */
+    private fun sensorEngageDelayMs(): Long {
+        val t = ((prefs.sensitivity - 0.10f) / 0.40f).coerceIn(0f, 1f)
+        return (2400 - 1600 * t).toLong()
+    }
 
     private val sensorEngageCheck = Runnable {
         if (state == STATE_ARMED && sensorCoveredNow && prefs.sensorAssist &&
             System.currentTimeMillis() >= lockoutUntil
         ) {
-            engage("传感器持续覆盖 1.5s")
+            engage("传感器持续覆盖 ${sensorEngageDelayMs()}ms")
         }
     }
 
@@ -259,7 +279,9 @@ class GuardService : Service() {
         when {
             covered && state == STATE_ARMED -> {
                 main.removeCallbacks(sensorEngageCheck)
-                main.postDelayed(sensorEngageCheck, 1500)
+                val delay = sensorEngageDelayMs()
+                ErrorLog.log("Sensor", "覆盖持续 ${delay}ms 后判定触发")
+                main.postDelayed(sensorEngageCheck, delay)
             }
 
             !covered && state == STATE_ARMED -> {
@@ -422,11 +444,28 @@ class GuardService : Service() {
         }
     }
 
+    // 原始流活性统计（诊断"不会触发"：能看出数据是否进来、是否被过滤）
+    private var rawFrames = 0L
+    private var rawContacts = 0L
+    private var rawLastLog = 0L
+    private var lastPalmRaw = false
+
     private fun handleRawFrame(all: List<TouchContact>) {
         if (state == STATE_IDLE) return
+        rawFrames++
+        rawContacts += all.size
+        val now = System.currentTimeMillis()
         val halfH = halfHeightPx
         val list = if (prefs.inverted) all.filter { it.y >= halfH } else all.filter { it.y < halfH }
-        val palm = rawJudge.feed(list, System.currentTimeMillis())
+        if (now - rawLastLog >= 3000) {
+            rawLastLog = now
+            ErrorLog.log(
+                "Raw",
+                "流活性: 帧=$rawFrames 触点=$rawContacts 本帧=${list.size} palm=$lastPalmRaw"
+            )
+        }
+        val palm = rawJudge.feed(list, now)
+        lastPalmRaw = palm
         when {
             palm && state == STATE_ARMED &&
                 System.currentTimeMillis() >= lockoutUntil -> {
@@ -443,26 +482,62 @@ class GuardService : Service() {
 
     private fun startRawStream() {
         if (rawStreamOn) return
-        if (ShellRunner.channel != ShellRunner.Channel.ROOT &&
-            ShellRunner.channel != ShellRunner.Channel.SHIZUKU
-        ) return
         Thread {
-            if (!ShellRunner.ensureRemoteNow()) {
-                ErrorLog.log("Raw", "UserService 未就绪，原始触摸流未启动")
-                return@Thread
+            var attempts = 0
+            while (!rawStreamOn && state == STATE_ARMED && attempts < 6) {
+                attempts++
+                if (ShellRunner.channel != ShellRunner.Channel.ROOT &&
+                    ShellRunner.channel != ShellRunner.Channel.SHIZUKU
+                ) {
+                    if (attempts == 1) {
+                        ErrorLog.log("Raw", "通道=${ShellRunner.channel}，原始流等待模式就绪…(重试 $attempts/6)")
+                    }
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    continue
+                }
+                if (!ShellRunner.ensureRemoteNow()) {
+                    ErrorLog.log("Raw", "UserService 未就绪(重试 $attempts/6)")
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    continue
+                }
+                val svc = ShellRunner.remoteService()
+                if (svc == null) {
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    continue
+                }
+                try {
+                    svc.startTouchStream(
+                        touchCallback,
+                        resources.displayMetrics.widthPixels,
+                        halfHeightPx,
+                        prefs.inverted
+                    )
+                    rawStreamOn = true
+                    rawLastLog = 0L
+                    ErrorLog.log("Raw", "原始触摸流已启动（第${attempts}次尝试成功）")
+                } catch (t: Throwable) {
+                    ErrorLog.err("Raw", "启动触摸流失败(重试 $attempts/6)", t)
+                    try {
+                        Thread.sleep(2000)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
             }
-            val svc = ShellRunner.remoteService() ?: return@Thread
-            try {
-                svc.startTouchStream(
-                    touchCallback,
-                    resources.displayMetrics.widthPixels,
-                    halfHeightPx,
-                    prefs.inverted
-                )
-                rawStreamOn = true
-                ErrorLog.log("Raw", "原始触摸流已启动 channel=${ShellRunner.channel}")
-            } catch (t: Throwable) {
-                ErrorLog.err("Raw", "启动触摸流失败", t)
+            if (!rawStreamOn && state == STATE_ARMED) {
+                ErrorLog.log("Raw", "原始触摸流未能启动——自动触发将仅依赖传感器辅助(开关=${prefs.sensorAssist})")
             }
         }.start()
     }

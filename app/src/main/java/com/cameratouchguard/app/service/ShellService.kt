@@ -21,6 +21,8 @@ class ShellService : IShellService.Stub() {
     private var touchThread: Thread? = null
     @Volatile private var touchProc: Process? = null
     private var lastEmitAt = 0L
+    @Volatile private var streamLines = 0L
+    private var emittedFrames = 0L
 
     override fun exec(cmd: String): String {
         return try {
@@ -48,6 +50,8 @@ class ShellService : IShellService.Stub() {
                     val slots = HashMap<Int, IntArray>(5) // slot -> [id,x,y,pressure,major]
                     reader.forEachLine { line ->
                         if (!touchRun) return@forEachLine
+                        if (streamLines == 0L) Log.i(TAG, "getevent 首行样本: $line")
+                        streamLines++
                         val body = line.substringAfterLast(": ").trim()
                         val parts = body.split(" ").filter { it.isNotEmpty() }
                         if (parts.size < 3) return@forEachLine
@@ -94,6 +98,10 @@ class ShellService : IShellService.Stub() {
                 c.pressure = arr[3]; c.major = arr[4]
                 list.add(c)
             }
+        }
+        emittedFrames++
+        if (emittedFrames % 300 == 1L) {
+            Log.i(TAG, "emitFrame #${emittedFrames} contacts=${list.size} lines=$streamLines")
         }
         try {
             cb.onFrame(list.toTypedArray())

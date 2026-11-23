@@ -23,6 +23,25 @@ class PalmRawJudge {
     private var emptySince = 0L
     private var lastFeed = 0L
 
+    // 阈值参数（随灵敏度缩放，configure() 设置）
+    private var tripleMs = 120L
+    private var singleMs = 900L
+    private var heavyTh = 0.9f
+    private var releaseMs = 400L
+
+    /** 灵敏度（prefs.sensitivity，典型 0.10~0.50）映射到各阈值 */
+    fun configure(sensitivity: Float) {
+        val t = ((sensitivity - 0.10f) / 0.40f).coerceIn(0f, 1f)
+        tripleMs = (200 - 120 * t).toLong()      // 200ms(低) → 80ms(高)
+        singleMs = (1400 - 900 * t).toLong()     // 1400ms → 500ms
+        heavyTh = 1.0f - 0.25f * t               // 1.0 → 0.75
+        releaseMs = (500 - 200 * t).toLong()     // 500ms → 300ms
+        ErrorLog.log(
+            "Raw",
+            "参数(灵敏度=$sensitivity): triple=${tripleMs}ms single=${singleMs}ms heavy=$heavyTh release=${releaseMs}ms"
+        )
+    }
+
     /** 输入已裁剪到防护半屏区域的触点 => 是否手掌覆盖 */
     fun feed(contacts: List<TouchContact>, now: Long): Boolean {
         if (now - lastFeed < 28) return lastPalm // 限流 ~35fps
@@ -48,21 +67,21 @@ class PalmRawJudge {
         when {
             n >= 3 -> {
                 if (tripleSince == 0L) tripleSince = now
-                if (now - tripleSince >= 120) palm = true
+                if (now - tripleSince >= tripleMs) palm = true
             }
 
             n == 1 -> {
-                if (singleNorm >= 0.9f) {
+                if (singleNorm >= heavyTh) {
                     if (heavySince == 0L) heavySince = now
                 } else heavySince = 0L
-                if (heavySince != 0L && now - heavySince >= 900) palm = true
+                if (heavySince != 0L && now - heavySince >= singleMs) palm = true
             }
         }
         if (n < 3) tripleSince = 0L
 
         if (n == 0) {
             if (emptySince == 0L) emptySince = now
-            if (palm && now - emptySince >= 400) palm = false
+            if (palm && now - emptySince >= releaseMs) palm = false
         } else {
             emptySince = 0L
         }
