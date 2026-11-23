@@ -55,7 +55,7 @@ class ShellService : IShellService.Stub() {
             }
         }.start()
 
-        touchThread = Thread {
+        val streamWorker = Thread {
             // 调用变体逐个尝试：-ql → -l（兼容 -q 语义不同的设备）；stderr 并入 stdout 解析
             val variants = listOf(
                 "getevent -ql /dev/input/event*",
@@ -133,7 +133,9 @@ class ShellService : IShellService.Stub() {
                     }
                 }
             }
-        }.start()
+        }
+        touchThread = streamWorker
+        streamWorker.start()
         Log.i(TAG, "touch stream started")
     }
 
