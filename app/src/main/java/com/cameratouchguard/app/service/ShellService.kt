@@ -10,7 +10,7 @@ import java.util.Locale
 /**
  * Shizuku 服务进程内执行器（adb shell/root 身份），本地经 Binder 调用。
  *
- * 触摸数据流：getevent -ql 读取 /dev/input/event*，协议 B 槽位解析，
+ * 触摸数据流：getevent -l 读取 /dev/input/event*，协议 B 槽位解析，
  * 按 SYN_REPORT 帧回调活动触点（多指/压强/接触面积），供应用侧做手掌判定。
  * 事件行形如：/dev/input/event3: EV_ABS  ABS_MT_POSITION_X  0000012f（值为十六进制）
  */
@@ -56,16 +56,18 @@ class ShellService : IShellService.Stub() {
         }.start()
 
         val streamWorker = Thread {
-            // 调用变体逐个尝试：-ql → -l（兼容 -q 语义不同的设备）；stderr 并入 stdout 解析
+            // 调用变体逐个尝试；本机 getevent 不支持 -q（Usage 可证），stderr 并入 stdout 解析。
+            // 注意不要加 -t：时间戳前缀会破坏解析器的事件行匹配。
             val variants = listOf(
-                "getevent -ql /dev/input/event*",
-                "getevent -l /dev/input/event*"
+                "getevent -l /dev/input/event*",
+                "getevent /dev/input/event*"
             )
             while (touchRun) {
                 var progressed = false
                 for (variant in variants) {
                     if (!touchRun) break
                     val before = streamLines
+                    val emittedBefore = emittedFrames
                     var p: Process? = null
                     try {
                         val pb = ProcessBuilder("sh", "-c", variant + " 2>&1")
@@ -77,8 +79,8 @@ class ShellService : IShellService.Stub() {
                         val closer = Thread {
                             try {
                                 Thread.sleep(3500)
-                                if (streamLines <= before) {
-                                    Log.i(TAG, "变体无输出，换下一个: $variant")
+                                if (emittedFrames <= emittedBefore) {
+                                    Log.i(TAG, "变体无帧输出，换下一个: $variant")
                                     p?.destroy()
                                 }
                             } catch (_: InterruptedException) {
@@ -122,7 +124,9 @@ class ShellService : IShellService.Stub() {
                         try { p?.destroy() } catch (_: Throwable) {}
                         touchProc = null
                     }
-                    progressed = streamLines > before
+                    // 只有真正产生 SYN_REPORT 帧才算有效变体；Usage/能力头等垃圾行不算，
+                    // 否则会把垃圾输出当"有效"导致紧循环刷屏、真正可用的变体永远轮不到
+                    progressed = emittedFrames > emittedBefore
                     if (progressed) break // 该变体有效；若进程自然退出，外层循环会用同一列表重试
                 }
                 if (!progressed && touchRun) {
