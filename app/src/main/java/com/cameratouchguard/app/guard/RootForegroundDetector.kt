@@ -52,7 +52,6 @@ class RootForegroundDetector : ForegroundDetector {
     private fun poll() {
         if (!running) return
         val t0 = SystemClock.elapsedRealtime()
-        val t0 = SystemClock.elapsedRealtime()
         // 轻量化：先查 activity 层 topResumedActivity（比 dumpsys window 快得多），空了才查焦点窗口
         var pkg = ForegroundParser.parse(
             ShellRunner.exec("dumpsys activity activities | grep -m1 topResumedActivity")

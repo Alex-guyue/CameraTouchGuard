@@ -51,7 +51,7 @@ class PalmRawJudge {
         }
         if (maxP > 0 && frames > 5) {
             // 峰值 EMA 只上浮不下沉，避免手掌大压强把基线抬高后普通触摸判不出来
-            val capped = maxP.coerceAtMost(maxPressureEma * 1.6f)
+            val capped = maxP.coerceAtMost((maxPressureEma * 1.6f).toInt())
             maxPressureEma = 0.9f * maxPressureEma + 0.1f * capped
         }
         val pressureNorm = if (maxPressureEma > 1f) sumP / (2.2f * maxPressureEma) else 0f
