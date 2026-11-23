@@ -41,9 +41,10 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_PREF_MODE, "auto") ?: "auto"
         set(v) = sp.edit().putString(KEY_PREF_MODE, v).apply()
 
-    /** 传感器辅助判定（距离/光线）：覆盖即触发，不依赖触摸启发式 */
+    /** 传感器辅助判定（距离/光线）：持续覆盖 1.5 秒才触发。默认关闭——
+     *  握持姿势可能让距离传感器持续报"近"，引发误触发；主判定靠原始触摸流 */
     var sensorAssist: Boolean
-        get() = sp.getBoolean(KEY_SENSOR_ASSIST, true)
+        get() = sp.getBoolean(KEY_SENSOR_ASSIST, false)
         set(v) = sp.edit().putBoolean(KEY_SENSOR_ASSIST, v).apply()
 
     /** 防误触应用白名单（默认含魅族相机） */

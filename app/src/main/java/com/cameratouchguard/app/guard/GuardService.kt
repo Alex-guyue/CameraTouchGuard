@@ -48,6 +48,9 @@ class GuardService : Service() {
     private var islandView: DynamicIslandView? = null
     private var lpIntercept: WindowManager.LayoutParams? = null
     private var lpIsland: WindowManager.LayoutParams? = null
+    private var pillView: DynamicIslandView? = null
+    private var lpPill: WindowManager.LayoutParams? = null
+    private var screenHPx = 0
 
     private var state = STATE_IDLE
     private var streamActive = false
@@ -58,8 +61,7 @@ class GuardService : Service() {
     /** 传感器恢复（手掌移开）后的延迟退出检查 */
     private val sensorReleaseCheck = Runnable {
         if (state == STATE_ENGAGED) {
-            ErrorLog.log("Guard", "传感器恢复且无持续覆盖 => 退出防误触")
-            disengage()
+            disengage("传感器/原始流恢复且无持续覆盖")
         }
     }
 
@@ -172,49 +174,28 @@ class GuardService : Service() {
 
     private fun arm() {
         val manager = wm ?: return
-        if (interceptView != null) return
+        if (pillView != null) return
 
         val screenH = try {
             manager.currentWindowMetrics.bounds.height()
         } catch (t: Throwable) {
             resources.displayMetrics.heightPixels
         }
+        screenHPx = screenH
         halfHeightPx = screenH / 2
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
-        // 待命态不可触摸：相机收到原生触摸（零延迟）；手掌判定由原始触摸流+传感器完成
-        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
-        lpI.y = topY
-        val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
-        lpW.y = topY
+        // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
+        // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
+        showPill()
+        if (pillView == null) return // 胶囊添加失败则不武装
 
-        interceptView = InterceptView(this).also {
-            lpIntercept = lpI
-            try {
-                manager.addView(it, lpI)
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "添加拦截窗失败", t)
-                interceptView = null
-                return
-            }
-        }
-        islandView = DynamicIslandView(this).also { iv ->
-            iv.setOpacity(prefs.opacity)
-            iv.setBottomAnchored(prefs.inverted)
-            lpIsland = lpW
-            try {
-                manager.addView(iv, lpW)
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "添加灵动岛失败", t)
-            }
-            iv.onShownAsPill()
-        }
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         GuardBus.notifyUi()
 
-        // 传感器辅助判定（距离/光线），即使触摸启发式不达标也能触发
+        // 传感器辅助判定（距离/光线），需持续覆盖才触发
         if (prefs.sensorAssist) {
             sensorMonitor?.stop()
             sensorMonitor = PalmSensorMonitor(this) { covered ->
@@ -222,33 +203,67 @@ class GuardService : Service() {
             }.also { it.start() }
         }
 
-        // Shizuku/Root 通道：启动驱动级原始触摸流（多指/压强/跨度全屏判定）
+        // Shizuku/Root 通道：启动驱动级原始触摸流（多指/重压判定）
         startRawStream()
     }
 
-    /** 待命态不触摸（原生透传），生效态可触摸（拦截） */
-    private fun setInterceptTouchable(touchable: Boolean) {
-        val lp = lpIntercept ?: return
-        val v = interceptView ?: return
-        lp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-            (if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0)
-        try {
-            wm?.updateViewLayout(v, lp)
-        } catch (t: Throwable) {
-            ErrorLog.err("Guard", "更新窗口触摸属性失败", t)
+    /** 小胶囊提示窗（230x56dp，不可触摸）：待命态唯一可见窗口 */
+    private fun showPill() {
+        val manager = wm ?: return
+        if (pillView != null) return
+        val pillW = (230 * density).toInt()
+        val pillH = (56 * density).toInt()
+        val lpP = overlayLp(pillW, pillH, touchable = false)
+        lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
+        lpP.y = if (prefs.inverted) screenHPx - pillH else (10 * density).toInt()
+        pillView = DynamicIslandView(this).also { iv ->
+            iv.setOpacity(prefs.opacity)
+            iv.setBottomAnchored(prefs.inverted)
+            lpPill = lpP
+            try {
+                manager.addView(iv, lpP)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "添加胶囊失败", t)
+                pillView = null
+                lpPill = null
+            }
+            iv.onShownAsPill()
         }
     }
 
-    /** 传感器判定入口：覆盖=>触发；移开=>延迟退出（触摸启发式仍并行生效） */
+    private fun removePill() {
+        pillView?.let { v ->
+            try {
+                wm?.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        pillView = null
+        lpPill = null
+    }
+
+    /** 传感器判定入口：持续覆盖 1.5s 才触发（防握持误报）；移开=>延迟退出 */
+    private var sensorCoveredNow = false
+
+    private val sensorEngageCheck = Runnable {
+        if (state == STATE_ARMED && sensorCoveredNow && prefs.sensorAssist &&
+            System.currentTimeMillis() >= lockoutUntil
+        ) {
+            engage("传感器持续覆盖 1.5s")
+        }
+    }
+
     private fun handleSensorCovered(covered: Boolean) {
+        sensorCoveredNow = covered
+        ErrorLog.log("Sensor", "状态=${if (covered) "覆盖" else "移开"} state=$state")
         when {
-            covered && state == STATE_ARMED &&
-                System.currentTimeMillis() >= lockoutUntil -> {
-                ErrorLog.log("Guard", "传感器判定手掌覆盖 => 触发防误触")
-                engage()
+            covered && state == STATE_ARMED -> {
+                main.removeCallbacks(sensorEngageCheck)
+                main.postDelayed(sensorEngageCheck, 1500)
+            }
+
+            !covered && state == STATE_ARMED -> {
+                main.removeCallbacks(sensorEngageCheck)
             }
 
             !covered && state == STATE_ENGAGED -> {
@@ -284,8 +299,10 @@ class GuardService : Service() {
         sensorMonitor?.stop()
         sensorMonitor = null
         stopRawStream()
+        main.removeCallbacks(sensorEngageCheck)
+        main.removeCallbacks(sensorReleaseCheck)
         val manager = wm ?: return
-        listOfNotNull(interceptView, islandView).forEach {
+        listOfNotNull(interceptView, islandView, pillView).forEach {
             try {
                 manager.removeView(it)
             } catch (t: Throwable) {
@@ -294,33 +311,80 @@ class GuardService : Service() {
         }
         interceptView = null
         islandView = null
+        pillView = null
         lpIntercept = null
         lpIsland = null
+        lpPill = null
     }
 
-    /** 展开拦截 + 灵动岛动画 */
-    private fun engage() {
-        if (state != STATE_ARMED) return
+    /** 展开拦截：此时才添加覆盖半屏的拦截窗与灵动岛面板（reason 记入日志便于回溯） */
+    private fun engage(reason: String) {
+        if (state != STATE_ARMED || interceptView != null) return
+        val manager = wm ?: return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
-        setInterceptTouchable(true) // 生效中：拦截半屏触摸
-        islandView?.setOpacity(prefs.opacity)
-        islandView?.expand()
-        ErrorLog.log("Guard", "防误触生效（手掌覆盖，屏蔽半屏触摸）")
+
+        val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
+        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
+        lpI.y = topY
+        interceptView = InterceptView(this).also {
+            lpIntercept = lpI
+            try {
+                manager.addView(it, lpI)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "添加拦截窗失败", t)
+                interceptView = null
+                lpIntercept = null
+            }
+        }
+        val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+        lpW.y = topY
+        islandView = DynamicIslandView(this).also { iv ->
+            iv.setOpacity(prefs.opacity)
+            iv.setBottomAnchored(prefs.inverted)
+            lpIsland = lpW
+            try {
+                manager.addView(iv, lpW)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "添加灵动岛失败", t)
+                islandView = null
+                lpIsland = null
+            }
+            iv.expand()
+        }
+        removePill()
+        ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
     }
 
-    /** 取消防误触 + 退出动画 */
-    private fun disengage() {
+    /** 取消防误触：移除半屏窗口，恢复小胶囊，触摸回到原生透传 */
+    private fun disengage(reason: String = "手掌移开") {
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
-        setInterceptTouchable(false) // 回到待命：触摸原生透传给相机
-        islandView?.collapse()
+        val manager = wm
+        islandView?.let { v ->
+            try {
+                manager?.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        interceptView?.let { v ->
+            try {
+                manager?.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        islandView = null
+        lpIsland = null
+        interceptView = null
+        lpIntercept = null
+        showPill()
         streamActive = false
         prevScore = 0f
         lockoutUntil = System.currentTimeMillis() + LOCKOUT_MS
+        ErrorLog.log("Guard", "防误触解除（$reason）")
         updateNotification()
         GuardBus.notifyUi()
     }
@@ -362,17 +426,11 @@ class GuardService : Service() {
         if (state == STATE_IDLE) return
         val halfH = halfHeightPx
         val list = if (prefs.inverted) all.filter { it.y >= halfH } else all.filter { it.y < halfH }
-        val palm = rawJudge.feed(
-            list,
-            resources.displayMetrics.widthPixels.toFloat(),
-            halfH.toFloat(),
-            System.currentTimeMillis()
-        )
+        val palm = rawJudge.feed(list, System.currentTimeMillis())
         when {
             palm && state == STATE_ARMED &&
                 System.currentTimeMillis() >= lockoutUntil -> {
-                ErrorLog.log("Guard", "原始触摸流判定手掌覆盖 => 触发防误触")
-                engage()
+                engage("原始触摸流判定手掌覆盖")
             }
 
             !palm && state == STATE_ENGAGED -> {
