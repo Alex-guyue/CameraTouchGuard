@@ -59,6 +59,14 @@ class GuardService : Service() {
     private var lockoutUntil = 0L
     private var sensorMonitor: PalmSensorMonitor? = null
 
+    /** 完全退出中：拦截一切"重发通知"的路径，防止孤儿常驻通知 */
+    @Volatile
+    private var exiting = false
+
+    /** 窗口注册表：所有成功 addView 的窗口都登记于此，detach 时无差别全部移除，
+     *  从机制上杜绝任何状态机竞态造成的孤儿悬浮窗 */
+    private val attachedWindows = LinkedHashSet<View>()
+
     /** 传感器恢复（手掌移开）后的延迟退出检查 */
     private val sensorReleaseCheck = Runnable {
         if (state == STATE_ENGAGED) {
@@ -89,11 +97,18 @@ class GuardService : Service() {
             }
             ACTION_EXIT -> {
                 // 通知"停止"按钮：完全退出 APP
-                // 先安全关闭守护（移除窗口/停止检测/停止传感器），延迟结束进程，
-                // 让通知栏与系统状态先落盘，再整体退出（所有 Activity 一并关闭）
+                // 先置退出标志（拦截在途回调重发通知），再安全关闭守护，
+                // 最后显式 cancel 通知并结束进程（所有 Activity 一并关闭）。
+                // 修复：停止瞬间其它线程的回调可能再次 notify()，进程退出后
+                // 该通知成为孤儿常驻——exiting 标志 + 退出前 cancel 双保险。
+                exiting = true
                 stopForegroundCompat()
                 ErrorLog.log("Guard", "收到完全退出指令")
                 main.postDelayed({
+                    try {
+                        notifManager.cancel(NOTIF_ID)
+                    } catch (_: Throwable) {
+                    }
                     try {
                         stopSelf()
                     } catch (_: Throwable) {
@@ -257,10 +272,7 @@ class GuardService : Service() {
         iv.setOpacity(prefs.opacity)
         iv.setBottomAnchored(prefs.inverted)
         lpPill = lpP
-        try {
-            manager.addView(iv, lpP)
-        } catch (t: Throwable) {
-            ErrorLog.err("Guard", "添加胶囊失败", t)
+        if (!attachWindow(iv, lpP)) {
             lpPill = null
             return
         }
@@ -312,10 +324,7 @@ class GuardService : Service() {
         iv.setOpacity(prefs.opacity)
         iv.setBottomAnchored(prefs.inverted)
         pullPanel = iv
-        try {
-            manager.addView(iv, pullLp)
-        } catch (t: Throwable) {
-            ErrorLog.err("Guard", "添加下拉面板失败", t)
+        if (!attachWindow(iv, pullLp)) {
             pullPanel = null
             pullLp = null
             pillPulling = false
@@ -341,23 +350,15 @@ class GuardService : Service() {
             engage("流体云下拉手势", panel)
         } else {
             panel.collapse {
-                try {
-                    wm?.removeView(panel)
-                } catch (_: Throwable) {
-                }
-                pillView?.showFluid()
+                detachWindow(panel)
+                if (state == STATE_ARMED) pillView?.showFluid()
             }
         }
         pullLp = null
     }
 
     private fun removePill() {
-        pillView?.let { v ->
-            try {
-                wm?.removeView(v)
-            } catch (_: Throwable) {
-            }
-        }
+        detachWindow(pillView)
         pillView = null
         lpPill = null
     }
@@ -443,17 +444,26 @@ class GuardService : Service() {
         main.removeCallbacks(sensorEngageCheck)
         main.removeCallbacks(sensorReleaseCheck)
         main.removeCallbacks(rawHeartbeat)
-        val manager = wm ?: return
-        listOfNotNull(interceptView, islandView, pillView, animIsland, pullPanel).forEach {
-            try {
-                manager.removeView(it)
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "移除窗口失败", t)
+        // 注册表全量清除：无论状态机走到哪一步，所有登记过的窗口一律移除
+        val manager = wm
+        if (manager != null) {
+            for (v in attachedWindows.toList()) {
+                try {
+                    manager.removeView(v)
+                } catch (t: Throwable) {
+                    ErrorLog.err("Guard", "移除窗口失败", t)
+                }
             }
         }
+        attachedWindows.clear()
         interceptView = null
         islandView = null
         pillView = null
+        animIsland = null
+        pullPanel = null
+        pullLp = null
+        pillPulling = false
+        pullProgress = 0f
         lpIntercept = null
         lpIsland = null
         lpPill = null
@@ -472,15 +482,12 @@ class GuardService : Service() {
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
         lpI.y = topY
-        interceptView = InterceptView(this).also {
-            lpIntercept = lpI
-            try {
-                manager.addView(it, lpI)
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "添加拦截窗失败", t)
-                interceptView = null
-                lpIntercept = null
-            }
+        val ivI = InterceptView(this)
+        lpIntercept = lpI
+        if (attachWindow(ivI, lpI)) {
+            interceptView = ivI
+        } else {
+            lpIntercept = null
         }
 
         if (pulledPanel != null) {
@@ -490,23 +497,27 @@ class GuardService : Service() {
             pullLp = null
             pulledPanel.expand()
         } else {
-            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+            val lpW = overlayLp(
+                WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx,
+                touchable = false, blurBehind = true
+            )
             lpW.y = topY
-            val iv = DynamicIslandView(this)
-            iv.setOpacity(prefs.opacity)
-            iv.setBottomAnchored(prefs.inverted)
             lpIsland = lpW
             try {
-                manager.addView(iv, lpW)
+                val iv = DynamicIslandView(this)
+                iv.setOpacity(prefs.opacity)
+                iv.setBottomAnchored(prefs.inverted)
+                if (attachWindow(iv, lpW)) {
+                    islandView = iv
+                    iv.showFluid()
+                    iv.expand()
+                } else {
+                    lpIsland = null
+                }
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "添加流体云失败", t)
                 islandView = null
                 lpIsland = null
-            } finally {
-                if (islandView === iv) {
-                    iv.showFluid()
-                    iv.expand()
-                }
             }
         }
         removePill()
@@ -524,12 +535,7 @@ class GuardService : Service() {
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         val manager = wm
-        interceptView?.let { v ->
-            try {
-                manager?.removeView(v)
-            } catch (_: Throwable) {
-            }
-        }
+        detachWindow(interceptView)
         interceptView = null
         lpIntercept = null
         val iv = islandView
@@ -538,14 +544,13 @@ class GuardService : Service() {
         if (iv != null) {
             animIsland = iv
             iv.collapse {
-                try {
-                    manager?.removeView(iv)
-                } catch (_: Throwable) {
-                }
+                detachWindow(iv)
                 if (animIsland === iv) animIsland = null
-                showPill()
+                // 关键守卫：只有仍处于"武装待命"才恢复胶囊。
+                // 若动画期间已离开相机（state=IDLE），绝不创建孤儿胶囊
+                if (state == STATE_ARMED) showPill()
             }
-        } else {
+        } else if (state == STATE_ARMED) {
             showPill()
         }
         streamActive = false
@@ -770,7 +775,35 @@ class GuardService : Service() {
 
     // ---------------- 窗口参数 ----------------
 
-    private fun overlayLp(w: Int, h: Int, touchable: Boolean): WindowManager.LayoutParams {
+    /** 添加窗口并登记；失败返回 false（不残留半初始化状态） */
+    private fun attachWindow(v: View, lp: WindowManager.LayoutParams): Boolean {
+        val manager = wm ?: return false
+        return try {
+            manager.addView(v, lp)
+            attachedWindows.add(v)
+            true
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "添加窗口失败", t)
+            false
+        }
+    }
+
+    /** 移除窗口并注销（幂等） */
+    private fun detachWindow(v: View?) {
+        if (v == null) return
+        try {
+            wm?.removeView(v)
+        } catch (_: Throwable) {
+        }
+        attachedWindows.remove(v)
+    }
+
+    private fun overlayLp(
+        w: Int,
+        h: Int,
+        touchable: Boolean,
+        blurBehind: Boolean = false
+    ): WindowManager.LayoutParams {
         val lp = WindowManager.LayoutParams(
             w, h,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -781,6 +814,13 @@ class GuardService : Service() {
                 (if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
             PixelFormat.TRANSLUCENT
         )
+        if (blurBehind) {
+            // 磨砂玻璃：模糊窗口"后面"的相机画面（Android 12+ 官方跨窗口模糊 API）。
+            // 面板顶部 1/3 自绘为渐变透明，模糊背景透出 => "胶囊上半 1/3 渐变模糊"；
+            // 设备若关闭模糊能力则静默降级为纯渐变，不影响布局。
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            lp.blurBehindRadius = (56 * density).toInt()
+        }
         lp.gravity = Gravity.TOP or Gravity.START
         lp.layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -812,6 +852,9 @@ class GuardService : Service() {
     }
 
     private fun buildNotification(): Notification {
+        // exiting 中不再构建通知；若被 startForeground 强行走到这里，给一条空壳也无妨，
+        // 因为 ACTION_EXIT 的收尾会 cancel(NOTIF_ID)
+
         val pi = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -846,6 +889,7 @@ class GuardService : Service() {
     }
 
     private fun updateNotification() {
+        if (exiting) return
         try {
             notifManager.notify(NOTIF_ID, buildNotification())
         } catch (t: Throwable) {
@@ -863,6 +907,11 @@ class GuardService : Service() {
     }
 
     override fun onDestroy() {
+        exiting = true
+        try {
+            notifManager.cancel(NOTIF_ID)
+        } catch (_: Throwable) {
+        }
         stopForegroundCompat()
         if (instance === this) instance = null
         super.onDestroy()

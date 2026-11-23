@@ -97,24 +97,31 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
 
     /** 流体云出现：放大缩小 + 渐入 */
     fun showFluid() {
+        animate().cancel()
         alpha = 0f
         scaleX = 0.78f
         scaleY = 0.78f
-        animate()
-            .scaleX(1f).scaleY(1f).alpha(1f)
-            .setDuration(220L)
-            .setInterpolator(expandEase)
-            .start()
+        // attach 并完成首次布局后再起动画，避免首帧直接透出终态（无渐入）
+        post {
+            animate()
+                .scaleX(1f).scaleY(1f).alpha(1f)
+                .setDuration(220L)
+                .setInterpolator(expandEase)
+                .start()
+        }
     }
 
     /** 流体云消失：缩小 + 渐出（结束时可回调移除窗口） */
     fun hideFluid(onEnd: (() -> Unit)? = null) {
-        animate()
-            .scaleX(0.78f).scaleY(0.78f).alpha(0f)
-            .setDuration(200L)
-            .setInterpolator(collapseEase)
-            .withEndAction { onEnd?.invoke() }
-            .start()
+        animate().cancel()
+        post {
+            animate()
+                .scaleX(0.78f).scaleY(0.78f).alpha(0f)
+                .setDuration(200L)
+                .setInterpolator(collapseEase)
+                .withEndAction { onEnd?.invoke() }
+                .start()
+        }
     }
 
     fun setOpacity(v: Float) {
@@ -146,10 +153,14 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(cap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(text, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        // 模糊帽：RenderEffect 渐变模糊（边缘自然晕开，形成"云"感）
-        cap.setRenderEffect(
-            RenderEffect.createBlurEffect(18f * dp, 18f * dp, Shader.TileMode.CLAMP)
-        )
+        // 模糊帽：RenderEffect 渐变模糊（增强）；部分 ROM 不支持时静默降级，
+        // 视觉由 CapView 自绘的渐变+光晕兜底，不会因此失去"云"形态
+        try {
+            cap.setRenderEffect(
+                RenderEffect.createBlurEffect(18f * dp, 18f * dp, Shader.TileMode.CLAMP)
+            )
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------------- 公共几何计算 ----------------
@@ -162,7 +173,9 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         val capsuleW = 230f * dp
         val capsuleH = 56f * dp
         val topMargin = 10f * dp
-        val capTop = if (bottomAnchored) h - capsuleH - topMargin else topMargin
+        // 胶囊窗口高度正好等于胶囊高：边距取 0（不裁底）；面板窗口则留 10dp 边距
+        val margin = ((h - capsuleH) / 2f).coerceIn(0f, topMargin)
+        val capTop = if (bottomAnchored) h - capsuleH - margin else margin
         val capLeft = (w - capsuleW) / 2f
         // 收起矩形（胶囊）
         val capRect = RectF(capLeft, capTop, capLeft + capsuleW, capTop + capsuleH)
@@ -280,12 +293,29 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
                 capBottom = r.top + r.height() * capFraction
             }
             val capRect = RectF(r.left, capTop, r.right, capBottom)
-            // 沿展开方向渐变：屏幕边缘侧接近实色，接缝侧渐变到透明（"边缘逐渐透明，对接不透明滑块"）
+            // 模拟模糊光晕：向屏幕边缘方向逐层扩大的半透明圆角矩形（RenderEffect 不可用时兜底"云感"）
+            val haloAlphas = floatArrayOf(0.16f, 0.30f, 0.45f)
+            val haloGrow = floatArrayOf(18f * dp, 12f * dp, 6f * dp)
+            for (i in haloAlphas.indices) {
+                val hr = RectF(
+                    capRect.left - haloGrow[i],
+                    if (bottomAnchored) capRect.top - haloGrow[i] * 0.4f else capRect.top - haloGrow[i],
+                    capRect.right + haloGrow[i],
+                    if (bottomAnchored) capRect.bottom + haloGrow[i] else capRect.bottom + haloGrow[i] * 0.4f
+                )
+                paint.shader = null
+                paint.color = applyAlpha(
+                    Color.argb(255, 24, 24, 28),
+                    capAlpha * haloAlphas[i]
+                )
+                canvas.drawRoundRect(hr, radius, radius, paint)
+            }
+            // 主体渐变：屏幕边缘侧接近实色，接缝侧渐变到透明（"边缘逐渐透明，对接不透明滑块"）
             val y0 = if (bottomAnchored) capRect.bottom else capRect.top
             val y1 = if (bottomAnchored) capRect.top else capRect.bottom
             paint.shader = LinearGradient(
                 0f, y0, 0f, y1,
-                applyAlpha(Color.argb(255, 24, 24, 28), capAlpha * 0.92f),
+                applyAlpha(Color.argb(255, 24, 24, 28), capAlpha),
                 applyAlpha(Color.argb(255, 24, 24, 28), 0f),
                 Shader.TileMode.CLAMP
             )
