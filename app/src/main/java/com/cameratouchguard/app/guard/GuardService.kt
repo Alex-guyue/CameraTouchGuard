@@ -468,7 +468,7 @@ class GuardService : Service() {
             val since = if (rawLastFrameAt == 0L) -1L else System.currentTimeMillis() - rawLastFrameAt
             Thread {
                 val stats = try {
-                    ShellRunner.remoteService()?.streamStats ?: "svc=null"
+                    ShellRunner.remoteService()?.streamStats() ?: "svc=null"
                 } catch (t: Throwable) {
                     "查询失败:${t.message}"
                 }
