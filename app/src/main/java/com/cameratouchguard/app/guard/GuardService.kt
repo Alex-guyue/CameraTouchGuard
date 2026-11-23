@@ -218,7 +218,10 @@ class GuardService : Service() {
         rawJudge.configure(prefs.sensitivity)
         rawFrames = 0
         rawContacts = 0
+        rawLastFrameAt = 0
         startRawStream()
+        main.removeCallbacks(rawHeartbeat)
+        main.postDelayed(rawHeartbeat, 3000)
     }
 
     /** 小胶囊提示窗（230x56dp，不可触摸）：待命态唯一可见窗口 */
@@ -323,6 +326,7 @@ class GuardService : Service() {
         stopRawStream()
         main.removeCallbacks(sensorEngageCheck)
         main.removeCallbacks(sensorReleaseCheck)
+        main.removeCallbacks(rawHeartbeat)
         val manager = wm ?: return
         listOfNotNull(interceptView, islandView, pillView).forEach {
             try {
@@ -449,12 +453,41 @@ class GuardService : Service() {
     private var rawContacts = 0L
     private var rawLastLog = 0L
     private var lastPalmRaw = false
+    private var rawLastFrameAt = 0L
+
+    /**
+     * 原始流心跳（3s 一条，用户日志可见）：
+     * svc 统计 lines/emitted 与 app 侧末帧年龄对照，区分三种故障——
+     *  lines=0        => getevent 无输出（权限/设备问题）
+     *  lines>0 emitted=0 => 解析未产生帧
+     *  emitted>0 但末帧极旧 => 应用侧回调断链
+     */
+    private val rawHeartbeat = object : Runnable {
+        override fun run() {
+            if (state != STATE_ARMED) return
+            val since = if (rawLastFrameAt == 0L) -1L else System.currentTimeMillis() - rawLastFrameAt
+            Thread {
+                val stats = try {
+                    ShellRunner.remoteService()?.streamStats ?: "svc=null"
+                } catch (t: Throwable) {
+                    "查询失败:${t.message}"
+                }
+                main.post {
+                    if (state == STATE_ARMED) {
+                        ErrorLog.log("Raw", "心跳: streamOn=$rawStreamOn 末帧距今=${since}ms [$stats]")
+                        main.postDelayed(this, 3000)
+                    }
+                }
+            }.start()
+        }
+    }
 
     private fun handleRawFrame(all: List<TouchContact>) {
         if (state == STATE_IDLE) return
         rawFrames++
         rawContacts += all.size
         val now = System.currentTimeMillis()
+        rawLastFrameAt = now
         val halfH = halfHeightPx
         val list = if (prefs.inverted) all.filter { it.y >= halfH } else all.filter { it.y < halfH }
         if (now - rawLastLog >= 3000) {
@@ -464,7 +497,11 @@ class GuardService : Service() {
                 "流活性: 帧=$rawFrames 触点=$rawContacts 本帧=${list.size} palm=$lastPalmRaw"
             )
         }
-        val palm = rawJudge.feed(list, now)
+        val palm = rawJudge.feed(
+            list,
+            resources.displayMetrics.widthPixels.toFloat(),
+            now
+        )
         lastPalmRaw = palm
         when {
             palm && state == STATE_ARMED &&

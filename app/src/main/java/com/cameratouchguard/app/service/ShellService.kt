@@ -23,6 +23,7 @@ class ShellService : IShellService.Stub() {
     private var lastEmitAt = 0L
     @Volatile private var streamLines = 0L
     private var emittedFrames = 0L
+    @Volatile private var badLines = 0L
 
     override fun exec(cmd: String): String {
         return try {
@@ -55,7 +56,11 @@ class ShellService : IShellService.Stub() {
                         val body = line.substringAfterLast(": ").trim()
                         val parts = body.split(" ").filter { it.isNotEmpty() }
                         if (parts.size < 3) return@forEachLine
-                        val v = parts[2].toInt(16)
+                        val v = runCatching { parts[2].toInt(16) }.getOrElse {
+                            if (badLines == 0L) Log.w(TAG, "无法解析的事件行: $line")
+                            badLines++
+                            return@forEachLine
+                        }
                         when (parts[1]) {
                             "ABS_MT_SLOT" -> { /* 后续事件作用于该槽位 */ touchCurSlot = v }
                             "ABS_MT_TRACKING_ID" -> {
@@ -109,6 +114,9 @@ class ShellService : IShellService.Stub() {
             Log.w(TAG, "onFrame failed: ${t.message}")
         }
     }
+
+    override fun streamStats(): String =
+        "lines=$streamLines emitted=$emittedFrames bad=$badLines touchRun=$touchRun cb=${touchCb != null}"
 
     override fun stopTouchStream() {
         touchRun = false

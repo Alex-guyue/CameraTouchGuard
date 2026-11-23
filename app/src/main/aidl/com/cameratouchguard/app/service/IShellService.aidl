@@ -11,4 +11,7 @@ interface IShellService {
     // screenW=屏幕宽(px) halfH=防护半屏高(px) inverted=是否上下反转
     void startTouchStream(IShellTouchCallback cb, int screenW, int halfH, boolean inverted);
     void stopTouchStream();
+
+    // 流诊断统计（应用侧心跳轮询，用于区分 getevent 无输出/解析失败/回调断链）
+    String streamStats();
 }
