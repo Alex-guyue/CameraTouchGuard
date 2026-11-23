@@ -25,6 +25,7 @@ class ShellService : IShellService.Stub() {
     private var emittedFrames = 0L
     @Volatile private var badLines = 0L
     @Volatile private var firstLineSample = ""
+    @Volatile private var secondLineSample = ""
     @Volatile private var inputDiag = ""
 
     override fun exec(cmd: String): String {
@@ -56,11 +57,12 @@ class ShellService : IShellService.Stub() {
         }.start()
 
         val streamWorker = Thread {
-            // 调用变体逐个尝试；本机 getevent 不支持 -q（Usage 可证），stderr 并入 stdout 解析。
-            // 注意不要加 -t：时间戳前缀会破坏解析器的事件行匹配。
+            // 调用变体逐个尝试；裸调用（无任何参数）最优先——不依赖参数支持，永不触发 Usage。
+            // 注意不要加 -t：时间戳前缀会破坏解析器的事件行匹配；-l 若再触发 Usage 会自动降级。
             val variants = listOf(
+                "getevent /dev/input/event*",
                 "getevent -l /dev/input/event*",
-                "getevent /dev/input/event*"
+                "getevent"
             )
             while (touchRun) {
                 var progressed = false
@@ -92,8 +94,10 @@ class ShellService : IShellService.Stub() {
                         reader.forEachLine { line ->
                             if (!touchRun) return@forEachLine
                             if (streamLines == 0L) {
-                                firstLineSample = line.take(80)
+                                firstLineSample = line.take(220)
                                 Log.i(TAG, "getevent 首行样本: $line")
+                            } else if (streamLines == 1L) {
+                                secondLineSample = line.take(220)
                             }
                             streamLines++
                             val body = line.substringAfterLast(": ").trim()
@@ -104,17 +108,35 @@ class ShellService : IShellService.Stub() {
                                 badLines++
                                 return@forEachLine
                             }
-                            when (parts[1]) {
-                                "ABS_MT_SLOT" -> touchCurSlot = v
-                                "ABS_MT_TRACKING_ID" -> {
-                                    if (v < 0) slots.remove(touchCurSlot)
-                                    else slots.getOrPut(touchCurSlot) { IntArray(5) }[0] = v
+                            // 兼容两种输出形式：
+                            //   标注(-l): EV_ABS  ABS_MT_SLOT  00000000
+                            //   原始(裸): 0003  0039  00000000（type/code/value 全十六进制）
+                            val p0 = parts[0]
+                            val p1 = parts[1]
+                            fun slotArr(): IntArray = slots.getOrPut(touchCurSlot) { IntArray(5) }
+                            if (p0 == "0003") {
+                                // EV_ABS 原始形式（code 为十六进制数字）
+                                when (runCatching { p1.toInt(16) }.getOrDefault(-1)) {
+                                    0x39 -> touchCurSlot = v                    // ABS_MT_SLOT
+                                    0x3a -> if (v < 0) slots.remove(touchCurSlot) else slotArr()[0] = v  // TRACKING_ID
+                                    0x35 -> slotArr()[1] = v                    // POSITION_X
+                                    0x36 -> slotArr()[2] = v                    // POSITION_Y
+                                    0x3b -> slotArr()[3] = v                    // PRESSURE
+                                    0x30 -> slotArr()[4] = v                    // TOUCH_MAJOR
                                 }
-                                "ABS_MT_POSITION_X" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[1] = v
-                                "ABS_MT_POSITION_Y" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[2] = v
-                                "ABS_MT_PRESSURE" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[3] = v
-                                "ABS_MT_TOUCH_MAJOR" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[4] = v
-                                "SYN_REPORT" -> emitFrame(slots)
+                            } else if (p0 == "0000" && p1 == "0000") {
+                                emitFrame(slots)                                // SYN_REPORT 原始形式
+                            } else {
+                                // EV_SYN/EV_KEY 等标注形式与标注 EV_ABS：按标签匹配
+                                when (p1) {
+                                    "ABS_MT_SLOT" -> touchCurSlot = v
+                                    "ABS_MT_TRACKING_ID" -> if (v < 0) slots.remove(touchCurSlot) else slotArr()[0] = v
+                                    "ABS_MT_POSITION_X" -> slotArr()[1] = v
+                                    "ABS_MT_POSITION_Y" -> slotArr()[2] = v
+                                    "ABS_MT_PRESSURE" -> slotArr()[3] = v
+                                    "ABS_MT_TOUCH_MAJOR" -> slotArr()[4] = v
+                                    "SYN_REPORT" -> emitFrame(slots)
+                                }
                             }
                         }
                         try { closer.interrupt() } catch (_: Throwable) {}
@@ -172,7 +194,7 @@ class ShellService : IShellService.Stub() {
 
     override fun streamStats(): String =
         "lines=$streamLines emitted=$emittedFrames bad=$badLines touchRun=$touchRun " +
-            "first=\"$firstLineSample\" diag=\"$inputDiag\""
+            "first=\"$firstLineSample\" second=\"$secondLineSample\" diag=\"$inputDiag\""
 
 
     override fun stopTouchStream() {

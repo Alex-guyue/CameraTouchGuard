@@ -87,7 +87,7 @@ object ShellRunner {
         )
             .processNameSuffix("cameratouchguard_shell") // Shizuku 要求必填，缺失会 NPE
             // ShellService.kt 有改动时必须递增版本，否则 Shizuku 服务端缓存旧类
-            .version(5)
+            .version(6)
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 synchronized(lock) {
