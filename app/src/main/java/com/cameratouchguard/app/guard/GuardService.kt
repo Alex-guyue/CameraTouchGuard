@@ -318,13 +318,15 @@ class GuardService : Service() {
         pullProgress = 0f
         val manager = wm ?: return
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
-        pullLp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+        // 局部变量承载 lp（类级可变字段不做智能转换，直接传参会是可空类型）
+        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
             .also { it.y = topY }
+        pullLp = lp
         val iv = DynamicIslandView(this)
         iv.setOpacity(prefs.opacity)
         iv.setBottomAnchored(prefs.inverted)
         pullPanel = iv
-        if (!attachWindow(iv, pullLp)) {
+        if (!attachWindow(iv, lp)) {
             pullPanel = null
             pullLp = null
             pillPulling = false
