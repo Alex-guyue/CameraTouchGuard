@@ -21,6 +21,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat(KEY_SENSITIVITY, 0.22f)
         set(v) = sp.edit().putFloat(KEY_SENSITIVITY, v).apply()
 
+    /** 传感器触发灵敏度 0~1：0=仅极值（完全贴紧/近乎全黑）才触发；1=预留更大空间 */
+    var sensorSensitivity: Float
+        get() = sp.getFloat(KEY_SENSOR_SENS, 0.30f)
+        set(v) = sp.edit().putFloat(KEY_SENSOR_SENS, v).apply()
+
     /** 灵动岛面板顶部实色区域不透明度 0.30~0.95 */
     var opacity: Float
         get() = sp.getFloat(KEY_OPACITY, 0.72f)
@@ -64,6 +69,7 @@ class Prefs(context: Context) {
         private const val KEY_INVERTED = "inverted"
         private const val KEY_PREF_MODE = "preferred_mode"
         private const val KEY_SENSOR_ASSIST = "sensor_assist"
+        private const val KEY_SENSOR_SENS = "sensor_sensitivity"
         private const val KEY_WHITELIST = "whitelist"
 
         /** 默认名单：魅族相机 */

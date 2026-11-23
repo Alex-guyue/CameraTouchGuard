@@ -16,6 +16,12 @@ import kotlin.math.hypot
  *
  * 压强/面积量纲因设备而异 => 用运行峰值 EMA 自动校准（前 6 帧只采样不判定）。
  * 任何高于基线的新值会立刻抬高比值，所以手掌第一次压上来就能命中，无需预先训练。
+ *
+ * v2.1：灵敏度滑块改为"全范围映射"——从极保守（几乎只有标准多指手势触发）
+ * 到极激进（手掌一搭即触发），拉满全行程，保证滑块调整有真实手感：
+ *  - 触发时长 320→70ms、900→300ms、1800→300ms 三路同时缩放
+ *  - 双指跨度阈值 45%→23% 屏宽；高灵敏时不再要求"静止"（防捏合误报由时长兜底）
+ *  - 新增 R2b：双指均为大触点时走更短时长（手掌边缘合并触点的典型形态）
  */
 class PalmRawJudge {
 
@@ -24,12 +30,15 @@ class PalmRawJudge {
     private var maxMajorEma = 30f
     private var frames = 0
 
-    // 阈值参数（随灵敏度缩放，configure() 设置）
-    private var tripleMs = 120L
-    private var singleMs = 900L
-    private var twoMs = 600L
-    private var heavyTh = 0.9f
-    private var releaseMs = 400L
+    // 阈值参数（随灵敏度全范围映射，configure() 设置）
+    private var tripleMs = 200L
+    private var singleMs = 1400L
+    private var twoMs = 900L
+    private var heavyTh = 1.0f
+    private var releaseMs = 500L
+    private var twoSpan = 0.45f
+    private var requireStatic = true
+    private var twoLargeMs = 450L
 
     // 帧间移动（区分静止双指与捏合变焦）
     private var lastPositions: Map<Int, Pair<Int, Int>> = emptyMap()
@@ -42,16 +51,22 @@ class PalmRawJudge {
     private var emptySince = 0L
     private var lastFeed = 0L
 
-    /** 灵敏度（prefs.sensitivity，典型 0.10~0.50）映射到各阈值 */
+    /** 灵敏度（prefs.sensitivity 0.05~0.60）全范围映射到各阈值 */
     fun configure(sensitivity: Float) {
-        val t = ((sensitivity - 0.10f) / 0.40f).coerceIn(0f, 1f)
-        tripleMs = (200 - 120 * t).toLong()      // 200ms(低) → 80ms(高)
-        singleMs = (1400 - 900 * t).toLong()     // 1400ms → 500ms
-        heavyTh = 1.0f - 0.25f * t               // 1.0 → 0.75
-        releaseMs = (500 - 200 * t).toLong()     // 500ms → 300ms
+        val t = ((sensitivity - 0.05f) / 0.55f).coerceIn(0f, 1f)
+        tripleMs = (320 - 250 * t).toLong()          // 320ms(低) → 70ms(高)
+        singleMs = (1800 - 1500 * t).toLong()        // 1800ms → 300ms
+        heavyTh = 1.15f - 0.55f * t                  // 1.15(几乎不触发) → 0.60
+        releaseMs = (550 - 250 * t).toLong()         // 550ms → 300ms
+        twoMs = (900 - 600 * t).toLong()             // 900ms → 300ms
+        twoSpan = 0.45f - 0.22f * t                  // 跨度阈值 45%屏宽 → 23%
+        requireStatic = t < 0.75f                    // 高灵敏时不再要求静止
+        twoLargeMs = (450 - 250 * t).toLong()        // 双大触点加速路径
         ErrorLog.log(
             "Raw",
-            "参数(灵敏度=$sensitivity): triple=${tripleMs}ms single=${singleMs}ms two=${twoMs}ms heavy=$heavyTh release=${releaseMs}ms"
+            "参数(灵敏度=$sensitivity t=$t): triple=${tripleMs}ms single=${singleMs}ms " +
+                "two=${twoMs}ms twoLarge=${twoLargeMs}ms heavy=$heavyTh release=${releaseMs}ms " +
+                "span=$twoSpan static=$requireStatic"
         )
     }
 
@@ -77,6 +92,14 @@ class PalmRawJudge {
         val pNorm = if (maxPressureEma > 1f) maxP / maxPressureEma else 0f
         val mNorm = if (maxMajorEma > 1f) maxM / maxMajorEma else 0f
         val sizeNorm = maxOf(pNorm, mNorm) // 取压强/面积中较强的信号
+
+        // 大触点计数（手掌边缘被合并成 1~2 个大触点时的典型形态）
+        var nLarge = 0
+        for (c in contacts) {
+            val pn = if (maxPressureEma > 1f) c.pressure / maxPressureEma else 0f
+            val mn = if (maxMajorEma > 1f) c.major / maxMajorEma else 0f
+            if (maxOf(pn, mn) >= heavyTh * 0.75f) nLarge++
+        }
 
         // 帧间移动量（平均每指），用于 R2 的"静止"判定
         var move = 0f
@@ -107,11 +130,14 @@ class PalmRawJudge {
             }
 
             n == 2 -> {
-                val cond = spanX >= 0.35f && static
+                // 宽跨度(不强制静止) 或 双大触点宽跨度
+                val cond = (spanX >= twoSpan && (static || !requireStatic)) ||
+                    (nLarge >= 2 && spanX >= twoSpan * 0.7f)
+                val dur = if (nLarge >= 2) twoLargeMs else twoMs
                 if (cond) {
                     if (twoSince == 0L) twoSince = now
                 } else twoSince = 0L
-                if (twoSince != 0L && now - twoSince >= twoMs) palm = true
+                if (twoSince != 0L && now - twoSince >= dur) palm = true
             }
 
             n == 1 -> {
@@ -134,8 +160,9 @@ class PalmRawJudge {
         if (palm != lastPalm) {
             ErrorLog.log(
                 "Raw",
-                "原始流判定: 手掌=$palm n=$n sizeNorm=${"%.2f".format(sizeNorm)} spanX=${"%.2f".format(spanX)} " +
-                    "pNorm=${"%.2f".format(pNorm)} mNorm=${"%.2f".format(mNorm)} 静止=$static"
+                "原始流判定: 手掌=$palm n=$n nLarge=$nLarge sizeNorm=${"%.2f".format(sizeNorm)} " +
+                    "spanX=${"%.2f".format(spanX)} pNorm=${"%.2f".format(pNorm)} " +
+                    "mNorm=${"%.2f".format(mNorm)} 静止=$static"
             )
         }
         lastPalm = palm

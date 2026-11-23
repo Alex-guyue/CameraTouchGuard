@@ -77,6 +77,22 @@ class SettingsActivity : AppCompatActivity() {
             GuardService.applyInvert() // 触发窗口重排，传感器随开随关
         }
 
+        // 传感器触发灵敏度滑块：0=仅极值（贴紧/全黑）；1=预留更大空间
+        val tvSensorSens = findViewById<TextView>(R.id.tvSensorSens)
+        val sliderSensorSens = findViewById<Slider>(R.id.sliderSensorSens)
+        sliderSensorSens.value = prefs.sensorSensitivity
+        tvSensorSens.text = currentSensorSensText(prefs.sensorSensitivity)
+        sliderSensorSens.addOnChangeListener { _, v, _ ->
+            prefs.sensorSensitivity = v
+            tvSensorSens.text = currentSensorSensText(v)
+        }
+        sliderSensorSens.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) {}
+            override fun onStopTrackingTouch(slider: Slider) {
+                GuardService.applySensorSensitivity()
+            }
+        })
+
         findViewById<MaterialButton>(R.id.btnAddApp).setOnClickListener { showAppPicker() }
         findViewById<MaterialButton>(R.id.btnRefreshMode).setOnClickListener {
             GuardService.refreshDetection()
@@ -109,6 +125,9 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun currentSensitivityText(v: Float): String =
         getString(R.string.sensitivity_desc) + "\n当前阈值：" + (v * 100).toInt() + "%"
+
+    private fun currentSensorSensText(v: Float): String =
+        getString(R.string.sensor_sens_desc) + "\n当前阈值：" + (v * 100).toInt() + "%"
 
     private fun currentOpacityText(v: Float): String =
         getString(R.string.opacity_desc) + "\n当前浓度：" + (v * 100).toInt() + "%"

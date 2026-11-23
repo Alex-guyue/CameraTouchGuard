@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -84,6 +85,21 @@ class GuardService : Service() {
             ACTION_STOP -> {
                 stopForegroundCompat()
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_EXIT -> {
+                // 通知"停止"按钮：完全退出 APP
+                // 先安全关闭守护（移除窗口/停止检测/停止传感器），延迟结束进程，
+                // 让通知栏与系统状态先落盘，再整体退出（所有 Activity 一并关闭）
+                stopForegroundCompat()
+                ErrorLog.log("Guard", "收到完全退出指令")
+                main.postDelayed({
+                    try {
+                        stopSelf()
+                    } catch (_: Throwable) {
+                    }
+                    Runtime.getRuntime().exit(0)
+                }, 350)
                 return START_NOT_STICKY
             }
             else -> {
@@ -206,7 +222,7 @@ class GuardService : Service() {
         // 传感器辅助判定（距离/光线），需持续覆盖才触发
         if (prefs.sensorAssist) {
             sensorMonitor?.stop()
-            sensorMonitor = PalmSensorMonitor(this) { covered ->
+            sensorMonitor = PalmSensorMonitor(this, prefs.sensorSensitivity) { covered ->
                 main.post { handleSensorCovered(covered) }
             }.also { it.start() }
         } else {
@@ -224,28 +240,115 @@ class GuardService : Service() {
         main.postDelayed(rawHeartbeat, 3000)
     }
 
-    /** 小胶囊提示窗（230x56dp，不可触摸）：待命态唯一可见窗口 */
+    /**
+     * 流体云胶囊窗（230x56dp，可触摸）：待命态唯一可见窗口。
+     * 可触摸是为接收"从流体云下滑"手势（主动启动防误触）；胶囊 footprint 很小，
+     * 且 FLAG_NOT_TOUCH_MODAL 保证胶囊区域外的触摸全部透传相机。
+     */
     private fun showPill() {
         val manager = wm ?: return
         if (pillView != null) return
         val pillW = (230 * density).toInt()
         val pillH = (56 * density).toInt()
-        val lpP = overlayLp(pillW, pillH, touchable = false)
+        val lpP = overlayLp(pillW, pillH, touchable = true)
         lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
         lpP.y = if (prefs.inverted) screenHPx - pillH else (10 * density).toInt()
-        pillView = DynamicIslandView(this).also { iv ->
-            iv.setOpacity(prefs.opacity)
-            iv.setBottomAnchored(prefs.inverted)
-            lpPill = lpP
-            try {
-                manager.addView(iv, lpP)
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "添加胶囊失败", t)
-                pillView = null
-                lpPill = null
-            }
-            iv.onShownAsPill()
+        val iv = DynamicIslandView(this)
+        iv.setOpacity(prefs.opacity)
+        iv.setBottomAnchored(prefs.inverted)
+        lpPill = lpP
+        try {
+            manager.addView(iv, lpP)
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "添加胶囊失败", t)
+            lpPill = null
+            return
         }
+        iv.setOnTouchListener(pillTouchListener)
+        iv.showFluid()
+        iv.onShownAsPill()
+        pillView = iv
+    }
+
+    // ---------------- 流体云下拉手势（主动启动防误触，动画跟手） ----------------
+
+    private var pillPullStartY = 0f
+    private var pillPulling = false
+    private var pullProgress = 0f
+    private var pullPanel: DynamicIslandView? = null
+    private var pullLp: WindowManager.LayoutParams? = null
+    private var animIsland: DynamicIslandView? = null
+
+    private val pillTouchListener = View.OnTouchListener { _, e ->
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pillPullStartY = e.rawY
+                pillPulling = false
+                true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val drag = (e.rawY - pillPullStartY) * if (prefs.inverted) -1f else 1f
+                if (!pillPulling && drag > 18f * density && state == STATE_ARMED) beginPull()
+                if (pillPulling) updatePull(drag)
+                true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pillPulling) finishPull()
+                true
+            }
+            else -> true
+        }
+    }
+
+    /** 开始下拉：创建面板窗（进度0），胶囊缩小渐出 */
+    private fun beginPull() {
+        pillPulling = true
+        pullProgress = 0f
+        val manager = wm ?: return
+        val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
+        pullLp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+            .also { it.y = topY }
+        val iv = DynamicIslandView(this)
+        iv.setOpacity(prefs.opacity)
+        iv.setBottomAnchored(prefs.inverted)
+        pullPanel = iv
+        try {
+            manager.addView(iv, pullLp)
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "添加下拉面板失败", t)
+            pullPanel = null
+            pullLp = null
+            pillPulling = false
+            return
+        }
+        pillView?.hideFluid()
+        ErrorLog.log("Guard", "流体云下拉手势开始")
+    }
+
+    /** 拖动跟手：面板进度直接映射拖动距离（无插值） */
+    private fun updatePull(drag: Float) {
+        pullProgress = ((drag - 18f * density) / (halfHeightPx * 0.6f)).coerceIn(0f, 0.9f)
+        pullPanel?.setPullProgress(pullProgress)
+    }
+
+    /** 松手：拉出超过 35% => 正式进入防误触；否则收起动画并恢复胶囊 */
+    private fun finishPull() {
+        pillPulling = false
+        val panel = pullPanel
+        pullPanel = null
+        if (panel == null) return
+        if (pullProgress >= 0.35f) {
+            engage("流体云下拉手势", panel)
+        } else {
+            panel.collapse {
+                try {
+                    wm?.removeView(panel)
+                } catch (_: Throwable) {
+                }
+                pillView?.showFluid()
+            }
+        }
+        pullLp = null
     }
 
     private fun removePill() {
@@ -262,10 +365,10 @@ class GuardService : Service() {
     /** 传感器判定入口：持续覆盖才触发（延迟随灵敏度 800~2400ms）；移开=>延迟退出 */
     private var sensorCoveredNow = false
 
-    /** 传感器触发延迟随灵敏度缩放：灵敏度高 => 更快触发 */
+    /** 传感器触发延迟随"传感器灵敏度"缩放：灵敏度高 => 更快触发 */
     private fun sensorEngageDelayMs(): Long {
-        val t = ((prefs.sensitivity - 0.10f) / 0.40f).coerceIn(0f, 1f)
-        return (2400 - 1600 * t).toLong()
+        val t = prefs.sensorSensitivity.coerceIn(0f, 1f)
+        return (2200 - 1200 * t).toLong()
     }
 
     private val sensorEngageCheck = Runnable {
@@ -300,6 +403,19 @@ class GuardService : Service() {
         }
     }
 
+    /** 传感器灵敏度滑块实时应用（无需重排窗口） */
+    fun reconfigureSensor() {
+        main.post {
+            if (prefs.sensorAssist && state == STATE_ARMED) {
+                sensorMonitor?.stop()
+                sensorMonitor = PalmSensorMonitor(this, prefs.sensorSensitivity) { covered ->
+                    main.post { handleSensorCovered(covered) }
+                }.also { it.start() }
+                ErrorLog.log("Sensor", "传感器灵敏度已应用: ${prefs.sensorSensitivity}")
+            }
+        }
+    }
+
     /** 反转开关变化后立即重排窗口（仅实例内部使用） */
     private fun applyInvertNow() {
         main.post {
@@ -328,7 +444,7 @@ class GuardService : Service() {
         main.removeCallbacks(sensorReleaseCheck)
         main.removeCallbacks(rawHeartbeat)
         val manager = wm ?: return
-        listOfNotNull(interceptView, islandView, pillView).forEach {
+        listOfNotNull(interceptView, islandView, pillView, animIsland, pullPanel).forEach {
             try {
                 manager.removeView(it)
             } catch (t: Throwable) {
@@ -343,8 +459,11 @@ class GuardService : Service() {
         lpPill = null
     }
 
-    /** 展开拦截：此时才添加覆盖半屏的拦截窗与灵动岛面板（reason 记入日志便于回溯） */
-    private fun engage(reason: String) {
+    /**
+     * 展开拦截：添加覆盖半屏的拦截窗与流体云面板。
+     * pulledPanel 非空时为"流体云下拉手势"路径——面板窗口已随拖动创建并跟手，直接接管。
+     */
+    private fun engage(reason: String, pulledPanel: DynamicIslandView? = null) {
         if (state != STATE_ARMED || interceptView != null) return
         val manager = wm ?: return
         state = STATE_ENGAGED
@@ -363,20 +482,32 @@ class GuardService : Service() {
                 lpIntercept = null
             }
         }
-        val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
-        lpW.y = topY
-        islandView = DynamicIslandView(this).also { iv ->
+
+        if (pulledPanel != null) {
+            // 下拉手势路径：进度已跟手，接管后展开到全屏
+            islandView = pulledPanel
+            lpIsland = pullLp
+            pullLp = null
+            pulledPanel.expand()
+        } else {
+            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+            lpW.y = topY
+            val iv = DynamicIslandView(this)
             iv.setOpacity(prefs.opacity)
             iv.setBottomAnchored(prefs.inverted)
             lpIsland = lpW
             try {
                 manager.addView(iv, lpW)
             } catch (t: Throwable) {
-                ErrorLog.err("Guard", "添加灵动岛失败", t)
+                ErrorLog.err("Guard", "添加流体云失败", t)
                 islandView = null
                 lpIsland = null
+            } finally {
+                if (islandView === iv) {
+                    iv.showFluid()
+                    iv.expand()
+                }
             }
-            iv.expand()
         }
         removePill()
         ErrorLog.log("Guard", "防误触生效（$reason）")
@@ -384,29 +515,39 @@ class GuardService : Service() {
         GuardBus.notifyUi()
     }
 
-    /** 取消防误触：移除半屏窗口，恢复小胶囊，触摸回到原生透传 */
+    /**
+     * 取消防误触：拦截层立即移除（触摸回归原生透传）；
+     * 面板播放"收起动画"（胶囊形变 + 贝塞尔缓动）结束后再移除窗口、恢复流体云胶囊。
+     */
     private fun disengage(reason: String = "手掌移开") {
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         val manager = wm
-        islandView?.let { v ->
-            try {
-                manager?.removeView(v)
-            } catch (_: Throwable) {
-            }
-        }
         interceptView?.let { v ->
             try {
                 manager?.removeView(v)
             } catch (_: Throwable) {
             }
         }
-        islandView = null
-        lpIsland = null
         interceptView = null
         lpIntercept = null
-        showPill()
+        val iv = islandView
+        islandView = null
+        lpIsland = null
+        if (iv != null) {
+            animIsland = iv
+            iv.collapse {
+                try {
+                    manager?.removeView(iv)
+                } catch (_: Throwable) {
+                }
+                if (animIsland === iv) animIsland = null
+                showPill()
+            }
+        } else {
+            showPill()
+        }
         streamActive = false
         prevScore = 0f
         lockoutUntil = System.currentTimeMillis() + LOCKOUT_MS
@@ -594,10 +735,35 @@ class GuardService : Service() {
 
     // ---------------- 视图 ----------------
 
-    /** 拦截层：仅 ENGAGED 态可触摸（拦截），ARMED 态不可触摸（触摸原生透传给相机） */
+    /**
+     * 拦截层：仅 ENGAGED 态可触摸（拦截）。
+     * 手势取消：严格上滑（横向偏移 < 40dp、纵向 > 60dp）主动解除防误触；
+     * 反转模式（面板在底部）镜像为严格下滑。取消动画无需跟手。
+     */
     private inner class InterceptView(ctx: Context) : View(ctx) {
+        private var downX = 0f
+        private var downY = 0f
+        private var fired = false
+
         override fun onTouchEvent(e: MotionEvent): Boolean {
             onTouch(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX
+                    downY = e.rawY
+                    fired = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!fired && state == STATE_ENGAGED) {
+                        val dy = (downY - e.rawY) * if (prefs.inverted) -1f else 1f
+                        val dx = kotlin.math.abs(e.rawX - downX)
+                        if (dy > 60f * density && dx < 40f * density) {
+                            fired = true
+                            disengage("严格上滑手势取消")
+                        }
+                    }
+                }
+            }
             return true
         }
     }
@@ -651,6 +817,12 @@ class GuardService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
+        // 原生通知操作按钮"停止"：完全退出 APP
+        val stopPi = PendingIntent.getService(
+            this, 1,
+            Intent(this, GuardService::class.java).setAction(ACTION_EXIT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_guard)
             .setContentTitle(getString(R.string.notif_title))
@@ -662,6 +834,13 @@ class GuardService : Service() {
                 )
             )
             .setContentIntent(pi)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    getString(R.string.notif_stop),
+                    stopPi
+                ).build()
+            )
             .setOngoing(true)
             .build()
     }
@@ -694,6 +873,7 @@ class GuardService : Service() {
     companion object {
         const val ACTION_START = "com.cameratouchguard.app.action.START"
         const val ACTION_STOP = "com.cameratouchguard.app.action.STOP"
+        const val ACTION_EXIT = "com.cameratouchguard.app.action.EXIT"
         private const val CHANNEL_ID = "guard_channel"
         private const val NOTIF_ID = 1
         private const val LOCKOUT_MS = 350L
@@ -712,6 +892,10 @@ class GuardService : Service() {
 
         fun applyInvert() {
             instance?.applyInvertNow()
+        }
+
+        fun applySensorSensitivity() {
+            instance?.reconfigureSensor()
         }
     }
 }

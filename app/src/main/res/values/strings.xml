@@ -68,6 +68,9 @@
     <string name="invert_desc">开启后防误触区域变为下半屏，灵动岛提示显示在屏幕底部</string>
     <string name="sensor_title">传感器辅助判定</string>
     <string name="sensor_desc">距离/光线传感器持续覆盖 1.5 秒后自动触发（默认关闭：握持姿势可能误报）。主判定依赖 Shizuku/Root 的驱动级触摸流</string>
+    <string name="notif_stop">停止</string>
+    <string name="sensor_sens_title">传感器触发灵敏度</string>
+    <string name="sensor_sens_desc">拉到最低：仅极值（完全贴紧屏幕/近乎全黑）才触发；调高则预留更多距离与亮度空间，更快触发</string>
     <string name="mode_btn_pref">选择首选检测模式</string>
     <string name="mode_pick_title">首选检测模式</string>
     <string name="sec_logs">运行日志</string>
