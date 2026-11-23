@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         val chipA11y = findViewById<Chip>(R.id.chipA11y)
         val chipUsage = findViewById<Chip>(R.id.chipUsage)
 
-        ivLogo.setImageResource(R.drawable.ic_app_logo)
+        ivLogo.setImageResource(R.mipmap.ic_launcher)
 
         swGuard.setOnCheckedChangeListener { _, checked ->
             prefs.guardEnabled = checked

@@ -21,12 +21,15 @@ class ShizukuForegroundDetector : ForegroundDetector {
 
     override fun pollOnce(): String? {
         return try {
-            ForegroundParser.parse(
-                ShellRunner.exec(
-                    "dumpsys activity activities | grep -m3 -E \"topResumedActivity|mResumedActivity\";" +
-                        "dumpsys window | grep -m1 \"mCurrentFocus\""
-                )
+            var p = ForegroundParser.parse(
+                ShellRunner.exec("dumpsys activity activities | grep -m1 topResumedActivity")
             )
+            if (p == null) {
+                p = ForegroundParser.parse(
+                    ShellRunner.exec("dumpsys window | grep -m1 \"mCurrentFocus\"")
+                )
+            }
+            p
         } catch (t: Throwable) {
             null
         }
@@ -49,11 +52,16 @@ class ShizukuForegroundDetector : ForegroundDetector {
     private fun poll() {
         if (!running) return
         val t0 = SystemClock.elapsedRealtime()
-        val out = ShellRunner.exec(
-            "dumpsys activity activities | grep -m3 -E \"topResumedActivity|mResumedActivity\";" +
-                "dumpsys window | grep -m1 \"mCurrentFocus\""
+        val t0 = SystemClock.elapsedRealtime()
+        // 轻量化：先查 activity 层 topResumedActivity（比 dumpsys window 快得多），空了才查焦点窗口
+        var pkg = ForegroundParser.parse(
+            ShellRunner.exec("dumpsys activity activities | grep -m1 topResumedActivity")
         )
-        val pkg = ForegroundParser.parse(out)
+        if (pkg == null) {
+            pkg = ForegroundParser.parse(
+                ShellRunner.exec("dumpsys window | grep -m1 \"mCurrentFocus\"")
+            )
+        }
         if (pkg != null && pkg != lastPkg) {
             lastPkg = pkg
             callback?.invoke(pkg)
@@ -72,6 +80,6 @@ class ShizukuForegroundDetector : ForegroundDetector {
     }
 
     companion object {
-        private const val POLL_MS = 900L
+        private const val POLL_MS = 1200L
     }
 }

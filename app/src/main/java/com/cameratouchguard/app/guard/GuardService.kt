@@ -21,6 +21,8 @@ import com.cameratouchguard.app.Prefs
 import com.cameratouchguard.app.GuardBus
 import com.cameratouchguard.app.R
 import com.cameratouchguard.app.overlay.DynamicIslandView
+import com.cameratouchguard.app.service.IShellTouchCallback
+import com.cameratouchguard.app.service.TouchContact
 
 /**
  * 核心守护服务：
@@ -181,8 +183,8 @@ class GuardService : Service() {
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
-        // 整个半屏都是可触摸热区（手掌判定 + 手指透传都在这里发生）
-        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
+        // 待命态不可触摸：相机收到原生触摸（零延迟）；手掌判定由原始触摸流+传感器完成
+        val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
         lpI.y = topY
         val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
         lpW.y = topY
@@ -218,6 +220,25 @@ class GuardService : Service() {
             sensorMonitor = PalmSensorMonitor(this) { covered ->
                 main.post { handleSensorCovered(covered) }
             }.also { it.start() }
+        }
+
+        // Shizuku/Root 通道：启动驱动级原始触摸流（多指/压强/跨度全屏判定）
+        startRawStream()
+    }
+
+    /** 待命态不触摸（原生透传），生效态可触摸（拦截） */
+    private fun setInterceptTouchable(touchable: Boolean) {
+        val lp = lpIntercept ?: return
+        val v = interceptView ?: return
+        lp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+            (if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0)
+        try {
+            wm?.updateViewLayout(v, lp)
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "更新窗口触摸属性失败", t)
         }
     }
 
@@ -262,6 +283,7 @@ class GuardService : Service() {
     private fun detachWindows() {
         sensorMonitor?.stop()
         sensorMonitor = null
+        stopRawStream()
         val manager = wm ?: return
         listOfNotNull(interceptView, islandView).forEach {
             try {
@@ -281,10 +303,10 @@ class GuardService : Service() {
         if (state != STATE_ARMED) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
-        interceptView?.cancelReplay()
+        setInterceptTouchable(true) // 生效中：拦截半屏触摸
         islandView?.setOpacity(prefs.opacity)
         islandView?.expand()
-        ErrorLog.log("Guard", "防误触生效（手掌覆盖，屏蔽半屏）")
+        ErrorLog.log("Guard", "防误触生效（手掌覆盖，屏蔽半屏触摸）")
         updateNotification()
         GuardBus.notifyUi()
     }
@@ -294,6 +316,7 @@ class GuardService : Service() {
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
+        setInterceptTouchable(false) // 回到待命：触摸原生透传给相机
         islandView?.collapse()
         streamActive = false
         prevScore = 0f
@@ -302,7 +325,7 @@ class GuardService : Service() {
         GuardBus.notifyUi()
     }
 
-    // ---------------- 触摸事件入口 ----------------
+    // ---------------- 触摸事件入口（仅 ENGAGED 态可收到：拦截层只在生效中可触摸） ----------------
 
     fun onTouch(e: MotionEvent) {
         val action = e.actionMasked
@@ -311,106 +334,101 @@ class GuardService : Service() {
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             streamActive = false
         }
-
         val sc = detector.score(e, density, (interceptView?.width ?: 0).toFloat())
-        val now = System.currentTimeMillis()
-
-        when (state) {
-            STATE_ARMED -> {
-                if (action == MotionEvent.ACTION_DOWN) {
-                    interceptView?.beginGesture(e)
-                }
-                if (sc >= prefs.sensitivity && now >= lockoutUntil) {
-                    ErrorLog.log(
-                        "Guard",
-                        "手掌判定命中 sc=${String.format(java.util.Locale.US, "%.2f", sc)} " +
-                            "pts=${e.pointerCount} 阈值=${prefs.sensitivity}"
-                    )
-                    engage()
-                    return
-                }
+        if (state == STATE_ENGAGED) {
+            // 面积瞬间变小或全部抬起 => 立即取消（带退出动画）
+            val collapsed = detector.collapsed(prevScore, sc)
+            if (collapsed || !streamActive) {
+                disengage()
+                return
             }
-            STATE_ENGAGED -> {
-                // 面积瞬间变小或全部抬起 => 立即取消（带退出动画）
-                val collapsed = detector.collapsed(prevScore, sc)
-                if (collapsed || !streamActive) {
-                    disengage()
-                    return
-                }
-            }
-            else -> Unit
         }
         prevScore = sc
     }
 
+    // ---------------- 原始触摸流（Shizuku/Root：getevent 驱动级数据，全半屏手掌判定） ----------------
+
+    private val rawJudge = PalmRawJudge()
+    private var rawStreamOn = false
+
+    private val touchCallback = object : IShellTouchCallback.Stub() {
+        override fun onFrame(contacts: Array<out TouchContact>?) {
+            val list = contacts?.filterNotNull() ?: emptyList()
+            main.post { handleRawFrame(list) }
+        }
+    }
+
+    private fun handleRawFrame(all: List<TouchContact>) {
+        if (state == STATE_IDLE) return
+        val halfH = halfHeightPx
+        val list = if (prefs.inverted) all.filter { it.y >= halfH } else all.filter { it.y < halfH }
+        val palm = rawJudge.feed(
+            list,
+            resources.displayMetrics.widthPixels.toFloat(),
+            halfH.toFloat(),
+            System.currentTimeMillis()
+        )
+        when {
+            palm && state == STATE_ARMED &&
+                System.currentTimeMillis() >= lockoutUntil -> {
+                ErrorLog.log("Guard", "原始触摸流判定手掌覆盖 => 触发防误触")
+                engage()
+            }
+
+            !palm && state == STATE_ENGAGED -> {
+                // 原始流恢复（触点清空）=> 延迟退出（与传感器共用退出检查）
+                main.removeCallbacks(sensorReleaseCheck)
+                main.postDelayed(sensorReleaseCheck, 400)
+            }
+        }
+    }
+
+    private fun startRawStream() {
+        if (rawStreamOn) return
+        if (ShellRunner.channel != ShellRunner.Channel.ROOT &&
+            ShellRunner.channel != ShellRunner.Channel.SHIZUKU
+        ) return
+        Thread {
+            if (!ShellRunner.ensureRemoteNow()) {
+                ErrorLog.log("Raw", "UserService 未就绪，原始触摸流未启动")
+                return@Thread
+            }
+            val svc = ShellRunner.remoteService() ?: return@Thread
+            try {
+                svc.startTouchStream(
+                    touchCallback,
+                    resources.displayMetrics.widthPixels,
+                    halfHeightPx,
+                    prefs.inverted
+                )
+                rawStreamOn = true
+                ErrorLog.log("Raw", "原始触摸流已启动 channel=${ShellRunner.channel}")
+            } catch (t: Throwable) {
+                ErrorLog.err("Raw", "启动触摸流失败", t)
+            }
+        }.start()
+    }
+
+    private fun stopRawStream() {
+        if (!rawStreamOn) return
+        rawStreamOn = false
+        rawJudge.reset()
+        Thread {
+            try {
+                ShellRunner.remoteService()?.stopTouchStream()
+                ErrorLog.log("Raw", "原始触摸流已停止")
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     // ---------------- 视图 ----------------
 
+    /** 拦截层：仅 ENGAGED 态可触摸（拦截），ARMED 态不可触摸（触摸原生透传给相机） */
     private inner class InterceptView(ctx: Context) : View(ctx) {
-        private var downX = 0f
-        private var downY = 0f
-        private var lastX = 0f
-        private var lastY = 0f
-        private var downAt = 0L
-        private var tracking = false
-
-        fun beginGesture(e: MotionEvent) {
-            downX = e.rawX
-            downY = e.rawY
-            lastX = downX
-            lastY = downY
-            downAt = System.currentTimeMillis()
-            tracking = true
-        }
-
-        fun cancelReplay() {
-            tracking = false
-        }
-
         override fun onTouchEvent(e: MotionEvent): Boolean {
-            val action = e.actionMasked
-            if (tracking && action == MotionEvent.ACTION_MOVE) {
-                lastX = e.rawX
-                lastY = e.rawY
-            }
             onTouch(e)
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                if (action == MotionEvent.ACTION_UP && tracking && state == STATE_ARMED) {
-                    maybeReplay()
-                }
-                tracking = false
-            }
             return true
-        }
-
-        /** 手指操作透传：点按/滑动回放（raw 坐标为屏幕绝对坐标，兼容上下反转） */
-        private fun maybeReplay() {
-            val dt = System.currentTimeMillis() - downAt
-            val dist = kotlin.math.hypot(
-                (lastX - downX).toDouble(),
-                (lastY - downY).toDouble()
-            ).toFloat()
-            val maxReplayDist = 40f * density
-            when (ShellRunner.channel) {
-                ShellRunner.Channel.ROOT, ShellRunner.Channel.SHIZUKU -> Thread {
-                    if (dist < maxReplayDist && dt < 320) {
-                        ShellRunner.forwardTap(downX.toInt(), downY.toInt())
-                    } else {
-                        ShellRunner.forwardSwipe(
-                            downX.toInt(), downY.toInt(),
-                            lastX.toInt(), lastY.toInt(),
-                            dt.toInt().coerceIn(80, 1000)
-                        )
-                    }
-                }.start()
-                ShellRunner.Channel.NONE -> {
-                    val svc = GuardBus.a11yService ?: return
-                    if (dist < maxReplayDist && dt < 320) {
-                        svc.forwardTap(downX, downY)
-                    } else {
-                        svc.forwardSwipe(downX, downY, lastX, lastY, dt.coerceIn(80, 1000))
-                    }
-                }
-            }
         }
     }
 

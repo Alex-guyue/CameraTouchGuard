@@ -86,7 +86,8 @@ object ShellRunner {
             ComponentName("com.cameratouchguard.app", "com.cameratouchguard.app.service.ShellService")
         )
             .processNameSuffix("cameratouchguard_shell") // Shizuku 要求必填，缺失会 NPE
-            .version(1)
+            // ShellService.kt 有改动时必须递增版本，否则 Shizuku 服务端缓存旧类
+            .version(2)
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 synchronized(lock) {
@@ -124,6 +125,12 @@ object ShellRunner {
             ErrorLog.err("Shell", "preBind 异常", t)
         }
     }
+
+    /** 供原始触摸流等高级功能获取 UserService 接口 */
+    fun remoteService(): IShellService? = synchronized(lock) { remote }
+
+    /** 确保UserService已绑定（须后台线程调用） */
+    fun ensureRemoteNow(): Boolean = ensureRemote()
 
     /**
      * 执行 shell 命令并返回 stdout；失败返回空串。

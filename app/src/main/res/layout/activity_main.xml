@@ -44,7 +44,7 @@
                 android:layout_height="72dp"
                 android:layout_gravity="center_horizontal"
                 android:contentDescription="@string/app_name"
-                android:src="@drawable/ic_app_logo" />
+                android:src="@mipmap/ic_launcher" />
 
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/swGuard"
