@@ -24,6 +24,8 @@ class ShellService : IShellService.Stub() {
     @Volatile private var streamLines = 0L
     private var emittedFrames = 0L
     @Volatile private var badLines = 0L
+    @Volatile private var firstLineSample = ""
+    @Volatile private var inputDiag = ""
 
     override fun exec(cmd: String): String {
         return try {
@@ -41,50 +43,97 @@ class ShellService : IShellService.Stub() {
         touchCb = cb
         if (touchRun) return
         touchRun = true
+        // 一次性诊断：/dev/input 下的触摸设备节点是否可见可读（结果经 streamStats 可见）
+        Thread {
+            try {
+                val p = RUNTIME.exec(arrayOf("sh", "-c", "ls -l /dev/input/event* 2>&1 | head -4"))
+                inputDiag = p.inputStream.bufferedReader().readText()
+                    .take(160).replace('\n', ' ').replace('\r', ' ')
+                try { p.destroy() } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                inputDiag = "diag异常:" + (t.message ?: "?")
+            }
+        }.start()
+
         touchThread = Thread {
+            // 调用变体逐个尝试：-ql → -l（兼容 -q 语义不同的设备）；stderr 并入 stdout 解析
+            val variants = listOf(
+                "getevent -ql /dev/input/event*",
+                "getevent -l /dev/input/event*"
+            )
             while (touchRun) {
-                var p: Process? = null
-                try {
-                    p = RUNTIME.exec(arrayOf("sh", "-c", "getevent -ql /dev/input/event*"))
-                    touchProc = p
-                    val reader = p!!.inputStream.bufferedReader()
-                    val slots = HashMap<Int, IntArray>(5) // slot -> [id,x,y,pressure,major]
-                    reader.forEachLine { line ->
-                        if (!touchRun) return@forEachLine
-                        if (streamLines == 0L) Log.i(TAG, "getevent 首行样本: $line")
-                        streamLines++
-                        val body = line.substringAfterLast(": ").trim()
-                        val parts = body.split(" ").filter { it.isNotEmpty() }
-                        if (parts.size < 3) return@forEachLine
-                        val v = runCatching { parts[2].toInt(16) }.getOrElse {
-                            if (badLines == 0L) Log.w(TAG, "无法解析的事件行: $line")
-                            badLines++
-                            return@forEachLine
-                        }
-                        when (parts[1]) {
-                            "ABS_MT_SLOT" -> { /* 后续事件作用于该槽位 */ touchCurSlot = v }
-                            "ABS_MT_TRACKING_ID" -> {
-                                val s = touchCurSlot
-                                if (v < 0) slots.remove(s) else slots.getOrPut(s) { IntArray(5) }[0] = v
+                var progressed = false
+                for (variant in variants) {
+                    if (!touchRun) break
+                    val before = streamLines
+                    var p: Process? = null
+                    try {
+                        val pb = ProcessBuilder("sh", "-c", variant + " 2>&1")
+                            .redirectErrorStream(true)
+                        p = pb.start()
+                        touchProc = p
+                        val reader = p!!.inputStream.bufferedReader()
+                        // 3.5s 内零输出 => 换下一个变体
+                        val closer = Thread {
+                            try {
+                                Thread.sleep(3500)
+                                if (streamLines <= before) {
+                                    Log.i(TAG, "变体无输出，换下一个: $variant")
+                                    p?.destroy()
+                                }
+                            } catch (_: InterruptedException) {
                             }
-                            "ABS_MT_POSITION_X" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[1] = v
-                            "ABS_MT_POSITION_Y" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[2] = v
-                            "ABS_MT_PRESSURE" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[3] = v
-                            "ABS_MT_TOUCH_MAJOR" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[4] = v
-                            "SYN_REPORT" -> emitFrame(slots)
                         }
+                        closer.isDaemon = true
+                        closer.start()
+                        val slots = HashMap<Int, IntArray>(5)
+                        reader.forEachLine { line ->
+                            if (!touchRun) return@forEachLine
+                            if (streamLines == 0L) {
+                                firstLineSample = line.take(80)
+                                Log.i(TAG, "getevent 首行样本: $line")
+                            }
+                            streamLines++
+                            val body = line.substringAfterLast(": ").trim()
+                            val parts = body.split(" ").filter { it.isNotEmpty() }
+                            if (parts.size < 3) return@forEachLine
+                            val v = runCatching { parts[2].toInt(16) }.getOrElse {
+                                if (badLines == 0L) Log.w(TAG, "无法解析的事件行: $line")
+                                badLines++
+                                return@forEachLine
+                            }
+                            when (parts[1]) {
+                                "ABS_MT_SLOT" -> touchCurSlot = v
+                                "ABS_MT_TRACKING_ID" -> {
+                                    if (v < 0) slots.remove(touchCurSlot)
+                                    else slots.getOrPut(touchCurSlot) { IntArray(5) }[0] = v
+                                }
+                                "ABS_MT_POSITION_X" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[1] = v
+                                "ABS_MT_POSITION_Y" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[2] = v
+                                "ABS_MT_PRESSURE" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[3] = v
+                                "ABS_MT_TOUCH_MAJOR" -> slots.getOrPut(touchCurSlot) { IntArray(5) }[4] = v
+                                "SYN_REPORT" -> emitFrame(slots)
+                            }
+                        }
+                        try { closer.interrupt() } catch (_: Throwable) {}
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "stream ended: ${t.message}")
+                    } finally {
+                        try { p?.destroy() } catch (_: Throwable) {}
+                        touchProc = null
                     }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "getevent stream ended: ${t.message}")
-                } finally {
-                    try { p?.destroy() } catch (_: Throwable) {}
-                    touchProc = null
+                    progressed = streamLines > before
+                    if (progressed) break // 该变体有效；若进程自然退出，外层循环会用同一列表重试
                 }
-                if (touchRun) {
-                    try { Thread.sleep(2000) } catch (_: InterruptedException) {}
+                if (!progressed && touchRun) {
+                    Log.w(TAG, "所有 getevent 变体均无输出")
+                    try {
+                        Thread.sleep(2500)
+                    } catch (_: InterruptedException) {
+                    }
                 }
             }
-        }.also { it.start() }
+        }.start()
         Log.i(TAG, "touch stream started")
     }
 
@@ -116,7 +165,9 @@ class ShellService : IShellService.Stub() {
     }
 
     override fun streamStats(): String =
-        "lines=$streamLines emitted=$emittedFrames bad=$badLines touchRun=$touchRun cb=${touchCb != null}"
+        "lines=$streamLines emitted=$emittedFrames bad=$badLines touchRun=$touchRun " +
+            "first=\"$firstLineSample\" diag=\"$inputDiag\""
+
 
     override fun stopTouchStream() {
         touchRun = false
