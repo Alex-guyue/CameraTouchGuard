@@ -227,9 +227,14 @@ class GuardService : Service() {
                 if (code != Int.MIN_VALUE && data != null) {
                     try {
                         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        // getMediaProjection 在参数异常/重复授权等情况下会返回 null，必须判空后再用
                         val mp = mpm.getMediaProjection(code, data)
-                        startProjection(mp)
-                        ErrorLog.log("Guard", "实时模糊：投屏采集已建立")
+                        if (mp == null) {
+                            ErrorLog.log("Guard", "实时模糊：getMediaProjection 返回 null（授权数据无效或重复授权）")
+                        } else {
+                            startProjection(mp)
+                            ErrorLog.log("Guard", "实时模糊：投屏采集已建立")
+                        }
                     } catch (t: Throwable) {
                         ErrorLog.err("Guard", "实时模糊：投屏建立失败", t)
                     }
