@@ -84,6 +84,16 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         invalidate()
     }
 
+    /**
+     * 帽区底层快照（Shizuku screencap + 降采样模糊）：
+     * 垫在帽区着色/噪点之下 => 真磨砂（模糊的是真实底层画面）。
+     * 未提供（非 Shizuku 模式/抓取失败）时帽区自动回退为纯磨砂拟态。
+     */
+    fun setCapBackdrop(bmp: android.graphics.Bitmap?) {
+        body.capBackdrop = bmp
+        body.invalidate()
+    }
+
     /** 胶囊圆角轮廓裁剪（配合 FLAG_BLUR_BEHIND：模糊区域跟随胶囊形状） */
     fun setRoundOutline(radiusPx: Int) {
         outlineProvider = object : ViewOutlineProvider() {
@@ -207,6 +217,9 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         var alphaScale = 1f
         var breath = 0f
 
+        /** 帽区底层模糊快照（预裁剪为帽区尺寸） */
+        var capBackdrop: android.graphics.Bitmap? = null
+
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
 
@@ -288,14 +301,20 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
                 RectF(r.left, capRectTop, r.right, capRectBottom),
                 radiiCap, Path.Direction.CW
             )
-            // 1) 多段渐变罩：边缘侧较深 -> 接缝侧全透明
+            // 0) 底层模糊快照（Shizuku 抓取的底层画面，已预模糊、预裁剪为帽区尺寸）
+            capBackdrop?.let { bmp ->
+                if (!bmp.isRecycled) {
+                    canvas.drawBitmap(bmp, null, RectF(r.left, capRectTop, r.right, capRectBottom), paint)
+                }
+            }
+            // 1) 多段渐变罩：边缘侧较深 -> 接缝侧全透明（垫快照时降低着色，让模糊画面透出）
             paint.shader = LinearGradient(
                 0f,
                 if (bottomAnchored) capRectBottom else capRectTop,
                 0f,
                 if (bottomAnchored) capRectTop else capRectBottom,
-                applyAlpha(dark, capTint),
-                applyAlpha(dark, capTint * 0.62f),
+                applyAlpha(dark, if (capBackdrop != null) capTint * 0.45f else capTint),
+                applyAlpha(dark, if (capBackdrop != null) capTint * 0.28f else capTint * 0.62f),
                 applyAlpha(dark, 0f),
                 Shader.TileMode.CLAMP
             )

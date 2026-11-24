@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.graphics.drawable.Icon
 import android.os.Handler
@@ -33,6 +35,8 @@ import com.cameratouchguard.app.service.TouchContact
  *  4. 普通手指操作通过手势回放透传给下层应用
  *  5. 前台短暂切换到多任务/通知栏等过渡界面时带迟滞，不立即退出
  */
+import java.io.FileInputStream
+
 class GuardService : Service() {
 
     private lateinit var prefs: Prefs
@@ -524,9 +528,52 @@ class GuardService : Service() {
             }
         }
         removePill()
+        captureBackdrop()
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
+    }
+
+    /**
+     * Shizuku 模式专属：screencap 抓取当前底层画面 => 帽区真模糊。
+     * 拦截层生效后底层内容静止（触摸被拦截），单帧快照即为最终效果；
+     * App 对"自己的位图"做降采样模糊（双线性两级缩放，CPU 一次、运行时零成本），
+     * 不依赖 ROM 的跨窗口模糊能力，也绝不影响流体云以外的任何区域。
+     * 非 Shizuku 模式（Root/无障碍/普通）自动跳过，帽区回退为磨砂拟态。
+     */
+    private fun captureBackdrop() {
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
+        Thread {
+            try {
+                val path = "/data/local/tmp/guard_cap.png"
+                // shell 身份写入 /data/local/tmp（shell 可写），chmod 644 后应用可读
+                ShellRunner.exec("screencap -p $path && chmod 644 $path")
+                val raw = FileInputStream(path).use { BitmapFactory.decodeStream(it) }
+                    ?: run {
+                        ErrorLog.log("Guard", "背景抓取：解码失败")
+                        return@Thread
+                    }
+                val capH = (halfHeightPx / 3f + 12f * density).toInt()
+                    .coerceIn(8, raw.height)
+                val src = if (prefs.inverted) {
+                    Bitmap.createBitmap(raw, 0, (raw.height - capH).coerceAtLeast(0), raw.width, capH)
+                } else {
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, capH)
+                }
+                // 两级降采样/升采样 = 平滑模糊（最佳性能实践：无 RenderScript、无合成器依赖）
+                val smallW = (src.width / 14).coerceAtLeast(8)
+                val small = Bitmap.createScaledBitmap(src, smallW, (capH / 14).coerceAtLeast(8), true)
+                val blurred = Bitmap.createScaledBitmap(small, src.width, capH, true)
+                main.post {
+                    islandView?.setCapBackdrop(blurred)
+                }
+                if (src !== raw) src.recycle()
+                raw.recycle()
+                ErrorLog.log("Guard", "背景抓取成功：帽区模糊已应用")
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "背景抓取失败", t)
+            }
+        }.start()
     }
 
     /**

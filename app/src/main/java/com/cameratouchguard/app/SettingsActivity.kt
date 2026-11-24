@@ -239,33 +239,55 @@ class SettingsActivity : AppCompatActivity() {
     private fun showAppPicker() {
         val pm = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps: List<AppInfo> = pm.queryIntentActivities(intent, 0)
-            .asSequence()
-            .mapNotNull { ri ->
-                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
-                if (pkg == packageName) return@mapNotNull null
-                AppInfo(
-                    pkg,
-                    ri.loadLabel(pm)?.toString() ?: pkg,
-                    ri.loadIcon(pm)
-                )
-            }
-            .distinctBy { it.pkg }
-            .sortedBy { it.label }
-            .toList()
 
         val selected = prefs.whitelist.toMutableSet()
         val dialog = BottomSheetDialog(this)
         val view = layoutInflater.inflate(R.layout.sheet_app_picker, null)
         val rv = view.findViewById<RecyclerView>(R.id.rvApps)
+        val loading = view.findViewById<View>(R.id.loadingGroup)
+        val btnConfirm = view.findViewById<MaterialButton>(R.id.btnConfirm)
         rv.layoutManager = LinearLayoutManager(this)
-        rv.adapter = PickerAdapter(apps, selected)
-        view.findViewById<MaterialButton>(R.id.btnConfirm).setOnClickListener {
+
+        // 对话框立即弹出（MD 圆形进度指示），应用列表在后台线程加载：
+        // 应用较多时 queryIntentActivities + loadLabel/loadIcon 需要数秒，主线程同步加载会像"没反应"
+        btnConfirm.setOnClickListener {
             prefs.saveWhitelist(selected)
             rebuildWhitelistChips()
             dialog.dismiss()
         }
         dialog.setContentView(view)
         dialog.show()
+
+        Thread {
+            val apps: List<AppInfo> = try {
+                pm.queryIntentActivities(intent, 0)
+                    .asSequence()
+                    .mapNotNull { ri ->
+                        val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                        if (pkg == packageName) return@mapNotNull null
+                        AppInfo(
+                            pkg,
+                            ri.loadLabel(pm)?.toString() ?: pkg,
+                            ri.loadIcon(pm)
+                        )
+                    }
+                    .distinctBy { it.pkg }
+                    .sortedBy { it.label }
+                    .toList()
+            } catch (t: Throwable) {
+                emptyList()
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                loading.visibility = View.GONE
+                rv.visibility = View.VISIBLE
+                btnConfirm.visibility = View.VISIBLE
+                if (apps.isEmpty()) {
+                    Toast.makeText(this, R.string.app_picker_empty, Toast.LENGTH_SHORT).show()
+                } else {
+                    rv.adapter = PickerAdapter(apps, selected)
+                }
+            }
+        }.start()
     }
 }
