@@ -48,6 +48,11 @@ class Prefs(context: Context) {
 
     /** 传感器辅助判定（距离/光线）：持续覆盖 1.5 秒才触发。默认关闭——
      *  握持姿势可能让距离传感器持续报"近"，引发误触发；主判定靠原始触摸流 */
+    /** 实验室：实时模糊背景（MediaProjection 采集，默认关） */
+    var realtimeBlur: Boolean
+        get() = sp.getBoolean(KEY_REALTIME_BLUR, false)
+        set(v) = sp.edit().putBoolean(KEY_REALTIME_BLUR, v).apply()
+
     var sensorAssist: Boolean
         get() = sp.getBoolean(KEY_SENSOR_ASSIST, false)
         set(v) = sp.edit().putBoolean(KEY_SENSOR_ASSIST, v).apply()
@@ -69,6 +74,7 @@ class Prefs(context: Context) {
         private const val KEY_INVERTED = "inverted"
         private const val KEY_PREF_MODE = "preferred_mode"
         private const val KEY_SENSOR_ASSIST = "sensor_assist"
+        private const val KEY_REALTIME_BLUR = "realtime_blur"
         private const val KEY_SENSOR_SENS = "sensor_sensitivity"
         private const val KEY_WHITELIST = "whitelist"
 

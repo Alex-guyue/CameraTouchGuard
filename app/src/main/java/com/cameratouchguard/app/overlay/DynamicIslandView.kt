@@ -313,9 +313,12 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
                 if (bottomAnchored) capRectBottom else capRectTop,
                 0f,
                 if (bottomAnchored) capRectTop else capRectBottom,
-                applyAlpha(dark, if (capBackdrop != null) capTint * 0.45f else capTint),
-                applyAlpha(dark, if (capBackdrop != null) capTint * 0.28f else capTint * 0.62f),
-                applyAlpha(dark, 0f),
+                intArrayOf(
+                    applyAlpha(dark, if (capBackdrop != null) capTint * 0.45f else capTint),
+                    applyAlpha(dark, if (capBackdrop != null) capTint * 0.28f else capTint * 0.62f),
+                    applyAlpha(dark, 0f)
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
             )
             canvas.drawPath(capPath, paint)

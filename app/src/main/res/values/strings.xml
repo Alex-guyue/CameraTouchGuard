@@ -71,6 +71,12 @@
     <string name="notif_stop">停止</string>
     <string name="app_picker_loading">正在加载应用列表…</string>
     <string name="app_picker_empty">未找到可添加的应用</string>
+    <string name="sec_lab">实验室功能</string>
+    <string name="lab_title">实验室功能</string>
+    <string name="lab_subtitle">试验中的新特性，可能不稳定</string>
+    <string name="lab_realtime_blur">实时模糊背景</string>
+    <string name="lab_realtime_blur_desc">防误触期间持续采集屏幕（1/6 低分辨率），流体云帽区的模糊背景实时流转。开启时需系统投屏授权，采集期间系统会显示投屏提示；所有检测模式可用，关闭立即停止。默认关。</string>
+    <string name="lab_realtime_blur_denied">未授权投屏，实时模糊未开启</string>
     <string name="sensor_sens_title">传感器触发灵敏度</string>
     <string name="sensor_sens_desc">拉到最低：仅极值（完全贴紧屏幕/近乎全黑）才触发；调高则预留更多距离与亮度空间，更快触发</string>
     <string name="mode_btn_pref">选择首选检测模式</string>

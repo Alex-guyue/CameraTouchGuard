@@ -94,6 +94,10 @@ class SettingsActivity : AppCompatActivity() {
         })
 
         findViewById<MaterialButton>(R.id.btnAddApp).setOnClickListener { showAppPicker() }
+        // 实验室功能子菜单
+        findViewById<View>(R.id.cardLab).setOnClickListener {
+            startActivity(android.content.Intent(this, LabActivity::class.java))
+        }
         findViewById<MaterialButton>(R.id.btnRefreshMode).setOnClickListener {
             GuardService.refreshDetection()
             Toast.makeText(this, "已重新检测", Toast.LENGTH_SHORT).show()

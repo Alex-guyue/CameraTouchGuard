@@ -11,6 +11,11 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
@@ -71,6 +76,115 @@ class GuardService : Service() {
      *  从机制上杜绝任何状态机竞态造成的孤儿悬浮窗 */
     private val attachedWindows = LinkedHashSet<View>()
 
+    // ---------- 实验室：实时模糊背景（MediaProjection 低分辨率采集） ----------
+    private var projection: MediaProjection? = null
+    private var blurReader: ImageReader? = null
+    private var blurDisplay: android.hardware.display.VirtualDisplay? = null
+    private val blurScale = 6  // 采集分辨率 1/6（模糊用不到高分辨率，省电省内存）
+    private val blurPoll = object : Runnable {
+        override fun run() {
+            if (state != STATE_ENGAGED) return
+            try {
+                blurReader?.acquireLatestImage()?.let { img ->
+                    imageToBitmap(img)?.let { bmp -> applyLiveBackdrop(bmp) }
+                }
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "实时模糊帧失败", t)
+            }
+            main.postDelayed(this, 280)
+        }
+    }
+
+    private fun startProjection(mp: MediaProjection) {
+        releaseProjection()
+        projection = mp
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                main.post { releaseProjection() }
+            }
+        }, main)
+        val vw = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(16)
+        val vh = (screenHPx / blurScale).coerceAtLeast(16)
+        val reader = ImageReader.newInstance(vw, vh, PixelFormat.RGBA_8888, 2)
+        blurReader = reader
+        blurDisplay = mp.createVirtualDisplay(
+            "guard_realtime_blur", vw, vh, resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface, null, main
+        )
+        if (state == STATE_ENGAGED) main.post(blurPoll)
+    }
+
+    private fun releaseProjection() {
+        main.removeCallbacks(blurPoll)
+        try {
+            blurDisplay?.release()
+        } catch (_: Throwable) {
+        }
+        blurDisplay = null
+        try {
+            blurReader?.close()
+        } catch (_: Throwable) {
+        }
+        blurReader = null
+        try {
+            projection?.stop()
+        } catch (_: Throwable) {
+        }
+        projection = null
+        islandView?.setCapBackdrop(null)
+    }
+
+    /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
+    private fun imageToBitmap(image: Image): Bitmap? = try {
+        val plane = image.planes[0]
+        val buf = plane.buffer
+        buf.rewind()
+        val w = image.width
+        val h = image.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        if (plane.rowStride == w * 4) {
+            out.copyPixelsFromBuffer(buf)
+        } else {
+            val pixels = IntArray(w)
+            for (y in 0 until h) {
+                buf.position(y * plane.rowStride)
+                for (x in 0 until w) pixels[x] = buf.int
+                out.setPixels(pixels, 0, w, 0, y, w, 1)
+            }
+        }
+        out
+    } catch (t: Throwable) {
+        ErrorLog.err("Guard", "实时模糊帧转换失败", t)
+        null
+    } finally {
+        try {
+            image.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 实时帧：裁帽区条带 + 再平滑，垫入帽区 */
+    private fun applyLiveBackdrop(raw: Bitmap) {
+        val island = islandView ?: return
+        try {
+            val capHFull = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, raw.height)
+            val capHScaled = (capHFull * raw.height / screenHPx).coerceIn(8, raw.height)
+            val src = if (prefs.inverted) {
+                Bitmap.createBitmap(raw, 0, (raw.height - capHScaled).coerceAtLeast(0), raw.width, capHScaled)
+            } else {
+                Bitmap.createBitmap(raw, 0, 0, raw.width, capHScaled)
+            }
+            val small = Bitmap.createScaledBitmap(src, (src.width / 2).coerceAtLeast(4), (src.height / 2).coerceAtLeast(4), true)
+            val smooth = Bitmap.createScaledBitmap(small, src.width, src.height, true)
+            main.post { island.setCapBackdrop(smooth) }
+            if (src !== raw) src.recycle()
+            raw.recycle()
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "实时模糊帧处理失败", t)
+        }
+    }
+
 
     /** 传感器恢复（手掌移开）后的延迟退出检查 */
     private val sensorReleaseCheck = Runnable {
@@ -100,6 +214,31 @@ class GuardService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_PROJECTION -> {
+                // 实验室"实时模糊背景"：投屏授权回调窗口内，先升级前台类型（Android 14+ 强制），
+                // 再创建 MediaProjection + 低分辨率 VirtualDisplay（ImageReader RGBA）
+                startForeground(
+                    NOTIF_ID, buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+                val code = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
+                val data = intent.getParcelableExtra<android.content.Intent>(EXTRA_RESULT_DATA)
+                if (code != Int.MIN_VALUE && data != null) {
+                    try {
+                        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val mp = mpm.getMediaProjection(code, data)
+                        startProjection(mp)
+                        ErrorLog.log("Guard", "实时模糊：投屏采集已建立")
+                    } catch (t: Throwable) {
+                        ErrorLog.err("Guard", "实时模糊：投屏建立失败", t)
+                    }
+                }
+                if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
+            }
+            ACTION_PROJECTION_STOP -> {
+                releaseProjection()
+            }
             ACTION_EXIT -> {
                 // 通知"停止"按钮：完全退出 APP
                 // 先置退出标志（拦截在途回调重发通知），再安全关闭守护，
@@ -107,6 +246,7 @@ class GuardService : Service() {
                 // 修复：停止瞬间其它线程的回调可能再次 notify()，进程退出后
                 // 该通知成为孤儿常驻——exiting 标志 + 退出前 cancel 双保险。
                 exiting = true
+                releaseProjection()
                 stopForegroundCompat()
                 ErrorLog.log("Guard", "收到完全退出指令")
                 main.postDelayed({
@@ -453,6 +593,7 @@ class GuardService : Service() {
         main.removeCallbacks(sensorEngageCheck)
         main.removeCallbacks(sensorReleaseCheck)
         main.removeCallbacks(rawHeartbeat)
+        main.removeCallbacks(blurPoll)
         // 注册表全量清除：无论状态机走到哪一步，所有登记过的窗口一律移除
         val manager = wm
         if (manager != null) {
@@ -529,6 +670,7 @@ class GuardService : Service() {
         }
         removePill()
         captureBackdrop()
+        if (prefs.realtimeBlur && projection != null) main.post(blurPoll)
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
@@ -542,6 +684,7 @@ class GuardService : Service() {
      * 非 Shizuku 模式（Root/无障碍/普通）自动跳过，帽区回退为磨砂拟态。
      */
     private fun captureBackdrop() {
+        if (prefs.realtimeBlur && projection != null) return  // 实时模式在跑，静态快照让位
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
         Thread {
             try {
@@ -974,6 +1117,10 @@ class GuardService : Service() {
         const val ACTION_START = "com.cameratouchguard.app.action.START"
         const val ACTION_STOP = "com.cameratouchguard.app.action.STOP"
         const val ACTION_EXIT = "com.cameratouchguard.app.action.EXIT"
+        const val ACTION_PROJECTION = "com.cameratouchguard.app.action.PROJECTION"
+        const val ACTION_PROJECTION_STOP = "com.cameratouchguard.app.action.PROJECTION_STOP"
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "guard_channel"
         private const val NOTIF_ID = 1
         private const val LOCKOUT_MS = 350L
