@@ -10,7 +10,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Shader
+import android.os.HandlerThread
 import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
@@ -81,19 +89,8 @@ class GuardService : Service() {
     private var blurReader: ImageReader? = null
     private var blurDisplay: android.hardware.display.VirtualDisplay? = null
     private val blurScale = 6  // 采集分辨率 1/6（模糊用不到高分辨率，省电省内存）
-    private val blurPoll = object : Runnable {
-        override fun run() {
-            if (state != STATE_ENGAGED) return
-            try {
-                blurReader?.acquireLatestImage()?.let { img ->
-                    imageToBitmap(img)?.let { bmp -> applyLiveBackdrop(bmp) }
-                }
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "实时模糊帧失败", t)
-            }
-            main.postDelayed(this, 280)
-        }
-    }
+    private var blurThread: HandlerThread? = null
+    private var blurHandler: android.os.Handler? = null
 
     private fun startProjection(mp: MediaProjection) {
         releaseProjection()
@@ -112,11 +109,31 @@ class GuardService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface, null, main
         )
-        if (state == STATE_ENGAGED) main.post(blurPoll)
+        // 60 帧模式：逐帧回调（随屏幕刷新率 ~60Hz 推送），后台线程解码+合成渐变模糊
+        val th = HandlerThread("guard_blur").also { it.start() }
+        blurThread = th
+        blurHandler = android.os.Handler(th.looper)
+        reader.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            if (state != STATE_ENGAGED) {
+                try { img.close() } catch (_: Throwable) {}
+                return@setOnImageAvailableListener
+            }
+            try {
+                imageToBitmap(img)?.let { bmp -> applyLiveBackdrop(bmp) }
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "实时模糊帧失败", t)
+            }
+        }, blurHandler)
     }
 
     private fun releaseProjection() {
-        main.removeCallbacks(blurPoll)
+        blurHandler = null
+        try {
+            blurThread?.quitSafely()
+        } catch (_: Throwable) {
+        }
+        blurThread = null
         try {
             blurDisplay?.release()
         } catch (_: Throwable) {
@@ -164,9 +181,8 @@ class GuardService : Service() {
         }
     }
 
-    /** 实时帧：裁帽区条带 + 再平滑，垫入帽区 */
+    /** 实时帧：裁帽区条带 -> 渐变模糊合成 -> 垫入帽区 */
     private fun applyLiveBackdrop(raw: Bitmap) {
-        val island = islandView ?: return
         try {
             val capHFull = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, raw.height)
             val capHScaled = (capHFull * raw.height / screenHPx).coerceIn(8, raw.height)
@@ -175,14 +191,84 @@ class GuardService : Service() {
             } else {
                 Bitmap.createBitmap(raw, 0, 0, raw.width, capHScaled)
             }
-            val small = Bitmap.createScaledBitmap(src, (src.width / 2).coerceAtLeast(4), (src.height / 2).coerceAtLeast(4), true)
-            val smooth = Bitmap.createScaledBitmap(small, src.width, src.height, true)
-            main.post { island.setCapBackdrop(smooth) }
+            val frame = buildGraduatedBackdrop(src)
+            main.post { islandView?.setCapBackdrop(frame) }
             if (src !== raw) src.recycle()
             raw.recycle()
         } catch (t: Throwable) {
             ErrorLog.err("Guard", "实时模糊帧处理失败", t)
         }
+    }
+
+    /**
+     * 渐变模糊帽合成：顶部最模糊，向接缝方向逐渐变清晰。
+     * 三级模糊（重/中/轻）+ DST_IN 软渐隐叠加，各层间无硬边界：
+     *   - 顶部 ~55%：重模糊主导（自顶 100% 渐隐）
+     *   - 中带 ~30%-85%：中模糊补入（3 段渐变）
+     *   - 全程：轻模糊基线铺底
+     */
+    private fun buildGraduatedBackdrop(strip: Bitmap): Bitmap {
+        val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
+        val work = if (strip.width > targetW * 1.5f) {
+            val nh = (strip.height * targetW.toFloat() / strip.width).toInt().coerceAtLeast(8)
+            Bitmap.createScaledBitmap(strip, targetW, nh, true)
+        } else {
+            strip
+        }
+        val w = work.width
+        val h = work.height
+
+        fun blur(src: Bitmap, f: Float): Bitmap {
+            val sw = (w * f).toInt().coerceAtLeast(4)
+            val sh = (h * f).toInt().coerceAtLeast(4)
+            return Bitmap.createScaledBitmap(
+                Bitmap.createScaledBitmap(src, sw, sh, true), w, h, true
+            )
+        }
+        val heavy = blur(work, 0.15f)   // 顶部：非常模糊
+        val medium = blur(work, 0.45f)  // 中带：中等模糊
+        val light = blur(work, 0.75f)   // 基线：轻微模糊
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        // 基线：轻模糊铺满
+        c.drawBitmap(light, 0f, 0f, p)
+
+        // 顶部重模糊层：自顶完全不透明渐隐至 55% 高度
+        val sl1 = c.saveLayer(null, null)
+        c.drawBitmap(heavy, 0f, 0f, p)
+        p.shader = LinearGradient(
+            0f, 0f, 0f, h * 0.55f,
+            intArrayOf(Color.BLACK, Color.TRANSPARENT),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        c.drawRect(0f, 0f, w.toFloat(), h * 0.55f, p)
+        p.xfermode = null
+        p.shader = null
+        c.restoreToCount(sl1)
+
+        // 中层中模糊：30% 渐入、55% 峰值、85% 渐隐
+        val sl2 = c.saveLayer(null, null)
+        c.drawBitmap(medium, 0f, 0f, p)
+        p.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(Color.TRANSPARENT, 0xE6000000.toInt(), Color.TRANSPARENT),
+            floatArrayOf(0.30f, 0.55f, 0.85f), Shader.TileMode.CLAMP
+        )
+        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+        p.xfermode = null
+        p.shader = null
+        c.restoreToCount(sl2)
+
+        if (work !== strip) work.recycle()
+        heavy.recycle()
+        medium.recycle()
+        light.recycle()
+        return out
     }
 
 
@@ -227,7 +313,6 @@ class GuardService : Service() {
                 if (code != Int.MIN_VALUE && data != null) {
                     try {
                         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        // getMediaProjection 在参数异常/重复授权等情况下会返回 null，必须判空后再用
                         val mp = mpm.getMediaProjection(code, data)
                         if (mp == null) {
                             ErrorLog.log("Guard", "实时模糊：getMediaProjection 返回 null（授权数据无效或重复授权）")
@@ -598,7 +683,6 @@ class GuardService : Service() {
         main.removeCallbacks(sensorEngageCheck)
         main.removeCallbacks(sensorReleaseCheck)
         main.removeCallbacks(rawHeartbeat)
-        main.removeCallbacks(blurPoll)
         // 注册表全量清除：无论状态机走到哪一步，所有登记过的窗口一律移除
         val manager = wm
         if (manager != null) {
@@ -675,7 +759,6 @@ class GuardService : Service() {
         }
         removePill()
         captureBackdrop()
-        if (prefs.realtimeBlur && projection != null) main.post(blurPoll)
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
@@ -708,16 +791,14 @@ class GuardService : Service() {
                 } else {
                     Bitmap.createBitmap(raw, 0, 0, raw.width, capH)
                 }
-                // 两级降采样/升采样 = 平滑模糊（最佳性能实践：无 RenderScript、无合成器依赖）
-                val smallW = (src.width / 14).coerceAtLeast(8)
-                val small = Bitmap.createScaledBitmap(src, smallW, (capH / 14).coerceAtLeast(8), true)
-                val blurred = Bitmap.createScaledBitmap(small, src.width, capH, true)
+                // 渐变模糊帽：顶部最模糊 -> 接缝方向逐渐清晰（多级模糊 + DST_IN 软过渡）
+                val frame = buildGraduatedBackdrop(src)
                 main.post {
-                    islandView?.setCapBackdrop(blurred)
+                    islandView?.setCapBackdrop(frame)
                 }
-                if (src !== raw) src.recycle()
+                src.recycle()
                 raw.recycle()
-                ErrorLog.log("Guard", "背景抓取成功：帽区模糊已应用")
+                ErrorLog.log("Guard", "背景抓取成功：渐变模糊帽已应用")
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "背景抓取失败", t)
             }
