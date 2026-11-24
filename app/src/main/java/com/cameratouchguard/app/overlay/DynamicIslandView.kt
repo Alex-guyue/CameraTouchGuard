@@ -2,12 +2,16 @@ package com.cameratouchguard.app.overlay
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -30,9 +34,6 @@ import com.cameratouchguard.app.R
  * 动画：展开/收起 = 胶囊⇄面板形变，贝塞尔缓动；出现/消失 = 缩放 + 渐入渐出。
  */
 class DynamicIslandView(context: Context) : FrameLayout(context) {
-
-    /** 进度变化回调（外部同步模糊帽窗口） */
-    var onProgressChange: ((Float) -> Unit)? = null
 
     private val body = BodyView(context)
     private val text = TextViewLayer(context)
@@ -164,7 +165,6 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         progress = p.coerceIn(0f, 1f)
         body.setProgress(progress)
         text.setProgress(progress)
-        onProgressChange?.invoke(progress)
     }
 
     private fun startBreath() {
@@ -210,6 +210,24 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
 
+        // 磨砂噪点纹理（惰性生成，固定种子保证纹理稳定）
+        private var noiseShader: BitmapShader? = null
+        private fun noise(): BitmapShader {
+            var n = noiseShader
+            if (n == null) {
+                val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+                val px = IntArray(96 * 96)
+                val rnd = java.util.Random(7L)
+                for (i in px.indices) {
+                    px[i] = Color.argb(rnd.nextInt(16), 255, 255, 255)
+                }
+                bmp.setPixels(px, 0, 96, 0, 0, 96, 96)
+                n = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+                noiseShader = n
+            }
+            return n
+        }
+
         fun setProgress(p: Float) = invalidate()
 
         override fun onDraw(canvas: Canvas) {
@@ -227,6 +245,11 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
                 paint.shader = null
                 paint.color = applyAlpha(dark, (opacity * alphaScale).coerceAtMost(1f))
                 canvas.drawRoundRect(r, radius, radius, paint)
+                // 磨砂颗粒（胶囊态）
+                paint.shader = noise()
+                paint.color = applyAlpha(Color.WHITE, 0.05f)
+                canvas.drawRoundRect(r, radius, radius, paint)
+                paint.shader = null
                 if (glow > 0f) {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 2f * dp
@@ -254,20 +277,41 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
             val bodyRectTop = if (bottomAnchored) r.top else seamY
             val bodyRectBottom = if (bottomAnchored) seamY else r.bottom
 
-            // 帽区：屏幕边缘侧圆角 -> 0（紧贴边框），接缝侧由着色渐变柔和过渡
-            paint.shader = null
-            paint.color = applyAlpha(dark, capTint)
-            path.rewind()
+            // 帽区：屏幕边缘侧圆角 -> 0（紧贴边框），全部磨砂拟态画在云内部
+            val capPath = Path()
             val radiiCap = if (bottomAnchored) {
                 floatArrayOf(0f, 0f, 0f, 0f, radiusEdge, radiusEdge, radiusEdge, radiusEdge)
             } else {
                 floatArrayOf(radiusEdge, radiusEdge, radiusEdge, radiusEdge, 0f, 0f, 0f, 0f)
             }
-            path.addRoundRect(
+            capPath.addRoundRect(
                 RectF(r.left, capRectTop, r.right, capRectBottom),
                 radiiCap, Path.Direction.CW
             )
-            canvas.drawPath(path, paint)
+            // 1) 多段渐变罩：边缘侧较深 -> 接缝侧全透明
+            paint.shader = LinearGradient(
+                0f,
+                if (bottomAnchored) capRectBottom else capRectTop,
+                0f,
+                if (bottomAnchored) capRectTop else capRectBottom,
+                applyAlpha(dark, capTint),
+                applyAlpha(dark, capTint * 0.62f),
+                applyAlpha(dark, 0f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawPath(capPath, paint)
+            // 2) 磨砂颗粒
+            paint.shader = noise()
+            paint.color = applyAlpha(Color.WHITE, 0.06f)
+            canvas.drawPath(capPath, paint)
+            // 3) 玻璃高光边缘线（屏幕边缘侧 1.5dp 亮线）
+            paint.shader = null
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.5f * dp
+            paint.color = applyAlpha(Color.WHITE, 0.12f)
+            canvas.drawPath(capPath, paint)
+            paint.style = Paint.Style.FILL
+            paint.shader = null
 
             // 主体区：完全不透明，远端圆角
             if (bodyRectBottom > bodyRectTop + 1f) {

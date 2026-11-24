@@ -21,7 +21,6 @@ import com.cameratouchguard.app.MainActivity
 import com.cameratouchguard.app.Prefs
 import com.cameratouchguard.app.GuardBus
 import com.cameratouchguard.app.R
-import com.cameratouchguard.app.overlay.BlurCapView
 import com.cameratouchguard.app.overlay.DynamicIslandView
 import com.cameratouchguard.app.service.IShellTouchCallback
 import com.cameratouchguard.app.service.TouchContact
@@ -68,9 +67,6 @@ class GuardService : Service() {
      *  从机制上杜绝任何状态机竞态造成的孤儿悬浮窗 */
     private val attachedWindows = LinkedHashSet<View>()
 
-    /** 磨砂模糊帽窗口（仅覆盖面板顶部 1/3 帽区；Twitter/X 顶栏式跨窗口模糊） */
-    private var blurCapView: BlurCapView? = null
-    private var lpBlurCap: WindowManager.LayoutParams? = null
 
     /** 传感器恢复（手掌移开）后的延迟退出检查 */
     private val sensorReleaseCheck = Runnable {
@@ -270,8 +266,7 @@ class GuardService : Service() {
         if (pillView != null) return
         val pillW = (230 * density).toInt()
         val pillH = (56 * density).toInt()
-        // 胶囊窗口带磨砂模糊：blurBehindRadius 的模糊区域被圆角轮廓裁剪成胶囊形状
-        val lpP = overlayLp(pillW, pillH, touchable = true, blurBehind = true, blurRadiusDp = 40)
+        val lpP = overlayLp(pillW, pillH, touchable = true)
         lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
         lpP.y = if (prefs.inverted) screenHPx - pillH else (10 * density).toInt()
         val iv = DynamicIslandView(this)
@@ -361,9 +356,6 @@ class GuardService : Service() {
         } else {
             panel.collapse {
                 detachWindow(panel)
-                detachWindow(blurCapView)
-                blurCapView = null
-                lpBlurCap = null
                 if (state == STATE_ARMED) pillView?.showFluid()
             }
         }
@@ -475,8 +467,6 @@ class GuardService : Service() {
         animIsland = null
         pullPanel = null
         pullLp = null
-        blurCapView = null
-        lpBlurCap = null
         pillPulling = false
         pullProgress = 0f
         lpIntercept = null
@@ -505,38 +495,11 @@ class GuardService : Service() {
             lpIntercept = null
         }
 
-        // 磨砂模糊帽窗口：尺寸=面板顶部 1/3 帽区（+12dp 接缝过渡），z 序在面板之下。
-        // 模糊由 SurfaceFlinger 合成器侧完成（最佳性能实践），只发生在帽区 => X 顶栏式磨砂
-        val capH = halfHeightPx / 3 + (12 * density).toInt()
-        val lpB = overlayLp(
-            WindowManager.LayoutParams.MATCH_PARENT, capH,
-            touchable = false, blurBehind = true, blurRadiusDp = 56
-        )
-        lpB.y = if (prefs.inverted) screenHPx - capH else 0
-        val bc = BlurCapView(this)
-        bc.opacity = prefs.opacity
-        bc.bottomAnchored = prefs.inverted
-        bc.alpha = 0f
-        if (attachWindow(bc, lpB)) {
-            blurCapView = bc
-            lpBlurCap = lpB
-        }
-        try {
-            ErrorLog.log("Guard", "跨窗口模糊可用=${wm?.isCrossWindowBlurEnabled == true}")
-        } catch (_: Throwable) {
-        }
-
-        // 进度同步：流体容器进度驱动模糊帽淡入淡出（帽与面板一体，绝不各自为政）
-        val syncBlur: (DynamicIslandView) -> Unit = { iv ->
-            iv.onProgressChange = { p -> blurCapView?.setProgress(p) }
-        }
-
         if (pulledPanel != null) {
             // 下拉手势路径：进度已跟手，接管后展开到全屏
             islandView = pulledPanel
             lpIsland = pullLp
             pullLp = null
-            syncBlur(pulledPanel)
             pulledPanel.expand()
         } else {
             // 面板窗口本体不带模糊标志：模糊只属于帽区窗口
@@ -549,7 +512,6 @@ class GuardService : Service() {
                 iv.setBottomAnchored(prefs.inverted)
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
-                    syncBlur(iv)
                     iv.showFluid()
                     iv.expand()
                 } else {
@@ -586,9 +548,6 @@ class GuardService : Service() {
             animIsland = iv
             iv.collapse {
                 detachWindow(iv)
-                detachWindow(blurCapView)
-                blurCapView = null
-                lpBlurCap = null
                 if (animIsland === iv) animIsland = null
                 // 关键守卫：只有仍处于"武装待命"才恢复胶囊。
                 // 若动画期间已离开相机（state=IDLE），绝不创建孤儿胶囊
