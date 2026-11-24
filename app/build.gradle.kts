@@ -11,8 +11,8 @@ android {
         applicationId = "com.cameratouchguard.app"
         minSdk = 36
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.2.0"
+        versionCode = 6
+        versionName = "0.1.6"
     }
 
     buildTypes {
