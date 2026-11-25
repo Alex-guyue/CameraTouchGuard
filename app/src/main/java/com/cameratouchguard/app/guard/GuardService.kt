@@ -33,6 +33,7 @@ import android.view.View
 import android.view.WindowManager
 import com.cameratouchguard.app.ErrorLog
 import com.cameratouchguard.app.MainActivity
+import com.cameratouchguard.app.ProjectionBridgeActivity
 import com.cameratouchguard.app.Prefs
 import com.cameratouchguard.app.GuardBus
 import com.cameratouchguard.app.R
@@ -85,10 +86,11 @@ class GuardService : Service() {
     private val attachedWindows = LinkedHashSet<View>()
 
     // ---------- 实验室：实时模糊背景（MediaProjection 低分辨率采集） ----------
+    private var projectionRequested = false
     private var projection: MediaProjection? = null
     private var blurReader: ImageReader? = null
     private var blurDisplay: android.hardware.display.VirtualDisplay? = null
-    private val blurScale = 6  // 采集分辨率 1/6（模糊用不到高分辨率，省电省内存）
+    private val blurScale = 3  // 采集分辨率 1/3（1/6 有马赛克感，1/3 双线性放大后细腻）
     private var blurThread: HandlerThread? = null
     private var blurHandler: android.os.Handler? = null
 
@@ -150,6 +152,7 @@ class GuardService : Service() {
         }
         projection = null
         islandView?.setGlassBackdrop(null, null)
+        pillView?.setScreenGlass(null, 0, 0, 1, 1)
     }
 
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
@@ -192,8 +195,13 @@ class GuardService : Service() {
                 Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
             }
             val (blurBmp, rawBmp) = buildGlassBackdrop(panel)
+            val screenBmp = raw.copy(Bitmap.Config.ARGB_8888, false)
             main.post {
                 islandView?.setGlassBackdrop(blurBmp, rawBmp)
+                pillView?.setScreenGlass(
+                    screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
+                    resources.displayMetrics.widthPixels, screenHPx
+                )
             }
             panel.recycle()
             raw.recycle()
@@ -227,9 +235,10 @@ class GuardService : Service() {
             Bitmap.createScaledBitmap(src, (w * f).toInt().coerceAtLeast(4), (h * f).toInt().coerceAtLeast(4), true),
             w, h, true
         )
-        val heavy = blur(work, lerpF(0.45f, 0.13f, amount))
-        val medium = blur(work, lerpF(0.68f, 0.40f, amount))
-        val light = blur(work, lerpF(0.85f, 0.68f, amount))
+        // 拉满=非常强：重模糊中间图仅 6% 宽度（约 11px），视觉上大面积糊开
+        val heavy = blur(work, lerpF(0.45f, 0.06f, amount))
+        val medium = blur(work, lerpF(0.68f, 0.28f, amount))
+        val light = blur(work, lerpF(0.85f, 0.60f, amount))
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
@@ -266,7 +275,7 @@ class GuardService : Service() {
         p.shader = LinearGradient(
             0f, 0f, 0f, h * 0.45f,
             intArrayOf(
-                Color.argb((255 * lerpF(0.16f, 0.40f, amount)).toInt(), 24, 24, 28),
+                Color.argb((255 * lerpF(0.16f, 0.48f, amount)).toInt(), 24, 24, 28),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
@@ -344,7 +353,13 @@ class GuardService : Service() {
                 if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
             }
             ACTION_PROJECTION_STOP -> {
-                releaseProjection()
+                // Shizuku 模式：实时模糊不受实验室开关约束，保持运行
+                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
+                    ErrorLog.log("Guard", "Shizuku 模式：忽略投影停止请求，实时模糊保持运行")
+                    if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
+                } else {
+                    releaseProjection()
+                }
             }
             ACTION_EXIT -> {
                 // 通知"停止"按钮：完全退出 APP
@@ -476,6 +491,25 @@ class GuardService : Service() {
         halfHeightPx = screenH / 2
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
+
+        // Shizuku 模式：无论实验室开关，实时模糊常开（逐帧 ~60fps 采样）。
+        // 先用 shell appops 静默授权 PROJECT_MEDIA（多数 ROM 跳过系统弹窗），
+        // 再拉起透明桥 Activity 完成 MediaProjection 令牌获取（令牌失效后下次武装自动重试）。
+        if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
+            projectionRequested = true
+            try {
+                ShellRunner.exec("appops set $packageName PROJECT_MEDIA allow")
+            } catch (_: Throwable) {
+            }
+            try {
+                startActivity(
+                    Intent(this, ProjectionBridgeActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                )
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "拉起投影授权桥失败", t)
+            }
+        }
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
@@ -789,7 +823,9 @@ class GuardService : Service() {
      * 非 Shizuku 模式（Root/无障碍/普通）自动跳过，帽区回退为磨砂拟态。
      */
     private fun captureBackdrop() {
-        if (prefs.realtimeBlur && projection != null) return  // 实时模式在跑，静态快照让位
+        if (projection != null && (ShellRunner.channel == ShellRunner.Channel.SHIZUKU || prefs.realtimeBlur)) {
+            return  // 实时帧管线在跑（Shizuku 模式常开 / 实验室开关开启），静态快照让位
+        }
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
         Thread {
             var hidden: List<View> = emptyList()
@@ -818,12 +854,24 @@ class GuardService : Service() {
                     Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
                 }
                 val (blurBmp, rawBmp) = buildGlassBackdrop(src)
+                // 胶囊液态玻璃：全屏归一化底图（窗口原点采样，已排除自身悬浮窗）
+                val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
+                val screenBmp = if (raw.width > targetW * 1.5f) {
+                    val nh = (raw.height * targetW.toFloat() / raw.width).toInt().coerceAtLeast(8)
+                    Bitmap.createScaledBitmap(raw, targetW, nh, true)
+                } else {
+                    raw.copy(raw.config ?: Bitmap.Config.ARGB_8888, false)
+                }
                 main.post {
                     islandView?.setGlassBackdrop(blurBmp, rawBmp)
+                    pillView?.setScreenGlass(
+                        screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
+                        resources.displayMetrics.widthPixels, screenHPx
+                    )
                 }
                 src.recycle()
                 raw.recycle()
-                ErrorLog.log("Guard", "背景抓取成功：融合液态玻璃底图已应用（已排除自身悬浮窗）")
+                ErrorLog.log("Guard", "背景抓取成功：面板+胶囊液态玻璃底图已应用（已排除自身悬浮窗）")
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "背景抓取失败", t)
                 main.post { hidden.forEach { it.visibility = android.view.View.VISIBLE } }
@@ -1053,10 +1101,11 @@ class GuardService : Service() {
 
     /**
      * 拦截层：仅 ENGAGED 态可触摸（拦截）。
-     * 上滑退出（唯一解除方式）：起手必须落在屏幕边框中央的小横条判定区
-     * （90dp 高 × 中央 160dp 宽，视觉条由 DynamicIslandView.drawExitBar 绘制），
-     * 纵向位移 > 60dp、横向 < 40dp、全程 < 700ms => 严格上滑，震动反馈后解除防误触。
-     * 不做模式镜像：无论面板在上/下，都是手指向上滑。
+     * 边缘拉出退出（唯一解除方式）：起手必须落在小横条附近的判定区
+     * （视觉条由 DynamicIslandView.drawExitBar 绘制在流体云底端边缘），
+     * 方向=往面板锚定的屏幕边框方向拉：顶部模式严格上滑（推回顶缘）、
+     * 反转模式（面板在底部）严格下滑（按出底缘）。
+     * 纵向位移 > 55dp、横向 < 40dp、全程 < 700ms，震动反馈后解除防误触。
      * 取消动画无需跟手。
      */
     private inner class InterceptView(ctx: Context) : View(ctx) {
@@ -1066,16 +1115,19 @@ class GuardService : Service() {
         private var gestureArmed = false
         private var fired = false
 
+        /** 小横条屏幕坐标：流体云底端边缘（两种模式统一：面板窗口底缘 -7dp） */
+        private fun barScreenY(): Float {
+            val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
+            return topY + halfHeightPx - 7f * density
+        }
+
         private fun inBarZone(x: Float, y: Float): Boolean {
             val cx = resources.displayMetrics.widthPixels / 2f
             val halfW = 80f * density
-            val stripH = 90f * density
-            val inX = x >= cx - halfW && x <= cx + halfW
-            return if (prefs.inverted) {
-                inX && y >= screenHPx - stripH
-            } else {
-                inX && y <= stripH
-            }
+            val barY = barScreenY()
+            // 起手带：条上方 70dp ~ 条下方 45dp（反转下滑时手指从条上方起手向下划）
+            return x >= cx - halfW && x <= cx + halfW &&
+                y >= barY - 70f * density && y <= barY + 45f * density
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -1090,10 +1142,11 @@ class GuardService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (gestureArmed && !fired) {
-                        val dy = downY - e.rawY
+                        // 方向=往锚定边框方向拉出：顶部模式上滑、反转模式下滑
+                        val dy = (downY - e.rawY) * if (prefs.inverted) -1f else 1f
                         val dx = kotlin.math.abs(e.rawX - downX)
                         val dt = android.os.SystemClock.elapsedRealtime() - downAt
-                        if (dy > 60f * density && dx < 40f * density && dt < 700) {
+                        if (dy > 55f * density && dx < 40f * density && dt < 700) {
                             fired = true
                             try {
                                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)

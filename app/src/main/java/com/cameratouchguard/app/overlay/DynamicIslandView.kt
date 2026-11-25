@@ -93,6 +93,16 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         body.invalidate()
     }
 
+    /** 胶囊液态玻璃：全屏底图 + 胶囊窗口在屏幕中的原点（shader 按坐标采样） */
+    fun setScreenGlass(bmp: android.graphics.Bitmap?, originX: Int, originY: Int, screenW: Int, screenH: Int) {
+        body.screenGlass = bmp
+        body.glassOriginX = originX
+        body.glassOriginY = originY
+        body.glassScreenW = screenW.coerceAtLeast(1)
+        body.glassScreenH = screenH.coerceAtLeast(1)
+        body.invalidate()
+    }
+
     /** 胶囊圆角轮廓裁剪（配合 FLAG_BLUR_BEHIND：模糊区域跟随胶囊形状） */
     fun setRoundOutline(radiusPx: Int) {
         outlineProvider = object : ViewOutlineProvider() {
@@ -219,6 +229,13 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         /** 预烘焙模糊渐变+染色底图（不透明，垂直渐变由 shader 控制） */
         var glassBackdrop: android.graphics.Bitmap? = null
 
+        /** 胶囊全屏底图（排除自身悬浮窗后的整屏采样源）+ 窗口原点/屏幕尺寸 */
+        var screenGlass: android.graphics.Bitmap? = null
+        var glassOriginX = 0
+        var glassOriginY = 0
+        var glassScreenW = 1
+        var glassScreenH = 1
+
         /** 边缘折射源（原画面轻平滑） */
         var rawGlass: android.graphics.Bitmap? = null
 
@@ -319,18 +336,42 @@ half4 main(float2 fragCoord) {
             val capH = r.height() / 3f
 
             if (progress < 0.5f) {
-                // 胶囊（呼吸微光）：单一圆角矩形
+                // 胶囊（液态玻璃）：单一圆角胶囊，直接对全屏底图折射采样
                 val radius = lerp(r.height() / 2f, 28f * dp, progress / 0.5f)
                 val glow = (0.35f + 0.20f * breath) * alphaScale
-                paint.shader = null
-                paint.color = applyAlpha(dark, lerp(0.35f, 0.80f, blurAmount))
-                canvas.drawRoundRect(r, radius, radius, paint)
-                // 磨砂颗粒（胶囊态）
-                paint.shader = noise()
-                paint.color = applyAlpha(Color.WHITE, 0.05f)
-                canvas.drawRoundRect(r, radius, radius, paint)
-                paint.shader = null
-                drawExitBar(canvas, w, h)
+                val sg = screenGlass
+                if (sg != null && !sg.isRecycled && canvas.isHardwareAccelerated) {
+                    val sh = ensureGlassShader()
+                    // 全屏底图映射：uv = (胶囊本地坐标 + 窗口原点) × (位图/全屏)
+                    sh.setFloatUniform("uTexOrigin", -glassOriginX.toFloat(), -glassOriginY.toFloat())
+                    sh.setFloatUniform("uTexScale", sg.width.toFloat() / glassScreenW.coerceAtLeast(1), sg.height.toFloat() / glassScreenH.coerceAtLeast(1))
+                    sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
+                    sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
+                    sh.setFloatUniform("uRadii", radius, radius, radius, radius)
+                    sh.setFloatUniform("uBand", (0.6f * radius).coerceAtLeast(4f))
+                    sh.setFloatUniform("uOffset", 8f * dp)
+                    // 胶囊整体均匀存在感：把"边缘参照"放到中心、把参照高度放大 10 倍
+                    sh.setFloatUniform("uEdgeSideY", r.centerY())
+                    sh.setFloatUniform("uPanelH", r.height() * 10f)
+                    sh.setFloatUniform("uPresence", 0.62f)
+                    sh.setFloatUniform("uEdgeA", 0.9f)
+                    sh.setInputShader("uBlur", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                    sh.setInputShader("uRaw", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                    paint.shader = sh
+                    paint.color = Color.WHITE
+                    canvas.drawRoundRect(r, radius, radius, paint)
+                    paint.shader = null
+                } else {
+                    paint.shader = null
+                    paint.color = applyAlpha(dark, lerp(0.35f, 0.80f, blurAmount))
+                    canvas.drawRoundRect(r, radius, radius, paint)
+                    // 磨砂颗粒（胶囊态，仅无底图回退）
+                    paint.shader = noise()
+                    paint.color = applyAlpha(Color.WHITE, 0.05f)
+                    canvas.drawRoundRect(r, radius, radius, paint)
+                    paint.shader = null
+                }
+                drawExitBar(canvas, r)
                 if (glow > 0f) {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 2f * dp
@@ -403,15 +444,15 @@ half4 main(float2 fragCoord) {
                 paint.style = Paint.Style.FILL
             }
 
-            drawExitBar(canvas, w, h)
+            drawExitBar(canvas, r)
         }
 
-        /** 上滑退出指示条：屏幕边框中央的小横条（唯一解除手势的视觉锚点） */
-        private fun drawExitBar(canvas: Canvas, w: Int, h: Int) {
+        /** 上滑退出指示条：贴在流体云自身的底端边缘（手指从这里向上滑出） */
+        private fun drawExitBar(canvas: Canvas, r: RectF) {
             val barW = 96f * dp
             val barH = 5f * dp
-            val barCy = if (bottomAnchored) h - 7f * dp else 7f * dp
-            val barRect = RectF(w / 2f - barW / 2f, barCy - barH / 2f, w / 2f + barW / 2f, barCy + barH / 2f)
+            val barCy = r.bottom - 7f * dp
+            val barRect = RectF(r.centerX() - barW / 2f, barCy - barH / 2f, r.centerX() + barW / 2f, barCy + barH / 2f)
             paint.shader = null
             paint.style = Paint.Style.FILL
             paint.color = applyAlpha(Color.argb(255, 235, 238, 245), 0.62f)

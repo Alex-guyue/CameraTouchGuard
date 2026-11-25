@@ -42,6 +42,11 @@
             android:exported="false"
             android:parentActivityName=".SettingsActivity" />
         <activity
+            android:name=".ProjectionBridgeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity
             android:name=".SettingsActivity"
             android:exported="false" />
 
