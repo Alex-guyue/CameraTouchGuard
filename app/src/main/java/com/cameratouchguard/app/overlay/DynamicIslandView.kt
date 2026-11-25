@@ -413,7 +413,7 @@ half4 main(float2 fragCoord) {
                 sh.setFloatUniform("uTexScale", gb.width.toFloat() / r.width().coerceAtLeast(1f), gb.height.toFloat() / r.height().coerceAtLeast(1f))
                 sh.setFloatUniform("uEdgeSideY", if (bottomAnchored) r.bottom else r.top)
                 sh.setFloatUniform("uPanelH", r.height().coerceAtLeast(1f))
-                sh.setFloatUniform("uPresence", 0.92f)
+                sh.setFloatUniform("uPresence", 1.0f)   // 顶部完全不透明
                 sh.setFloatUniform("uEdgeA", 0.85f)
                 sh.setInputShader("uBlur", BitmapShader(gb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
                 sh.setInputShader("uRaw", BitmapShader(rg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
