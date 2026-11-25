@@ -32,6 +32,11 @@ class Prefs(context: Context) {
         get() = sp.getFloat(KEY_OPACITY, 0.72f)
         set(v) = sp.edit().putFloat(KEY_OPACITY, v).apply()
 
+    /** 最大模糊半径（dp）：设置页输入框，理论上限 64dp、下限 2dp（防崩溃收敛） */
+    var blurRadiusDp: Float
+        get() = sp.getFloat(KEY_BLUR_RADIUS, 12f)
+        set(v) = sp.edit().putFloat(KEY_BLUR_RADIUS, v.coerceIn(2f, 64f)).apply()
+
     /** 顶部传感条高度（dp） */
     var stripHeightDp: Int
         get() = sp.getInt(KEY_STRIP_H, 48)
@@ -71,6 +76,7 @@ class Prefs(context: Context) {
         private const val KEY_ENABLED = "guard_enabled"
         private const val KEY_SENSITIVITY = "sensitivity"
         private const val KEY_OPACITY = "opacity"
+        private const val KEY_BLUR_RADIUS = "blur_radius"
         private const val KEY_STRIP_H = "strip_height_dp"
         private const val KEY_INVERTED = "inverted"
         private const val KEY_PREF_MODE = "preferred_mode"

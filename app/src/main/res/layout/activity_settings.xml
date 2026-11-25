@@ -81,14 +81,44 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:stepSize="0.01"
-                        android:valueFrom="0.30"
-                        android:valueTo="0.95" />
+                        android:valueFrom="0.00"
+                        android:valueTo="1.00" />
 
                     <TextView
                         android:id="@+id/tvOpacity"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/opacity_desc"
+                        android:textAppearance="?attr/textAppearanceBodySmall"
+                        android:textColor="?android:attr/textColorSecondary" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="18dp"
+                        android:text="@string/blur_radius_title"
+                        android:textAppearance="?attr/textAppearanceTitleSmall" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="@string/blur_radius_hint">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/etBlurRadius"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:inputType="numberDecimal"
+                            android:imeOptions="actionDone" />
+
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <TextView
+                        android:id="@+id/tvBlurRadius"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/blur_radius_desc"
                         android:textAppearance="?attr/textAppearanceBodySmall"
                         android:textColor="?android:attr/textColorSecondary" />
 

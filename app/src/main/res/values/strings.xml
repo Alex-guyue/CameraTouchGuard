@@ -24,6 +24,9 @@
     <string name="sensitivity_desc">触点面积大于该阈值即视为手掌。调低更灵敏（易误触发），调高更保守（可能漏触发）。默认 22%。</string>
     <string name="opacity_title">顶部模糊程度</string>
     <string name="opacity_desc">防误触面板顶部亚克力模糊的强度：顶部最模糊，向下逐渐变为完全透明，底部为液态玻璃。</string>
+    <string name="blur_radius_title">最大模糊半径</string>
+    <string name="blur_radius_hint">输入 2 ~ 64（dp）</string>
+    <string name="blur_radius_desc">顶部最强处的模糊半径，越大顶部越模糊。理论上限 64dp，超界自动收敛（内部有 4px 最小中间图保险，不会崩溃）。</string>
     <string name="strip_height_title">顶部传感条高度</string>
     <string name="strip_height_desc">手掌必经的检测区域高度。越高越容易拦住手掌，但会占用更多相机顶部操作区（区域内手指操作会被回放转发）。默认 48dp。</string>
     <string name="whitelist_add">添加应用</string>

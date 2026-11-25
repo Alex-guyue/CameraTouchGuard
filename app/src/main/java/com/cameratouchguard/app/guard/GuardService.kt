@@ -235,10 +235,16 @@ class GuardService : Service() {
             Bitmap.createScaledBitmap(src, (w * f).toInt().coerceAtLeast(4), (h * f).toInt().coerceAtLeast(4), true),
             w, h, true
         )
-        // 拉满=非常强：重模糊中间图仅 6% 宽度（约 11px），视觉上大面积糊开
-        val heavy = blur(work, lerpF(0.45f, 0.06f, amount))
-        val medium = blur(work, lerpF(0.68f, 0.28f, amount))
-        val light = blur(work, lerpF(0.85f, 0.60f, amount))
+        // 模糊半径（设置页输入框，dp）驱动：降采样因子 f = blurScale / (2·R_px)
+        //   滑块拉满 → R = 用户最大半径；滑块 0 → R 的 12.5%
+        //   双保险防崩：f 下界=4/workW（中间图最小 4px）；f 上界=0.45
+        val density = resources.displayMetrics.density
+        val rMaxPx = prefs.blurRadiusDp.coerceIn(2f, 64f) * density
+        val rPx = rMaxPx * lerpF(0.125f, 1f, amount)
+        val fHeavy = (blurScale / (2f * rPx)).coerceIn(4f / work.width, 0.45f)
+        val heavy = blur(work, fHeavy)
+        val medium = blur(work, (fHeavy * 4.7f).coerceAtMost(0.68f))
+        val light = blur(work, (fHeavy * 10f).coerceAtMost(0.85f))
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)

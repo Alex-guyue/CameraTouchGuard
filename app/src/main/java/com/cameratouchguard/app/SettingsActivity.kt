@@ -4,6 +4,7 @@ import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import android.view.inputmethod.EditorInfo
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +23,7 @@ import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
+import com.google.android.material.textfield.TextInputEditText
 import com.cameratouchguard.app.guard.GuardService
 
 /**
@@ -62,6 +64,40 @@ class SettingsActivity : AppCompatActivity() {
 
         tvSensitivity.text = currentSensitivityText(prefs.sensitivity)
         tvOpacity.text = currentOpacityText(prefs.blurAmount)
+
+        // 最大模糊半径输入框：IME 完成 / 失焦时校验并收敛（2~64dp，理论上限防崩溃）
+        val etBlurRadius = findViewById<TextInputEditText>(R.id.etBlurRadius)
+        val tvBlurRadius = findViewById<TextView>(R.id.tvBlurRadius)
+        fun trimNum(v: Float): String =
+            if (v == v.toInt().toFloat()) v.toInt().toString() else String.format("%.1f", v)
+        fun applyBlurRadiusInput() {
+            val v = etBlurRadius.text?.toString()?.toFloatOrNull()
+            if (v == null) {
+                etBlurRadius.setText(trimNum(prefs.blurRadiusDp))
+                return
+            }
+            val clamped = v.coerceIn(2f, 64f)
+            prefs.blurRadiusDp = clamped
+            etBlurRadius.setText(trimNum(clamped))
+            tvBlurRadius.text = getString(R.string.blur_radius_desc) +
+                "\n当前：" + trimNum(clamped) + " dp" +
+                (if (v != clamped) "（已从 " + trimNum(v) + " 收敛）" else "")
+            Toast.makeText(this, "最大模糊半径：${trimNum(clamped)} dp", Toast.LENGTH_SHORT).show()
+        }
+        etBlurRadius.setText(trimNum(prefs.blurRadiusDp))
+        tvBlurRadius.text = getString(R.string.blur_radius_desc) +
+            "\n当前：" + trimNum(prefs.blurRadiusDp) + " dp"
+        etBlurRadius.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                applyBlurRadiusInput()
+                true
+            } else {
+                false
+            }
+        }
+        etBlurRadius.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) applyBlurRadiusInput()
+        }
 
         val switchInvert = findViewById<MaterialSwitch>(R.id.switchInvert)
         switchInvert.isChecked = prefs.inverted
