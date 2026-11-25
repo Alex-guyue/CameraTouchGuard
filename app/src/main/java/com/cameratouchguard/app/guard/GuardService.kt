@@ -149,8 +149,7 @@ class GuardService : Service() {
         } catch (_: Throwable) {
         }
         projection = null
-        islandView?.setCapBackdrop(null)
-        islandView?.setBodyBackdrop(null)
+        islandView?.setGlassBackdrop(null, null)
     }
 
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
@@ -192,20 +191,10 @@ class GuardService : Service() {
             } else {
                 Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
             }
-            val capHFull = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, panelHFull)
-            val capH = (capHFull * raw.height / screenHPx).coerceIn(8, panel.height)
-            val capStrip = if (prefs.inverted) {
-                Bitmap.createBitmap(panel, 0, (panel.height - capH).coerceAtLeast(0), panel.width, capH)
-            } else {
-                Bitmap.createBitmap(panel, 0, 0, panel.width, capH)
-            }
-            val capBmp = buildGraduatedBackdrop(capStrip)
-            val bodyBmp = buildBodyGlass(panel)
+            val (blurBmp, rawBmp) = buildGlassBackdrop(panel)
             main.post {
-                islandView?.setCapBackdrop(capBmp)
-                islandView?.setBodyBackdrop(bodyBmp)
+                islandView?.setGlassBackdrop(blurBmp, rawBmp)
             }
-            capStrip.recycle()
             panel.recycle()
             raw.recycle()
         } catch (t: Throwable) {
@@ -213,92 +202,97 @@ class GuardService : Service() {
         }
     }
 
-    /** 主体液态玻璃折射源：归一化到 1/6 工作分辨率（保持可辨细节，轻平滑） */
-    private fun buildBodyGlass(panel: Bitmap): Bitmap {
-        val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
-        if (panel.width <= targetW * 1.5f) {
-            return panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
-        }
-        val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
-        return Bitmap.createScaledBitmap(panel, targetW, nh, true)
-    }
-
     /**
-     * 渐变模糊帽合成：顶部最模糊，向接缝方向逐渐变清晰。
-     * 三级模糊（重/中/轻）+ DST_IN 软渐隐叠加，各层间无硬边界：
-     *   - 顶部 ~55%：重模糊主导（自顶 100% 渐隐）
-     *   - 中带 ~30%-85%：中模糊补入（3 段渐变）
-     *   - 全程：轻模糊基线铺底
+     * 液态玻璃底图烘焙（滑块"模糊程度"0~1 驱动强度与染色浓度）：
+     *   blur = 不透明底图：重模糊(0.13~0.45)顶部主导 -> 中 -> 轻 -> 原画面，垂直 DST_IN 软过渡，
+     *          染色(亚克力浓度 0.16~0.40)烘焙顶部 45% 高度渐隐；
+     *   raw  = 轻平滑原画面（边缘折射源）。
+     * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
-    private fun buildGraduatedBackdrop(strip: Bitmap): Bitmap {
+    private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
+
+    private fun buildGlassBackdrop(panel: Bitmap): Pair<Bitmap, Bitmap> {
         val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
-        val work = if (strip.width > targetW * 1.5f) {
-            val nh = (strip.height * targetW.toFloat() / strip.width).toInt().coerceAtLeast(8)
-            Bitmap.createScaledBitmap(strip, targetW, nh, true)
+        val amount = prefs.blurAmount.coerceIn(0f, 1f)
+        val work = if (panel.width > targetW * 1.5f) {
+            val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+            Bitmap.createScaledBitmap(panel, targetW, nh, true)
         } else {
-            strip
+            panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
         }
         val w = work.width
         val h = work.height
 
-        fun blur(src: Bitmap, f: Float): Bitmap {
-            val sw = (w * f).toInt().coerceAtLeast(4)
-            val sh = (h * f).toInt().coerceAtLeast(4)
-            return Bitmap.createScaledBitmap(
-                Bitmap.createScaledBitmap(src, sw, sh, true), w, h, true
-            )
-        }
-        val heavy = blur(work, 0.15f)   // 顶部：非常模糊
-        val medium = blur(work, 0.45f)  // 中带：中等模糊
-        val light = blur(work, 0.75f)   // 基线：轻微模糊
+        fun blur(src: Bitmap, f: Float): Bitmap = Bitmap.createScaledBitmap(
+            Bitmap.createScaledBitmap(src, (w * f).toInt().coerceAtLeast(4), (h * f).toInt().coerceAtLeast(4), true),
+            w, h, true
+        )
+        val heavy = blur(work, lerpF(0.45f, 0.13f, amount))
+        val medium = blur(work, lerpF(0.68f, 0.40f, amount))
+        val light = blur(work, lerpF(0.85f, 0.68f, amount))
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
-
         // 基线：轻模糊铺满
         c.drawBitmap(light, 0f, 0f, p)
-
-        // 顶部重模糊层：自顶完全不透明渐隐至 55% 高度
+        // 顶部重模糊：自顶渐隐至 34% 高度
         val sl1 = c.saveLayer(null, null)
         c.drawBitmap(heavy, 0f, 0f, p)
         p.shader = LinearGradient(
-            0f, 0f, 0f, h * 0.55f,
+            0f, 0f, 0f, h * 0.34f,
             intArrayOf(Color.BLACK, Color.TRANSPARENT),
             floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
         )
         p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        c.drawRect(0f, 0f, w.toFloat(), h * 0.55f, p)
+        c.drawRect(0f, 0f, w.toFloat(), h * 0.34f, p)
         p.xfermode = null
         p.shader = null
         c.restoreToCount(sl1)
-
-        // 中层中模糊：30% 渐入、55% 峰值、85% 渐隐
+        // 中层：28% 渐入、46% 峰值、72% 渐隐
         val sl2 = c.saveLayer(null, null)
         c.drawBitmap(medium, 0f, 0f, p)
         p.shader = LinearGradient(
             0f, 0f, 0f, h.toFloat(),
-            intArrayOf(Color.TRANSPARENT, 0xE6000000.toInt(), Color.TRANSPARENT),
-            floatArrayOf(0.30f, 0.55f, 0.85f), Shader.TileMode.CLAMP
+            intArrayOf(Color.TRANSPARENT, 0xD9000000.toInt(), Color.TRANSPARENT),
+            floatArrayOf(0.28f, 0.46f, 0.72f), Shader.TileMode.CLAMP
         )
         p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
         c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
         p.xfermode = null
         p.shader = null
         c.restoreToCount(sl2)
-
-        if (work !== strip) work.recycle()
+        // 染色（亚克力浓度）烘焙：顶部 -> 45% 渐无
+        p.shader = LinearGradient(
+            0f, 0f, 0f, h * 0.45f,
+            intArrayOf(
+                Color.argb((255 * lerpF(0.16f, 0.40f, amount)).toInt(), 24, 24, 28),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, w.toFloat(), h * 0.45f, p)
+        p.shader = null
         heavy.recycle()
         medium.recycle()
         light.recycle()
-        return out
+        if (work !== panel) work.recycle()
+
+        // raw：轻平滑折射源（保持可辨细节）
+        val rawBmp = if (panel.width > targetW * 1.5f) {
+            val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+            Bitmap.createScaledBitmap(panel, targetW, nh, true)
+        } else {
+            panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        }
+        return Pair(out, rawBmp)
     }
 
 
-    /** 传感器恢复（手掌移开）后的延迟退出检查 */
+    /** 传感器恢复（手掌移开）检查：上滑退出改造后不再自动解除，仅记录日志 */
     private val sensorReleaseCheck = Runnable {
         if (state == STATE_ENGAGED) {
-            disengage("传感器/原始流恢复且无持续覆盖")
+            ErrorLog.log("Guard", "覆盖恢复：等待边缘横条上滑退出（不自动解除）")
         }
     }
 
@@ -527,7 +521,7 @@ class GuardService : Service() {
         lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
         lpP.y = if (prefs.inverted) screenHPx - pillH else (10 * density).toInt()
         val iv = DynamicIslandView(this)
-        iv.setOpacity(prefs.opacity)
+        iv.setBlurAmount(prefs.blurAmount)
         iv.setBottomAnchored(prefs.inverted)
         iv.setBodyAlphaScale(0.55f)          // 胶囊半透明 => 磨砂玻璃质感
         iv.setRoundOutline((28 * density).toInt())
@@ -583,7 +577,7 @@ class GuardService : Service() {
             .also { it.y = topY }
         pullLp = lp
         val iv = DynamicIslandView(this)
-        iv.setOpacity(prefs.opacity)
+        iv.setBlurAmount(prefs.blurAmount)
         iv.setBottomAnchored(prefs.inverted)
         pullPanel = iv
         if (!attachWindow(iv, lp)) {
@@ -765,7 +759,7 @@ class GuardService : Service() {
             lpIsland = lpW
             try {
                 val iv = DynamicIslandView(this)
-                iv.setOpacity(prefs.opacity)
+                iv.setBlurAmount(prefs.blurAmount)
                 iv.setBottomAnchored(prefs.inverted)
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
@@ -798,10 +792,20 @@ class GuardService : Service() {
         if (prefs.realtimeBlur && projection != null) return  // 实时模式在跑，静态快照让位
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
         Thread {
+            var hidden: List<View> = emptyList()
             try {
                 val path = "/data/local/tmp/guard_cap.png"
+                // 隐藏自身悬浮窗（防止把流体云自己拍进底图）→ 等一帧合成 → 截图 → 恢复
+                main.post {
+                    hidden = listOfNotNull(islandView, pillView)
+                        .filter { it.visibility == android.view.View.VISIBLE }
+                    hidden.forEach { it.visibility = android.view.View.INVISIBLE }
+                }
+                Thread.sleep(140)
                 // shell 身份写入 /data/local/tmp（shell 可写），chmod 644 后应用可读
                 ShellRunner.exec("screencap -p $path && chmod 644 $path")
+                main.post { hidden.forEach { it.visibility = android.view.View.VISIBLE } }
+                hidden = emptyList()
                 val raw = FileInputStream(path).use { BitmapFactory.decodeStream(it) }
                     ?: run {
                         ErrorLog.log("Guard", "背景抓取：解码失败")
@@ -813,25 +817,16 @@ class GuardService : Service() {
                 } else {
                     Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
                 }
-                // 帽区条带 -> 渐变模糊（亚克力帽）；主体区 -> 轻平滑底图（液态玻璃折射源）
-                val capH = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, src.height)
-                val capStrip = if (prefs.inverted) {
-                    Bitmap.createBitmap(src, 0, (src.height - capH).coerceAtLeast(0), src.width, capH)
-                } else {
-                    Bitmap.createBitmap(src, 0, 0, src.width, capH)
-                }
-                val capBmp = buildGraduatedBackdrop(capStrip)
-                val bodyBmp = buildBodyGlass(src)
+                val (blurBmp, rawBmp) = buildGlassBackdrop(src)
                 main.post {
-                    islandView?.setCapBackdrop(capBmp)
-                    islandView?.setBodyBackdrop(bodyBmp)
+                    islandView?.setGlassBackdrop(blurBmp, rawBmp)
                 }
-                capStrip.recycle()
                 src.recycle()
                 raw.recycle()
-                ErrorLog.log("Guard", "背景抓取成功：亚克力帽+液态玻璃底图已应用")
+                ErrorLog.log("Guard", "背景抓取成功：融合液态玻璃底图已应用（已排除自身悬浮窗）")
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "背景抓取失败", t)
+                main.post { hidden.forEach { it.visibility = android.view.View.VISIBLE } }
             }
         }.start()
     }
@@ -873,6 +868,8 @@ class GuardService : Service() {
 
     // ---------------- 触摸事件入口（仅 ENGAGED 态可收到：拦截层只在生效中可触摸） ----------------
 
+    private var recoverLogged = false
+
     fun onTouch(e: MotionEvent) {
         val action = e.actionMasked
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -882,11 +879,15 @@ class GuardService : Service() {
         }
         val sc = detector.score(e, density, (interceptView?.width ?: 0).toFloat())
         if (state == STATE_ENGAGED) {
-            // 面积瞬间变小或全部抬起 => 立即取消（带退出动画）
+            // 上滑退出改造：面积变小/全部抬起不再自动解除（唯一解除=边缘横条严格上滑）
             val collapsed = detector.collapsed(prevScore, sc)
             if (collapsed || !streamActive) {
-                disengage()
-                return
+                if (!recoverLogged) {
+                    recoverLogged = true
+                    ErrorLog.log("Guard", "覆盖恢复：等待边缘横条上滑退出（不自动解除）")
+                }
+            } else {
+                recoverLogged = false
             }
         }
         prevScore = sc
@@ -1052,13 +1053,30 @@ class GuardService : Service() {
 
     /**
      * 拦截层：仅 ENGAGED 态可触摸（拦截）。
-     * 手势取消：严格上滑（横向偏移 < 40dp、纵向 > 60dp）主动解除防误触；
-     * 反转模式（面板在底部）镜像为严格下滑。取消动画无需跟手。
+     * 上滑退出（唯一解除方式）：起手必须落在屏幕边框中央的小横条判定区
+     * （90dp 高 × 中央 160dp 宽，视觉条由 DynamicIslandView.drawExitBar 绘制），
+     * 纵向位移 > 60dp、横向 < 40dp、全程 < 700ms => 严格上滑，震动反馈后解除防误触。
+     * 不做模式镜像：无论面板在上/下，都是手指向上滑。
+     * 取消动画无需跟手。
      */
     private inner class InterceptView(ctx: Context) : View(ctx) {
         private var downX = 0f
         private var downY = 0f
+        private var downAt = 0L
+        private var gestureArmed = false
         private var fired = false
+
+        private fun inBarZone(x: Float, y: Float): Boolean {
+            val cx = resources.displayMetrics.widthPixels / 2f
+            val halfW = 80f * density
+            val stripH = 90f * density
+            val inX = x >= cx - halfW && x <= cx + halfW
+            return if (prefs.inverted) {
+                inX && y >= screenHPx - stripH
+            } else {
+                inX && y <= stripH
+            }
+        }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             onTouch(e)
@@ -1066,18 +1084,26 @@ class GuardService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX
                     downY = e.rawY
+                    downAt = android.os.SystemClock.elapsedRealtime()
                     fired = false
+                    gestureArmed = state == STATE_ENGAGED && inBarZone(e.rawX, e.rawY)
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!fired && state == STATE_ENGAGED) {
-                        val dy = (downY - e.rawY) * if (prefs.inverted) -1f else 1f
+                    if (gestureArmed && !fired) {
+                        val dy = downY - e.rawY
                         val dx = kotlin.math.abs(e.rawX - downX)
-                        if (dy > 60f * density && dx < 40f * density) {
+                        val dt = android.os.SystemClock.elapsedRealtime() - downAt
+                        if (dy > 60f * density && dx < 40f * density && dt < 700) {
                             fired = true
-                            disengage("严格上滑手势取消")
+                            try {
+                                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                            } catch (_: Throwable) {
+                            }
+                            disengage("边缘横条严格上滑退出")
                         }
                     }
                 }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> gestureArmed = false
             }
             return true
         }

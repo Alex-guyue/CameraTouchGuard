@@ -49,19 +49,19 @@ class SettingsActivity : AppCompatActivity() {
         val sliderOpacity = findViewById<Slider>(R.id.sliderOpacity)
 
         sliderSensitivity.value = prefs.sensitivity
-        sliderOpacity.value = prefs.opacity
+        sliderOpacity.value = prefs.blurAmount
 
         sliderSensitivity.addOnChangeListener { _, v, fromUser ->
             prefs.sensitivity = v
             tvSensitivity.text = currentSensitivityText(v)
         }
         sliderOpacity.addOnChangeListener { _, v, _ ->
-            prefs.opacity = v
+            prefs.blurAmount = v
             tvOpacity.text = currentOpacityText(v)
         }
 
         tvSensitivity.text = currentSensitivityText(prefs.sensitivity)
-        tvOpacity.text = currentOpacityText(prefs.opacity)
+        tvOpacity.text = currentOpacityText(prefs.blurAmount)
 
         val switchInvert = findViewById<MaterialSwitch>(R.id.switchInvert)
         switchInvert.isChecked = prefs.inverted
@@ -134,7 +134,7 @@ class SettingsActivity : AppCompatActivity() {
         getString(R.string.sensor_sens_desc) + "\n当前阈值：" + (v * 100).toInt() + "%"
 
     private fun currentOpacityText(v: Float): String =
-        getString(R.string.opacity_desc) + "\n当前浓度：" + (v * 100).toInt() + "%"
+        getString(R.string.opacity_desc) + "\n当前模糊程度：" + (v * 100).toInt() + "%"
 
     /** 首选检测模式：auto / Root / Shizuku / 无障碍 / 普通模式 */
     private fun showModePicker() {

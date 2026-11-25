@@ -27,7 +27,8 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putFloat(KEY_SENSOR_SENS, v).apply()
 
     /** 灵动岛面板顶部实色区域不透明度 0.30~0.95 */
-    var opacity: Float
+    /** 顶部模糊程度（0~1，滑块"模糊程度"）——原"不透明度"语义改造，KEY 不变无需迁移 */
+    var blurAmount: Float
         get() = sp.getFloat(KEY_OPACITY, 0.72f)
         set(v) = sp.edit().putFloat(KEY_OPACITY, v).apply()
 

@@ -39,7 +39,7 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
     private val body = BodyView(context)
     private val text = TextViewLayer(context)
 
-    private var opacity = 0.72f
+    private var blurAmount = 0.72f
     private var bottomAnchored = false
 
     /** 展开进度：0=胶囊，1=全幅面板 */
@@ -66,9 +66,10 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         addView(text, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    fun setOpacity(v: Float) {
-        opacity = v.coerceIn(0.30f, 0.95f)
-        body.opacity = opacity
+    /** 滑块"模糊程度"（0~1）：驱动顶部亚克力模糊强度、染色浓度与胶囊磨砂感 */
+    fun setBlurAmount(v: Float) {
+        blurAmount = v.coerceIn(0f, 1f)
+        body.blurAmount = blurAmount
         invalidate()
     }
 
@@ -85,20 +86,10 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         invalidate()
     }
 
-    /**
-     * 帽区底层快照（Shizuku screencap + 降采样模糊）：
-     * 垫在帽区着色/噪点之下 => 真磨砂（模糊的是真实底层画面）。
-     * 未提供（非 Shizuku 模式/抓取失败）时帽区自动回退为纯磨砂拟态。
-     */
-    fun setCapBackdrop(bmp: android.graphics.Bitmap?) {
-        body.capBackdrop = bmp
-        postInvalidateOnAnimation()
-        body.invalidate()
-    }
-
-    /** 主体液态玻璃折射源（全面板底层画面） */
-    fun setBodyBackdrop(bmp: android.graphics.Bitmap?) {
-        body.bodyBackdrop = bmp
+    /** 液态玻璃底图对：blurBmp=预烘焙"模糊渐变+染色"，rawBmp=原画面折射源（融合成一块玻璃） */
+    fun setGlassBackdrop(blurBmp: android.graphics.Bitmap?, rawBmp: android.graphics.Bitmap?) {
+        body.glassBackdrop = blurBmp
+        body.rawGlass = rawBmp
         body.invalidate()
     }
 
@@ -220,29 +211,31 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
 
     internal inner class BodyView(ctx: Context) : View(ctx) {
 
-        var opacity = 0.72f
+        var blurAmount = 0.72f
         var bottomAnchored = false
         var alphaScale = 1f
         var breath = 0f
 
-        /** 帽区底层模糊快照（预裁剪为帽区尺寸） */
-        var capBackdrop: android.graphics.Bitmap? = null
+        /** 预烘焙模糊渐变+染色底图（不透明，垂直渐变由 shader 控制） */
+        var glassBackdrop: android.graphics.Bitmap? = null
 
-        /** 主体液态玻璃折射源（全面板底层画面，1/6 归一化，轻平滑保细节） */
-        var bodyBackdrop: android.graphics.Bitmap? = null
+        /** 边缘折射源（原画面轻平滑） */
+        var rawGlass: android.graphics.Bitmap? = null
 
         private var glassShader: RuntimeShader? = null
 
         /**
-         * AGSL 液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
-         * 圆角矩形 SDF 距离场 -> 数值梯度=表面法线 -> 边缘带内沿法线向内采样（折射放大）
-         * + RGB 色散（三通道偏移量不同）+ Fresnel 边缘光 + 厚度暗环。
-         * 透明感全部由 shader 控制：主体基底绝对透明，玻璃存在感来自折射/聚光/边缘响应。
+         * AGSL 融合液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
+         * 整个面板是一条连续的玻璃——uBlur 为预烘焙"模糊渐变+染色"底图（顶部亚克力→底部无），
+         * uRaw 为原画面（边缘折射源）；圆角矩形 SDF 距离场 -> 法线 -> 边缘向内折射采样
+         * + RGB 色散 + Fresnel 边缘光 + 厚度暗环。
+         * 垂直存在感在 shader 内做（uEdgeSideY/uPanelH）：顶部最实 -> 远端完全透明，中心无接缝。
          */
         private fun ensureGlassShader(): RuntimeShader {
             glassShader?.let { return it }
             val agsl = """
-uniform shader uBackdrop;
+uniform shader uBlur;
+uniform shader uRaw;
 uniform float2 uHalf;
 uniform float2 uCenter;
 uniform float4 uRadii;
@@ -250,7 +243,10 @@ uniform float uBand;
 uniform float uOffset;
 uniform float2 uTexOrigin;
 uniform float2 uTexScale;
-uniform float uAlpha;
+uniform float uEdgeSideY;
+uniform float uPanelH;
+uniform float uPresence;
+uniform float uEdgeA;
 
 float sdBox(float2 c, float2 hSize, float4 rad) {
     float2 q = abs(c);
@@ -270,14 +266,20 @@ half4 main(float2 fragCoord) {
     float w = pow(u, 3.0);
     float2 inward = -n * (uOffset * w);
     float2 uv = (fragCoord - uTexOrigin) * uTexScale;
-    half3 col;
-    col.r = uBackdrop.eval(uv + inward).r;
-    col.g = uBackdrop.eval(uv + inward * 0.82).g;
-    col.b = uBackdrop.eval(uv + inward * 0.66).b;
+    half4 base = uBlur.eval(uv + inward);
+    half4 refr = uRaw.eval(uv + inward * 1.7);
+    float t = clamp(1.0 - abs(fragCoord.y - uEdgeSideY) / max(uPanelH, 1.0), 0.0, 1.0);
+    float presence = clamp(t / 0.72, 0.0, 1.0);
+    presence = presence * presence * (3.0 - 2.0 * presence);
+    float aFrost = presence * uPresence;
+    float edge = w * uEdgeA;
+    float mixK = clamp(edge + w * (1.0 - aFrost), 0.0, 1.0);
+    half3 col = mix(base.rgb, refr.rgb, mixK);
     float fres = pow(u, 6.0);
-    col = col * (1.0 - 0.10 * u * u) + half3(fres * 0.35);
-    col = mix(col, half3(1.0), 0.03);
-    return half4(col, uAlpha);
+    col = col * (1.0 - 0.08 * u * u) + half3(fres * 0.30);
+    col = mix(col, half3(1.0), 0.02);
+    float a = max(aFrost, edge * mix(0.30, 1.0, presence));
+    return half4(col, a);
 }
 """.trimIndent()
             val sh = RuntimeShader(agsl)
@@ -319,15 +321,16 @@ half4 main(float2 fragCoord) {
             if (progress < 0.5f) {
                 // 胶囊（呼吸微光）：单一圆角矩形
                 val radius = lerp(r.height() / 2f, 28f * dp, progress / 0.5f)
-                val glow = (0.35f + 0.20f * breath) * opacity * alphaScale
+                val glow = (0.35f + 0.20f * breath) * alphaScale
                 paint.shader = null
-                paint.color = applyAlpha(dark, (opacity * alphaScale).coerceAtMost(1f))
+                paint.color = applyAlpha(dark, lerp(0.35f, 0.80f, blurAmount))
                 canvas.drawRoundRect(r, radius, radius, paint)
                 // 磨砂颗粒（胶囊态）
                 paint.shader = noise()
                 paint.color = applyAlpha(Color.WHITE, 0.05f)
                 canvas.drawRoundRect(r, radius, radius, paint)
                 paint.shader = null
+                drawExitBar(canvas, w, h)
                 if (glow > 0f) {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = 2f * dp
@@ -338,114 +341,86 @@ half4 main(float2 fragCoord) {
                 return
             }
 
-            // 展开态：帽区（半透明着色）+ 主体区（完全不透明），几何同源平滑过渡
+            // 展开态：一整块融合液态玻璃（顶部亚克力模糊 -> 向下渐变透明 + 边缘折射），无接缝
             val t = ((progress - 0.5f) / 0.5f).coerceIn(0f, 1f)
-            val seamY = lerp(r.centerY(), r.top + capH, t)
             val radiusFar = lerp(28f * dp, 34f * dp, t)   // 远端（靠屏幕中心一侧）圆角
             val radiusEdge = lerp(28f * dp, 0f, t)        // 屏幕边缘侧圆角 => 贴边框
 
-            val edgeTop = if (bottomAnchored) r.bottom else r.top
-            val capTint = lerp(opacity * alphaScale, 0.40f * opacity, t) // 帽区着色渐弱（透出磨砂）
-
-            // 帽区矩形（含接缝过渡带）
-            val capRectTop = if (bottomAnchored) seamY else r.top
-            val capRectBottom = if (bottomAnchored) r.bottom else seamY
-            // 主体区矩形
-            val bodyRectTop = if (bottomAnchored) r.top else seamY
-            val bodyRectBottom = if (bottomAnchored) seamY else r.bottom
-
-            // 帽区：屏幕边缘侧圆角 -> 0（紧贴边框），全部磨砂拟态画在云内部
-            val capPath = Path()
-            val radiiCap = if (bottomAnchored) {
-                floatArrayOf(0f, 0f, 0f, 0f, radiusEdge, radiusEdge, radiusEdge, radiusEdge)
+            path.rewind()
+            val radiiPanel = if (bottomAnchored) {
+                floatArrayOf(radiusFar, radiusFar, radiusFar, radiusFar, radiusEdge, radiusEdge, radiusEdge, radiusEdge)
             } else {
-                floatArrayOf(radiusEdge, radiusEdge, radiusEdge, radiusEdge, 0f, 0f, 0f, 0f)
+                floatArrayOf(radiusEdge, radiusEdge, radiusEdge, radiusEdge, radiusFar, radiusFar, radiusFar, radiusFar)
             }
-            capPath.addRoundRect(
-                RectF(r.left, capRectTop, r.right, capRectBottom),
-                radiiCap, Path.Direction.CW
-            )
-            // 0) 底层模糊快照（Shizuku 抓取的底层画面，已预模糊、预裁剪为帽区尺寸）
-            capBackdrop?.let { bmp ->
-                if (!bmp.isRecycled) {
-                    canvas.drawBitmap(bmp, null, RectF(r.left, capRectTop, r.right, capRectBottom), paint)
-                }
-            }
-            // 1) 多段渐变罩：边缘侧较深 -> 接缝侧全透明（垫快照时降低着色，让模糊画面透出）
-            paint.shader = LinearGradient(
-                0f,
-                if (bottomAnchored) capRectBottom else capRectTop,
-                0f,
-                if (bottomAnchored) capRectTop else capRectBottom,
-                intArrayOf(
-                    applyAlpha(dark, if (capBackdrop != null) capTint * 0.45f else capTint),
-                    applyAlpha(dark, if (capBackdrop != null) capTint * 0.28f else capTint * 0.62f),
-                    applyAlpha(dark, 0f)
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawPath(capPath, paint)
-            // 2) 磨砂颗粒
-            paint.shader = noise()
-            paint.color = applyAlpha(Color.WHITE, 0.06f)
-            canvas.drawPath(capPath, paint)
-            // 3) 玻璃高光边缘线（屏幕边缘侧 1.5dp 亮线）
-            paint.shader = null
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1.5f * dp
-            paint.color = applyAlpha(Color.WHITE, 0.12f)
-            canvas.drawPath(capPath, paint)
-            paint.style = Paint.Style.FILL
-            paint.shader = null
-
-            // 主体区：液态玻璃（基底绝对透明；有底层画面=AGSL 边缘折射，无画面=纯透明只留轮廓光）
-            if (bodyRectBottom > bodyRectTop + 1f) {
-                path.rewind()
-                val radiiBody = if (bottomAnchored) {
-                    floatArrayOf(radiusFar, radiusFar, radiusFar, radiusFar, 0f, 0f, 0f, 0f)
-                } else {
-                    floatArrayOf(0f, 0f, 0f, 0f, radiusFar, radiusFar, radiusFar, radiusFar)
-                }
-                val bodyRect = RectF(r.left, bodyRectTop, r.right, bodyRectBottom)
-                path.addRoundRect(bodyRect, radiiBody, Path.Direction.CW)
-                val bb = bodyBackdrop
-                if (bb != null && !bb.isRecycled && canvas.isHardwareAccelerated) {
-                    val sh = ensureGlassShader()
-                    sh.setFloatUniform("uHalf", bodyRect.width() / 2f, bodyRect.height() / 2f)
-                    sh.setFloatUniform("uCenter", bodyRect.centerX(), bodyRect.centerY())
-                    sh.setFloatUniform(
-                        "uRadii",
-                        if (bottomAnchored) radiusFar else 0f,
-                        if (bottomAnchored) radiusFar else 0f,
-                        if (bottomAnchored) 0f else radiusFar,
-                        if (bottomAnchored) 0f else radiusFar
-                    )
-                    sh.setFloatUniform("uBand", (0.6f * radiusFar).coerceAtLeast(8f))
-                    sh.setFloatUniform("uOffset", 10f * dp)
-                    sh.setFloatUniform("uTexOrigin", r.left, r.top)
-                    sh.setFloatUniform("uTexScale", bb.width.toFloat() / r.width().coerceAtLeast(1f), bb.height.toFloat() / r.height().coerceAtLeast(1f))
-                    sh.setFloatUniform("uAlpha", 0.90f)
-                    sh.setInputShader("uBackdrop", BitmapShader(bb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
-                    paint.shader = sh
-                    paint.color = Color.WHITE
-                    canvas.drawPath(path, paint)
-                    paint.shader = null
-                } else {
-                    // 无底层画面来源：绝对透明，仅边缘高光示意玻璃轮廓
-                    paint.style = Paint.Style.STROKE
-                    paint.strokeWidth = 1f * dp
-                    paint.color = applyAlpha(Color.WHITE, 0.10f)
-                    canvas.drawPath(path, paint)
-                    paint.style = Paint.Style.FILL
-                }
-                // 接缝亮线（玻璃上缘）
+            path.addRoundRect(r, radiiPanel, Path.Direction.CW)
+            val gb = glassBackdrop
+            val rg = rawGlass
+            if (gb != null && rg != null && !gb.isRecycled && !rg.isRecycled && canvas.isHardwareAccelerated) {
+                val sh = ensureGlassShader()
+                sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
+                sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
+                sh.setFloatUniform(
+                    "uRadii",
+                    if (bottomAnchored) radiusFar else radiusEdge,
+                    if (bottomAnchored) radiusFar else radiusEdge,
+                    if (bottomAnchored) radiusEdge else radiusFar,
+                    if (bottomAnchored) radiusEdge else radiusFar
+                )
+                sh.setFloatUniform("uBand", (0.6f * radiusFar).coerceAtLeast(8f))
+                sh.setFloatUniform("uOffset", 10f * dp)
+                sh.setFloatUniform("uTexOrigin", r.left, r.top)
+                sh.setFloatUniform("uTexScale", gb.width.toFloat() / r.width().coerceAtLeast(1f), gb.height.toFloat() / r.height().coerceAtLeast(1f))
+                sh.setFloatUniform("uEdgeSideY", if (bottomAnchored) r.bottom else r.top)
+                sh.setFloatUniform("uPanelH", r.height().coerceAtLeast(1f))
+                sh.setFloatUniform("uPresence", 0.92f)
+                sh.setFloatUniform("uEdgeA", 0.85f)
+                sh.setInputShader("uBlur", BitmapShader(gb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                sh.setInputShader("uRaw", BitmapShader(rg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                paint.shader = sh
+                paint.color = Color.WHITE
+                canvas.drawPath(path, paint)
+                paint.shader = null
+            } else {
+                // 无底层画面来源：融合拟态——顶部亚克力着色沿高度渐隐到完全透明 + 轮廓光
+                val y0 = if (bottomAnchored) r.bottom else r.top
+                val y1 = if (bottomAnchored) r.top else r.bottom
+                paint.shader = LinearGradient(
+                    0f, y0, 0f, y1,
+                    intArrayOf(
+                        applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
+                        applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
+                        applyAlpha(dark, 0f)
+                    ),
+                    floatArrayOf(0f, 0.5f, 0.85f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawPath(path, paint)
+                paint.shader = null
                 paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 1.2f * dp
-                paint.color = applyAlpha(Color.WHITE, 0.14f)
-                canvas.drawLine(r.left, bodyRectTop, r.right, bodyRectTop, paint)
+                paint.strokeWidth = 1f * dp
+                paint.color = applyAlpha(Color.WHITE, 0.10f)
+                canvas.drawPath(path, paint)
                 paint.style = Paint.Style.FILL
             }
+
+            drawExitBar(canvas, w, h)
+        }
+
+        /** 上滑退出指示条：屏幕边框中央的小横条（唯一解除手势的视觉锚点） */
+        private fun drawExitBar(canvas: Canvas, w: Int, h: Int) {
+            val barW = 96f * dp
+            val barH = 5f * dp
+            val barCy = if (bottomAnchored) h - 7f * dp else 7f * dp
+            val barRect = RectF(w / 2f - barW / 2f, barCy - barH / 2f, w / 2f + barW / 2f, barCy + barH / 2f)
+            paint.shader = null
+            paint.style = Paint.Style.FILL
+            paint.color = applyAlpha(Color.argb(255, 235, 238, 245), 0.62f)
+            canvas.drawRoundRect(barRect, barH / 2f, barH / 2f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1f * dp
+            paint.color = applyAlpha(Color.BLACK, 0.25f)
+            canvas.drawRoundRect(barRect, barH / 2f, barH / 2f, paint)
+            paint.style = Paint.Style.FILL
         }
 
         private fun applyAlpha(color: Int, alpha: Float): Int {
