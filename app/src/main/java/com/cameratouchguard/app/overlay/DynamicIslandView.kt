@@ -424,7 +424,7 @@ half4 main(float2 fragCoord) {
                     sh.setFloatUniform("uBand", (0.6f * radiusFar).coerceAtLeast(8f))
                     sh.setFloatUniform("uOffset", 10f * dp)
                     sh.setFloatUniform("uTexOrigin", r.left, r.top)
-                    sh.setFloatUniform("uTexScale", bb.width.toFloat() / r.width().coerceAtLeast(1), bb.height.toFloat() / r.height().coerceAtLeast(1))
+                    sh.setFloatUniform("uTexScale", bb.width.toFloat() / r.width().coerceAtLeast(1f), bb.height.toFloat() / r.height().coerceAtLeast(1f))
                     sh.setFloatUniform("uAlpha", 0.90f)
                     sh.setInputShader("uBackdrop", BitmapShader(bb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
                     paint.shader = sh
