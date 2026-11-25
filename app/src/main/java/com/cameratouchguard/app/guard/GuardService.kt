@@ -150,6 +150,7 @@ class GuardService : Service() {
         }
         projection = null
         islandView?.setCapBackdrop(null)
+        islandView?.setBodyBackdrop(null)
     }
 
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
@@ -181,23 +182,45 @@ class GuardService : Service() {
         }
     }
 
-    /** 实时帧：裁帽区条带 -> 渐变模糊合成 -> 垫入帽区 */
+    /** 实时帧：裁全面板 -> 帽区条带渐变模糊（亚克力帽）+ 主体轻平滑底图（液态玻璃折射源） */
     private fun applyLiveBackdrop(raw: Bitmap) {
         try {
-            val capHFull = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, raw.height)
-            val capHScaled = (capHFull * raw.height / screenHPx).coerceIn(8, raw.height)
-            val src = if (prefs.inverted) {
-                Bitmap.createBitmap(raw, 0, (raw.height - capHScaled).coerceAtLeast(0), raw.width, capHScaled)
+            val panelHFull = halfHeightPx.coerceIn(8, raw.height)
+            val panelH = (panelHFull * raw.height / screenHPx).coerceIn(8, raw.height)
+            val panel = if (prefs.inverted) {
+                Bitmap.createBitmap(raw, 0, (raw.height - panelH).coerceAtLeast(0), raw.width, panelH)
             } else {
-                Bitmap.createBitmap(raw, 0, 0, raw.width, capHScaled)
+                Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
             }
-            val frame = buildGraduatedBackdrop(src)
-            main.post { islandView?.setCapBackdrop(frame) }
-            if (src !== raw) src.recycle()
+            val capHFull = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, panelHFull)
+            val capH = (capHFull * raw.height / screenHPx).coerceIn(8, panel.height)
+            val capStrip = if (prefs.inverted) {
+                Bitmap.createBitmap(panel, 0, (panel.height - capH).coerceAtLeast(0), panel.width, capH)
+            } else {
+                Bitmap.createBitmap(panel, 0, 0, panel.width, capH)
+            }
+            val capBmp = buildGraduatedBackdrop(capStrip)
+            val bodyBmp = buildBodyGlass(panel)
+            main.post {
+                islandView?.setCapBackdrop(capBmp)
+                islandView?.setBodyBackdrop(bodyBmp)
+            }
+            capStrip.recycle()
+            panel.recycle()
             raw.recycle()
         } catch (t: Throwable) {
             ErrorLog.err("Guard", "实时模糊帧处理失败", t)
         }
+    }
+
+    /** 主体液态玻璃折射源：归一化到 1/6 工作分辨率（保持可辨细节，轻平滑） */
+    private fun buildBodyGlass(panel: Bitmap): Bitmap {
+        val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
+        if (panel.width <= targetW * 1.5f) {
+            return panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        }
+        val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+        return Bitmap.createScaledBitmap(panel, targetW, nh, true)
     }
 
     /**
@@ -784,21 +807,29 @@ class GuardService : Service() {
                         ErrorLog.log("Guard", "背景抓取：解码失败")
                         return@Thread
                     }
-                val capH = (halfHeightPx / 3f + 12f * density).toInt()
-                    .coerceIn(8, raw.height)
+                val panelH = halfHeightPx.coerceIn(8, raw.height)
                 val src = if (prefs.inverted) {
-                    Bitmap.createBitmap(raw, 0, (raw.height - capH).coerceAtLeast(0), raw.width, capH)
+                    Bitmap.createBitmap(raw, 0, (raw.height - panelH).coerceAtLeast(0), raw.width, panelH)
                 } else {
-                    Bitmap.createBitmap(raw, 0, 0, raw.width, capH)
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
                 }
-                // 渐变模糊帽：顶部最模糊 -> 接缝方向逐渐清晰（多级模糊 + DST_IN 软过渡）
-                val frame = buildGraduatedBackdrop(src)
+                // 帽区条带 -> 渐变模糊（亚克力帽）；主体区 -> 轻平滑底图（液态玻璃折射源）
+                val capH = (halfHeightPx / 3f + 12f * density).toInt().coerceIn(8, src.height)
+                val capStrip = if (prefs.inverted) {
+                    Bitmap.createBitmap(src, 0, (src.height - capH).coerceAtLeast(0), src.width, capH)
+                } else {
+                    Bitmap.createBitmap(src, 0, 0, src.width, capH)
+                }
+                val capBmp = buildGraduatedBackdrop(capStrip)
+                val bodyBmp = buildBodyGlass(src)
                 main.post {
-                    islandView?.setCapBackdrop(frame)
+                    islandView?.setCapBackdrop(capBmp)
+                    islandView?.setBodyBackdrop(bodyBmp)
                 }
+                capStrip.recycle()
                 src.recycle()
                 raw.recycle()
-                ErrorLog.log("Guard", "背景抓取成功：渐变模糊帽已应用")
+                ErrorLog.log("Guard", "背景抓取成功：亚克力帽+液态玻璃底图已应用")
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "背景抓取失败", t)
             }

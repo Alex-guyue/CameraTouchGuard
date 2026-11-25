@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.RuntimeShader
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
@@ -91,6 +92,13 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
      */
     fun setCapBackdrop(bmp: android.graphics.Bitmap?) {
         body.capBackdrop = bmp
+        postInvalidateOnAnimation()
+        body.invalidate()
+    }
+
+    /** 主体液态玻璃折射源（全面板底层画面） */
+    fun setBodyBackdrop(bmp: android.graphics.Bitmap?) {
+        body.bodyBackdrop = bmp
         body.invalidate()
     }
 
@@ -220,6 +228,63 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         /** 帽区底层模糊快照（预裁剪为帽区尺寸） */
         var capBackdrop: android.graphics.Bitmap? = null
 
+        /** 主体液态玻璃折射源（全面板底层画面，1/6 归一化，轻平滑保细节） */
+        var bodyBackdrop: android.graphics.Bitmap? = null
+
+        private var glassShader: RuntimeShader? = null
+
+        /**
+         * AGSL 液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
+         * 圆角矩形 SDF 距离场 -> 数值梯度=表面法线 -> 边缘带内沿法线向内采样（折射放大）
+         * + RGB 色散（三通道偏移量不同）+ Fresnel 边缘光 + 厚度暗环。
+         * 透明感全部由 shader 控制：主体基底绝对透明，玻璃存在感来自折射/聚光/边缘响应。
+         */
+        private fun ensureGlassShader(): RuntimeShader {
+            glassShader?.let { return it }
+            val agsl = """
+uniform shader uBackdrop;
+uniform float2 uHalf;
+uniform float2 uCenter;
+uniform float4 uRadii;
+uniform float uBand;
+uniform float uOffset;
+uniform float2 uTexOrigin;
+uniform float2 uTexScale;
+uniform float uAlpha;
+
+float sdBox(float2 c, float2 hSize, float4 rad) {
+    float2 q = abs(c);
+    float r = c.x > 0.0 ? (c.y > 0.0 ? rad.z : rad.y) : (c.y > 0.0 ? rad.w : rad.x);
+    float2 d = q - (hSize - float2(r));
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+
+half4 main(float2 fragCoord) {
+    float2 c = fragCoord - uCenter;
+    float eps = 1.5;
+    float dx = sdBox(c + float2(eps, 0.0), uHalf, uRadii) - sdBox(c - float2(eps, 0.0), uHalf, uRadii);
+    float dy = sdBox(c + float2(0.0, eps), uHalf, uRadii) - sdBox(c - float2(0.0, eps), uHalf, uRadii);
+    float nlen = length(float2(dx, dy));
+    float2 n = nlen > 0.0001 ? float2(dx, dy) / nlen : float2(0.0, 0.0);
+    float u = clamp(1.0 - max(-sdBox(c, uHalf, uRadii), 0.0) / uBand, 0.0, 1.0);
+    float w = pow(u, 3.0);
+    float2 inward = -n * (uOffset * w);
+    float2 uv = (fragCoord - uTexOrigin) * uTexScale;
+    half3 col;
+    col.r = uBackdrop.eval(uv + inward).r;
+    col.g = uBackdrop.eval(uv + inward * 0.82).g;
+    col.b = uBackdrop.eval(uv + inward * 0.66).b;
+    float fres = pow(u, 6.0);
+    col = col * (1.0 - 0.10 * u * u) + half3(fres * 0.35);
+    col = mix(col, half3(1.0), 0.03);
+    return half4(col, uAlpha);
+}
+""".trimIndent()
+            val sh = RuntimeShader(agsl)
+            glassShader = sh
+            return sh
+        }
+
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val path = Path()
 
@@ -281,7 +346,6 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
 
             val edgeTop = if (bottomAnchored) r.bottom else r.top
             val capTint = lerp(opacity * alphaScale, 0.40f * opacity, t) // 帽区着色渐弱（透出磨砂）
-            val bodyAlpha = lerp(opacity * alphaScale, 1f, t)            // 主体区渐变为完全不透明
 
             // 帽区矩形（含接缝过渡带）
             val capRectTop = if (bottomAnchored) seamY else r.top
@@ -335,20 +399,52 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
             paint.style = Paint.Style.FILL
             paint.shader = null
 
-            // 主体区：完全不透明，远端圆角
+            // 主体区：液态玻璃（基底绝对透明；有底层画面=AGSL 边缘折射，无画面=纯透明只留轮廓光）
             if (bodyRectBottom > bodyRectTop + 1f) {
-                paint.color = applyAlpha(dark, bodyAlpha)
                 path.rewind()
                 val radiiBody = if (bottomAnchored) {
                     floatArrayOf(radiusFar, radiusFar, radiusFar, radiusFar, 0f, 0f, 0f, 0f)
                 } else {
                     floatArrayOf(0f, 0f, 0f, 0f, radiusFar, radiusFar, radiusFar, radiusFar)
                 }
-                path.addRoundRect(
-                    RectF(r.left, bodyRectTop, r.right, bodyRectBottom),
-                    radiiBody, Path.Direction.CW
-                )
-                canvas.drawPath(path, paint)
+                val bodyRect = RectF(r.left, bodyRectTop, r.right, bodyRectBottom)
+                path.addRoundRect(bodyRect, radiiBody, Path.Direction.CW)
+                val bb = bodyBackdrop
+                if (bb != null && !bb.isRecycled && canvas.isHardwareAccelerated) {
+                    val sh = ensureGlassShader()
+                    sh.setFloatUniform("uHalf", bodyRect.width() / 2f, bodyRect.height() / 2f)
+                    sh.setFloatUniform("uCenter", bodyRect.centerX(), bodyRect.centerY())
+                    sh.setFloatUniform(
+                        "uRadii",
+                        if (bottomAnchored) radiusFar else 0f,
+                        if (bottomAnchored) radiusFar else 0f,
+                        if (bottomAnchored) 0f else radiusFar,
+                        if (bottomAnchored) 0f else radiusFar
+                    )
+                    sh.setFloatUniform("uBand", (0.6f * radiusFar).coerceAtLeast(8f))
+                    sh.setFloatUniform("uOffset", 10f * dp)
+                    sh.setFloatUniform("uTexOrigin", r.left, r.top)
+                    sh.setFloatUniform("uTexScale", bb.width.toFloat() / r.width().coerceAtLeast(1), bb.height.toFloat() / r.height().coerceAtLeast(1))
+                    sh.setFloatUniform("uAlpha", 0.90f)
+                    sh.setInputShader("uBackdrop", BitmapShader(bb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                    paint.shader = sh
+                    paint.color = Color.WHITE
+                    canvas.drawPath(path, paint)
+                    paint.shader = null
+                } else {
+                    // 无底层画面来源：绝对透明，仅边缘高光示意玻璃轮廓
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 1f * dp
+                    paint.color = applyAlpha(Color.WHITE, 0.10f)
+                    canvas.drawPath(path, paint)
+                    paint.style = Paint.Style.FILL
+                }
+                // 接缝亮线（玻璃上缘）
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 1.2f * dp
+                paint.color = applyAlpha(Color.WHITE, 0.14f)
+                canvas.drawLine(r.left, bodyRectTop, r.right, bodyRectTop, paint)
+                paint.style = Paint.Style.FILL
             }
         }
 
