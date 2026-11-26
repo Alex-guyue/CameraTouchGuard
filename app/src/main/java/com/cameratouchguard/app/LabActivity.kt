@@ -66,7 +66,11 @@ class LabActivity : AppCompatActivity() {
         swVd.isChecked = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode else shizukuActive
         swVd.setOnCheckedChangeListener { _, checked ->
             prefs.virtualDisplayMode = checked
-            ErrorLog.log("Lab", "虚拟屏模式已" + (if (checked) "开启" else "关闭") + "（下次武装生效）")
+            ErrorLog.log("Lab", "虚拟屏模式已" + (if (checked) "开启" else "关闭") + "（武装中即时生效）")
+            startService(
+                Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_VD_REFRESH)
+            )
         }
     }
 

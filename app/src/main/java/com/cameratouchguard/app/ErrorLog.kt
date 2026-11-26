@@ -29,6 +29,34 @@ object ErrorLog {
 
     fun err(tag: String, msg: String, t: Throwable? = null) = append("E", tag, msg, t)
 
+    fun warn(tag: String, msg: String) = append("W", tag, msg, null)
+
+    /** 全局未捕获异常兜底：崩溃栈直接落盘（用户要求 W/E 级全部进日志） */
+    fun attachCrashHook() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            append("E", "Crash", "线程=" + t.name + " 未捕获异常", e)
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    /** 采集系统 logcat W/E 尾部（Shizuku shell 有读取权限；应用进程自身无权限时降级） */
+    fun captureSystemLog(why: String, shizukuExec: ((String) -> String)? = null) {
+        val out = try {
+            if (shizukuExec != null) shizukuExec("logcat -d -t 300 *:W 2>/dev/null")
+            else ProcessBuilder("sh", "-c", "logcat -d -t 300 *:W 2>/dev/null")
+                .start().inputStream.bufferedReader().readText()
+        } catch (t: Throwable) {
+            append("W", "Logcat", why + "：采集异常 " + (t.message ?: "?"), null)
+            return
+        }
+        if (out.isBlank()) {
+            append("W", "Logcat", why + "：无输出", null)
+        } else {
+            append("W", "Logcat", "---- " + why + " ----\n" + out.take(12000), null)
+        }
+    }
+
     private fun append(level: String, tag: String, msg: String, t: Throwable?) {
         val line = buildString {
             append(fmt.format(Date()))

@@ -328,10 +328,12 @@ class GuardService : Service() {
         createChannel()
         GuardBus.serviceRunning = true
         instance = this
-        ErrorLog.log("Guard", "服务创建")
+        ErrorLog.attachCrashHook()
+        ErrorLog.log("Guard", "服务创建（进程就绪，等待模式解析/前台回调）")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ErrorLog.log("Guard", "onStartCommand action=" + (intent?.action ?: "default"))
         when (intent?.action) {
             ACTION_STOP -> {
                 stopForegroundCompat()
@@ -373,6 +375,17 @@ class GuardService : Service() {
                     releaseProjection()
                 }
             }
+            ACTION_VD_REFRESH -> {
+                // 实验室开关即时生效：武装中按新状态重建/拆除虚拟屏
+                val on = vdEnabled()
+                ErrorLog.log("Guard", "虚拟屏开关刷新：目标=" + (if (on) "开" else "关") + " 当前=" + vdActive)
+                if (on && state == STATE_ARMED && !vdActive) {
+                    Thread { setupVirtualDisplay() }.start()
+                } else if (!on && vdActive) {
+                    Thread { teardownVirtualDisplay() }.start()
+                    captureBackdrop()
+                }
+            }
             ACTION_EXIT -> {
                 // 通知"停止"按钮：完全退出 APP
                 // 先置退出标志（拦截在途回调重发通知），再安全关闭守护，
@@ -408,7 +421,8 @@ class GuardService : Service() {
     }
 
     private fun ensureStarted() {
-        if (!USE_LIVE_PROJECTION) return
+        // 注意：本函数初始化 ForegroundManager（前台检测引擎）与 Shizuku 预绑定，
+        // 与投屏开关无关——早退会导致前台检测全死（"无可用模式"回归，已修复）。
         if (fgManager == null) {
             ShellRunner.channel = ShellRunner.Channel.NONE
             // 后台预绑定 Shizuku UserService，加速模式切换
@@ -539,6 +553,10 @@ class GuardService : Service() {
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         GuardBus.notifyUi()
+        ErrorLog.log("Guard", "武装完成（虚拟屏=" + (if (vdEnabled()) {"开"} else {"关"}) + "）")
+        if (vdEnabled()) {
+            Thread { setupVirtualDisplay() }.start()
+        }
 
         // 传感器辅助判定（距离/光线），需持续覆盖才触发
         if (prefs.sensorAssist) {
@@ -740,6 +758,9 @@ class GuardService : Service() {
     }
 
     private fun disarmAll() {
+        if (vdActive || vdDisplayId > 0) {
+            Thread { teardownVirtualDisplay() }.start()
+        }
         detachWindows()
         state = STATE_IDLE
         streamActive = false
@@ -829,7 +850,7 @@ class GuardService : Service() {
             }
         }
         removePill()
-        captureBackdrop()
+        if (!vdActive) captureBackdrop()
         liveLogged = false
         // 延迟等待实时底图首帧（约 0.3s 到达）；确无底图（非 Shizuku/采集失败）才走 Shizuku 组合器反射
         main.postDelayed({
@@ -845,6 +866,19 @@ class GuardService : Service() {
 
     private var liveLogged = false
     private var vdLogged = false
+
+    // ================= 虚拟屏管线（Shizuku shell 建屏，只读目标 APP 内容） =================
+    @Volatile private var vdActive = false
+    @Volatile private var vdDisplayId = -1
+    @Volatile private var vdTaskId = -1
+    private var vdReader: android.media.ImageReader? = null
+    private var vdThread: android.os.HandlerThread? = null
+    private var vdHandler: android.os.Handler? = null
+    private var vdMirror: MirrorView? = null
+    private var vdMirrorLp: WindowManager.LayoutParams? = null
+    private var vdLastDecode = 0L
+    private var vdLoggedFrames = false
+
 
     // 实时投屏管线已停用（MediaProjection 自反馈：采集帧包含自身悬浮窗，玻璃底图反复
     // 叠加导致越来越白）。用户指令：不再使用标准录屏 API；虚拟显示器方案（Shizuku shell
@@ -923,6 +957,204 @@ class GuardService : Service() {
      * 不依赖 ROM 的跨窗口模糊能力，也绝不影响流体云以外的任何区域。
      * 非 Shizuku 模式（Root/无障碍/普通）自动跳过，帽区回退为磨砂拟态。
      */
+    /** 虚拟屏模式开关（未显式设置过：仅 Shizuku 默认开启） */
+    private fun vdEnabled(): Boolean =
+        ShellRunner.channel == ShellRunner.Channel.SHIZUKU &&
+            if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode else true
+
+    private fun findTaskId(pkg: String): Int {
+        val out = ShellRunner.exec("dumpsys activity activities | grep -i \"$pkg\" | head -20")
+        val regexes = listOf(
+            Regex("#(\\d+)\\s+A="),
+            Regex("Task id #(\\d+)"),
+            Regex("taskId=(\\d+)")
+        )
+        for (r in regexes) {
+            val m = r.find(out)
+            if (m != null) return m.groupValues[1].toIntOrNull() ?: -1
+        }
+        return -1
+    }
+
+    /**
+     * 建虚拟屏 + 挂镜像窗 + 把目标应用搬进虚拟屏。
+     * 全程 shell（UserService 反射静态 SurfaceControl API），失败逐级回退静态管线。
+     */
+    private fun setupVirtualDisplay() {
+        if (vdActive) return
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
+        val w = try {
+            wm?.currentWindowMetrics?.bounds?.width() ?: resources.displayMetrics.widthPixels
+        } catch (_: Throwable) {
+            resources.displayMetrics.widthPixels
+        }
+        val h = screenHPx.coerceAtLeast(8)
+        val dpi = resources.displayMetrics.densityDpi
+        ErrorLog.log("VD", "建屏开始 w=$w h=$h dpi=$dpi")
+        try {
+            val th = android.os.HandlerThread("ctg_vd").also { it.start() }
+            vdThread = th
+            vdHandler = android.os.Handler(th.looper)
+            val reader = android.media.ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 3)
+            vdReader = reader
+            reader.setOnImageAvailableListener({ r ->
+                val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                try {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - vdLastDecode < 30) return@setOnImageAvailableListener
+                    vdLastDecode = now
+                    val bmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
+                    if (!vdLoggedFrames) {
+                        vdLoggedFrames = true
+                        ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
+                    }
+                    main.post {
+                        vdMirror?.render(bmp)
+                        try { applyLiveBackdrop(bmp) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
+                    }
+                } finally {
+                    try { img.close() } catch (_: Throwable) {}
+                }
+            }, vdHandler)
+
+            val svc = ShellRunner.remoteService()
+            if (svc == null) {
+                ErrorLog.warn("VD", "UserService 未绑定，虚拟屏放弃（回退静态管线）")
+                teardownVirtualDisplay()
+                return
+            }
+            val before = try {
+                (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
+            } catch (_: Throwable) { emptySet<Int>() }
+            val id = svc.createVirtualDisplay("ctg_vd", w, h, dpi, reader.surface)
+            var displayId = id
+            if (displayId <= 0) {
+                // getDisplayId 反射不可用时：用 DisplayManager 差集发现
+                try { Thread.sleep(400) } catch (_: Throwable) {}
+                val after = (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
+                displayId = (after - before).firstOrNull() ?: -1
+            }
+            if (displayId <= 0) {
+                ErrorLog.err("VD", "虚拟屏创建失败（displayId=$id，差集无新屏）", null)
+                teardownVirtualDisplay()
+                return
+            }
+            vdDisplayId = displayId
+            main.post { attachMirrorWindow() }
+            Thread.sleep(500)
+            // 目标应用搬进虚拟屏
+            val pkg = GuardBus.foregroundPkg
+            if (pkg != null && pkg != "com.meizu.flyme.launcher") {
+                val tid = findTaskId(pkg)
+                if (tid > 0) {
+                    val moved = ShellRunner.exec("am move-task $tid $displayId").isNotBlank()
+                    vdTaskId = if (moved) tid else -1
+                    ErrorLog.log("VD", "move-task $tid -> $displayId " + (if (moved) "OK" else "命令失败"))
+                    if (moved) main.post { bringPillToFront() }
+                } else {
+                    ErrorLog.warn("VD", "taskId 解析失败（dumpsys 格式差异），本次不搬迁")
+                }
+            }
+            vdActive = true
+            ErrorLog.log("VD", "虚拟屏就绪 displayId=$displayId")
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "虚拟屏建立异常", t)
+            ErrorLog.captureSystemLog("VD 建立异常现场", { ShellRunner.exec(it) })
+            teardownVirtualDisplay()
+        }
+    }
+
+    private fun teardownVirtualDisplay() {
+        try {
+            if (vdTaskId > 0 && vdDisplayId > 0) {
+                val back = ShellRunner.exec("am move-task ${vdTaskId} 0")
+                ErrorLog.log("VD", "任务搬回主屏 " + (if (back.isNotBlank()) "OK" else "命令失败"))
+            }
+        } catch (_: Throwable) {}
+        vdTaskId = -1
+        vdActive = false
+        main.post { detachMirrorWindow() }
+        try { vdReader?.close() } catch (_: Throwable) {}
+        vdReader = null
+        try {
+            ShellRunner.remoteService()?.releaseVirtualDisplay()
+        } catch (_: Throwable) {}
+        vdDisplayId = -1
+        try { vdThread?.quitSafely() } catch (_: Throwable) {}
+        vdThread = null
+        vdHandler = null
+        vdLoggedFrames = false
+        ErrorLog.log("VD", "虚拟屏已释放")
+    }
+
+    /** 镜像窗：SurfaceView 直挂窗口（Surface 内容=虚拟屏帧），触摸注入转发到虚拟屏 */
+    inner class MirrorView(ctx: android.content.Context) : android.view.SurfaceView(ctx) {
+        fun render(bmp: android.graphics.Bitmap) {
+            val sf = holder
+            if (sf.surface?.isValid != true) return
+            val c = try { sf.lockHardwareCanvas() } catch (_: Throwable) { null } ?: return
+            try {
+                c.drawBitmap(bmp, 0f, 0f, null)
+            } finally {
+                try { sf.unlockCanvasAndPost(c) } catch (_: Throwable) {}
+            }
+        }
+
+        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+            if (vdActive && vdDisplayId > 0) {
+                try {
+                    ShellRunner.remoteService()?.injectMotion(e, vdDisplayId)
+                } catch (_: Throwable) {}
+                return true
+            }
+            return super.onTouchEvent(e)
+        }
+    }
+
+    private fun attachMirrorWindow() {
+        if (vdMirror != null) return
+        val manager = wm ?: return
+        val lp = overlayLp(
+            WindowManager.LayoutParams.MATCH_PARENT, screenHPx.coerceAtLeast(8),
+            touchable = true
+        )
+        lp.y = if (prefs.inverted) 0 else 0
+        lp.format = android.graphics.PixelFormat.TRANSLUCENT
+        try {
+            val mv = MirrorView(this)
+            if (attachWindow(mv, lp)) {
+                vdMirror = mv
+                vdMirrorLp = lp
+                ErrorLog.log("VD", "镜像窗已挂载")
+                bringPillToFront()
+            } else {
+                ErrorLog.warn("VD", "镜像窗挂载失败")
+            }
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "镜像窗异常", t)
+        }
+    }
+
+    private fun detachMirrorWindow() {
+        val mv = vdMirror ?: return
+        vdMirror = null
+        vdMirrorLp = null
+        try { detachWindow(mv) } catch (_: Throwable) {}
+        ErrorLog.log("VD", "镜像窗已移除")
+    }
+
+    /** 镜像窗后加者居顶会盖住胶囊：重挂胶囊抬层 */
+    private fun bringPillToFront() {
+        val pv = pillView ?: return
+        val lp = lpPill ?: return
+        try {
+            detachWindow(pv)
+            attachWindow(pv, lp)
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "胶囊抬层失败", t)
+        }
+    }
+
     private fun captureBackdrop() {
         // 虚拟屏模式门控：未开启（且未在 Shizuku 下默认开启）时完全不做屏幕读取，玻璃走拟态
         val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
@@ -1425,6 +1657,7 @@ class GuardService : Service() {
         const val ACTION_START = "com.cameratouchguard.app.action.START"
         const val ACTION_STOP = "com.cameratouchguard.app.action.STOP"
         const val ACTION_EXIT = "com.cameratouchguard.app.action.EXIT"
+        const val ACTION_VD_REFRESH = "com.cameratouchguard.app.action.VD_REFRESH"
         const val ACTION_PROJECTION = "com.cameratouchguard.app.action.PROJECTION"
         const val ACTION_PROJECTION_STOP = "com.cameratouchguard.app.action.PROJECTION_STOP"
         const val EXTRA_RESULT_CODE = "result_code"

@@ -1,6 +1,11 @@
 package com.cameratouchguard.app.service
 
+import android.graphics.Rect
+import android.hardware.input.InputManager
+import android.os.IBinder
 import android.util.Log
+import android.view.MotionEvent
+import android.view.Surface
 import com.cameratouchguard.app.service.IShellService
 import com.cameratouchguard.app.service.IShellTouchCallback
 import com.cameratouchguard.app.service.TouchContact
@@ -17,6 +22,11 @@ import java.util.Locale
 class ShellService : IShellService.Stub() {
 
     @Volatile private var touchRun = false
+
+    // ===== 虚拟显示器状态 =====
+    @Volatile private var vdToken: IBinder? = null
+    private val vdLock = Any()
+
     @Volatile private var touchCb: IShellTouchCallback? = null
     private var touchThread: Thread? = null
     @Volatile private var touchProc: Process? = null
@@ -27,6 +37,78 @@ class ShellService : IShellService.Stub() {
     @Volatile private var firstLineSample = ""
     @Volatile private var secondLineSample = ""
     @Volatile private var inputDiag = ""
+
+    // ===== 虚拟显示器：SurfaceControl.createDisplay（隐藏静态 API，scrcpy 同款，shell uid 可用）=====
+    override fun createVirtualDisplay(name: String, w: Int, h: Int, dpi: Int, surface: Surface): Int =
+        synchronized(vdLock) {
+            try {
+                releaseVirtualDisplayInternal()
+                val cls = Class.forName("android.view.SurfaceControl")
+                val create = cls.getDeclaredMethod("createDisplay", String::class.java, Boolean::class.javaPrimitiveType)
+                create.isAccessible = true
+                val token = create.invoke(null, name, false) as IBinder
+                val setSurf = cls.getDeclaredMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
+                setSurf.isAccessible = true
+                setSurf.invoke(null, token, surface)
+                // 投影：层叠区与显示区一致（1:1 全分辨率）
+                val setProj = cls.getDeclaredMethod(
+                    "setDisplayProjection",
+                    IBinder::class.java, Int::class.javaPrimitiveType, Rect::class.java, Rect::class.java
+                )
+                setProj.isAccessible = true
+                setProj.invoke(null, token, -1, Rect(0, 0, w, h), Rect(0, 0, w, h))
+                vdToken = token
+                val getId = try {
+                    cls.getDeclaredMethod("getDisplayId", IBinder::class.java).also { it.isAccessible = true }
+                } catch (_: Throwable) {
+                    null
+                }
+                val id = (getId?.invoke(null, token) as? Int) ?: -1
+                Log.i(TAG, "虚拟屏已创建 token=${token != null} id=$id")
+                id
+            } catch (t: Throwable) {
+                Log.e(TAG, "createVirtualDisplay 失败", t)
+                vdToken = null
+                -1
+            }
+        }
+
+    override fun releaseVirtualDisplay(): Boolean = synchronized(vdLock) { releaseVirtualDisplayInternal() }
+
+    private fun releaseVirtualDisplayInternal(): Boolean {
+        val token = vdToken ?: return false
+        return try {
+            val cls = Class.forName("android.view.SurfaceControl")
+            val destroy = cls.getDeclaredMethod("destroyDisplay", IBinder::class.java)
+            destroy.isAccessible = true
+            destroy.invoke(null, token)
+            vdToken = null
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "releaseVirtualDisplay 失败", t)
+            vdToken = null
+            false
+        }
+    }
+
+    // ===== 触摸注入：InputManager.injectInputEvent（隐藏，shell uid 持 INJECT_EVENTS）=====
+    override fun injectMotion(ev: MotionEvent, displayId: Int): Boolean = try {
+        val gi = InputManager::class.java.getDeclaredMethod("getInstance").invoke(null)
+        val inject = gi.javaClass.getDeclaredMethod(
+            "injectInputEvent", android.view.InputEvent::class.java, Int::class.javaPrimitiveType
+        )
+        inject.isAccessible = true
+        try {
+            ev.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType).also { it.isAccessible = true }
+                .invoke(ev, displayId)
+        } catch (_: Throwable) {
+            // setDisplayId 不可用：事件仍注入到默认屏（镜像模式降级）
+        }
+        (inject.invoke(gi, ev, 0) as? Boolean) ?: false
+    } catch (t: Throwable) {
+        Log.e(TAG, "injectMotion 失败", t)
+        false
+    }
 
     override fun exec(cmd: String): String {
         return try {

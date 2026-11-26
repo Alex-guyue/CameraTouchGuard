@@ -1,6 +1,8 @@
 package com.cameratouchguard.app.service;
 
 import com.cameratouchguard.app.service.IShellTouchCallback;
+import android.view.Surface;
+import android.view.MotionEvent;
 
 // 运行在 Shizuku 服务进程内（adb shell / root 身份）的命令执行接口
 interface IShellService {
@@ -14,4 +16,11 @@ interface IShellService {
 
     // 流诊断统计（应用侧心跳轮询，用于区分 getevent 无输出/解析失败/回调断链）
     String streamStats();
+
+    // ===== 虚拟显示器（shell uid 建屏，画面流入应用进程提供的 Surface）=====
+    // SurfaceControl.createDisplay(隐藏静态 API，scrcpy 同款)；返回 displayId（失败 -1）
+    int createVirtualDisplay(String name, int w, int h, int dpi, in Surface surface);
+    boolean releaseVirtualDisplay();
+    // 触摸注入：把物理屏事件转发到虚拟屏（shell 持 INJECT_EVENTS）
+    boolean injectMotion(in MotionEvent ev, int displayId);
 }
