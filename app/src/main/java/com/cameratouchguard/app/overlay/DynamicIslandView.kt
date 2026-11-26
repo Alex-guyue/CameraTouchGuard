@@ -10,6 +10,7 @@ import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RuntimeShader
+import com.cameratouchguard.app.ErrorLog
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
@@ -90,6 +91,15 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
     fun setGlassBackdrop(blurBmp: android.graphics.Bitmap?, rawBmp: android.graphics.Bitmap?) {
         body.glassBackdrop = blurBmp
         body.rawGlass = rawBmp
+        body.invalidate()
+    }
+
+    /** 底图是否已交付（面板+胶囊玻璃可用） */
+    fun hasGlassBackdrop(): Boolean = body.glassBackdrop != null && body.rawGlass != null
+
+    /** 合成器模糊模式：无底图但系统组合器在面板背后实时模糊 => 半透明拟态 */
+    fun setCompositorMode(on: Boolean) {
+        body.compositorMode = on
         body.invalidate()
     }
 
@@ -229,6 +239,9 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         /** 预烘焙模糊渐变+染色底图（不透明，垂直渐变由 shader 控制） */
         var glassBackdrop: android.graphics.Bitmap? = null
 
+        /** 合成器模糊模式（无底图、系统组合器在窗口背后实时模糊） */
+        var compositorMode = false
+
         /** 胶囊全屏底图（排除自身悬浮窗后的整屏采样源）+ 窗口原点/屏幕尺寸 */
         var screenGlass: android.graphics.Bitmap? = null
         var glassOriginX = 0
@@ -240,6 +253,9 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         var rawGlass: android.graphics.Bitmap? = null
 
         private var glassShader: RuntimeShader? = null
+
+        private var glassLogged = false
+        private var fallbackLogged = false
 
         /**
          * AGSL 融合液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
@@ -261,7 +277,8 @@ uniform float uOffset;
 uniform float2 uTexOrigin;
 uniform float2 uTexScale;
 uniform float uEdgeSideY;
-uniform float uPanelH;
+uniform float uPlateau;
+uniform float uFade;
 uniform float uPresence;
 uniform float uEdgeA;
 
@@ -285,9 +302,10 @@ half4 main(float2 fragCoord) {
     float2 uv = (fragCoord - uTexOrigin) * uTexScale;
     half4 base = uBlur.eval(uv + inward);
     half4 refr = uRaw.eval(uv + inward * 1.7);
-    float t = clamp(1.0 - abs(fragCoord.y - uEdgeSideY) / max(uPanelH, 1.0), 0.0, 1.0);
-    float presence = clamp(t / 0.72, 0.0, 1.0);
-    presence = presence * presence * (3.0 - 2.0 * presence);
+    // 平台曲线（非线性）：完全不透明平台 uPlateau -> smoothstep 衰减带 uFade -> 完全透明
+    float dist = abs(fragCoord.y - uEdgeSideY);
+    float x = clamp((dist - uPlateau) / max(uFade, 1.0), 0.0, 1.0);
+    float presence = 1.0 - x * x * (3.0 - 2.0 * x);
     float aFrost = presence * uPresence;
     float edge = w * uEdgeA;
     float mixK = clamp(edge + w * (1.0 - aFrost), 0.0, 1.0);
@@ -299,7 +317,12 @@ half4 main(float2 fragCoord) {
     return half4(col, a);
 }
 """.trimIndent()
-            val sh = RuntimeShader(agsl)
+            val sh = try {
+                RuntimeShader(agsl)
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "AGSL 液态玻璃着色器编译失败，回退拟态", t)
+                null
+            }
             glassShader = sh
             return sh
         }
@@ -352,8 +375,9 @@ half4 main(float2 fragCoord) {
                     sh.setFloatUniform("uOffset", 8f * dp)
                     // 胶囊整体均匀存在感：把"边缘参照"放到中心、把参照高度放大 10 倍
                     sh.setFloatUniform("uEdgeSideY", r.centerY())
-                    sh.setFloatUniform("uPanelH", r.height() * 10f)
-                    sh.setFloatUniform("uPresence", 0.62f)
+                    sh.setFloatUniform("uPlateau", r.height() * 10f)
+                    sh.setFloatUniform("uFade", r.height() * 10f)
+                    sh.setFloatUniform("uPresence", 1.0f)
                     sh.setFloatUniform("uEdgeA", 0.9f)
                     sh.setInputShader("uBlur", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
                     sh.setInputShader("uRaw", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
@@ -411,8 +435,10 @@ half4 main(float2 fragCoord) {
                 sh.setFloatUniform("uOffset", 10f * dp)
                 sh.setFloatUniform("uTexOrigin", r.left, r.top)
                 sh.setFloatUniform("uTexScale", gb.width.toFloat() / r.width().coerceAtLeast(1f), gb.height.toFloat() / r.height().coerceAtLeast(1f))
+                // 平台区高度=未展开胶囊高度(56dp)，衰减带同长（非线性 smoothstep）
                 sh.setFloatUniform("uEdgeSideY", if (bottomAnchored) r.bottom else r.top)
-                sh.setFloatUniform("uPanelH", r.height().coerceAtLeast(1f))
+                sh.setFloatUniform("uPlateau", 56f * dp)
+                sh.setFloatUniform("uFade", 56f * dp)
                 sh.setFloatUniform("uPresence", 1.0f)   // 顶部完全不透明
                 sh.setFloatUniform("uEdgeA", 0.85f)
                 sh.setInputShader("uBlur", BitmapShader(gb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
@@ -421,20 +447,42 @@ half4 main(float2 fragCoord) {
                 paint.color = Color.WHITE
                 canvas.drawPath(path, paint)
                 paint.shader = null
+                if (!glassLogged) {
+                    glassLogged = true
+                    ErrorLog.log("Guard", "AGSL 液态玻璃绘制中（HW画布，底图 " + gb.width + "x" + gb.height + "）")
+                }
             } else {
-                // 无底层画面来源：融合拟态——顶部亚克力着色沿高度渐隐到完全透明 + 轮廓光
+                if (!fallbackLogged) {
+                    fallbackLogged = true
+                    ErrorLog.log("Guard", "面板玻璃回退：底图=" + (gb != null) + "/" + (rg != null) + " HW画布=" + canvas.isHardwareAccelerated + " 组合器模糊=" + compositorMode)
+                }
                 val y0 = if (bottomAnchored) r.bottom else r.top
                 val y1 = if (bottomAnchored) r.top else r.bottom
-                paint.shader = LinearGradient(
-                    0f, y0, 0f, y1,
-                    intArrayOf(
-                        applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
-                        applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
-                        applyAlpha(dark, 0f)
-                    ),
-                    floatArrayOf(0f, 0.5f, 0.85f),
-                    Shader.TileMode.CLAMP
-                )
+                if (compositorMode) {
+                    // 组合器在窗口背后实时模糊（自排除自身内容）：亚克力染色随高度渐隐
+                    paint.shader = LinearGradient(
+                        0f, y0, 0f, y1,
+                        intArrayOf(
+                            applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
+                            applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
+                            applyAlpha(dark, 0f)
+                        ),
+                        floatArrayOf(0f, 0.5f, 0.85f),
+                        Shader.TileMode.CLAMP
+                    )
+                } else {
+                    // 无任何模糊来源：仅淡染色+轮廓光示意玻璃形态
+                    paint.shader = LinearGradient(
+                        0f, y0, 0f, y1,
+                        intArrayOf(
+                            applyAlpha(dark, 0.28f * blurAmount.coerceAtLeast(0.30f)),
+                            applyAlpha(dark, 0.12f * blurAmount.coerceAtLeast(0.30f)),
+                            applyAlpha(dark, 0f)
+                        ),
+                        floatArrayOf(0f, 0.5f, 0.85f),
+                        Shader.TileMode.CLAMP
+                    )
+                }
                 canvas.drawPath(path, paint)
                 paint.shader = null
                 paint.style = Paint.Style.STROKE
@@ -449,8 +497,8 @@ half4 main(float2 fragCoord) {
 
         /** 上滑退出指示条：贴在流体云自身的底端边缘（手指从这里向上滑出） */
         private fun drawExitBar(canvas: Canvas, r: RectF) {
-            val barW = 96f * dp
-            val barH = 5f * dp
+            val barW = 134f * dp
+            val barH = 2.5f * dp
             val barCy = r.bottom - 7f * dp
             val barRect = RectF(r.centerX() - barW / 2f, barCy - barH / 2f, r.centerX() + barW / 2f, barCy + barH / 2f)
             paint.shader = null
@@ -517,17 +565,20 @@ half4 main(float2 fragCoord) {
             // 展开标题/副标题：主体上缘（接缝外侧），随展开进度淡入
             val a = ((progress - 0.55f) / 0.35f).coerceIn(0f, 1f)
             if (a <= 0f) return
-            val capH = r.height() / 3f
-            val textTop = if (bottomAnchored) {
-                r.bottom - capH - 30f * dp
+            // 文字放在完全不透明平台区内（平台区高度=未展开胶囊高度 56dp）
+            val plateau = 56f * dp
+            val titleY: Float
+            val subY: Float
+            if (bottomAnchored) {
+                titleY = r.bottom - plateau * 0.66f
+                subY = r.bottom - plateau * 0.30f
             } else {
-                r.top + capH + 22f * dp
+                titleY = r.top + plateau * 0.40f
+                subY = r.top + plateau * 0.74f
             }
-            val dy1 = if (bottomAnchored) 0f else 16f * dp
-            val dy2 = if (bottomAnchored) 20f * dp else 38f * dp
             canvas.saveLayerAlpha(r.left, r.top, r.right, r.bottom, (255f * a).toInt())
-            canvas.drawText(expandedTitle, cx, textTop + dy1, titlePaint)
-            canvas.drawText(expandedSub, cx, textTop + dy2, subPaint)
+            canvas.drawText(expandedTitle, cx, titleY, titlePaint)
+            canvas.drawText(expandedSub, cx, subY, subPaint)
             canvas.restore()
         }
     }

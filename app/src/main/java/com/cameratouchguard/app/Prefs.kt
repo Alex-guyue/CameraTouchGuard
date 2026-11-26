@@ -54,9 +54,9 @@ class Prefs(context: Context) {
 
     /** 传感器辅助判定（距离/光线）：持续覆盖 1.5 秒才触发。默认关闭——
      *  握持姿势可能让距离传感器持续报"近"，引发误触发；主判定靠原始触摸流 */
-    /** 实验室：实时模糊背景（MediaProjection 采集，默认关） */
+    /** 实验室：实时模糊背景（MediaProjection 采集；Shizuku 模式下默认开启） */
     var realtimeBlur: Boolean
-        get() = sp.getBoolean(KEY_REALTIME_BLUR, false)
+        get() = sp.getBoolean(KEY_REALTIME_BLUR, true)
         set(v) = sp.edit().putBoolean(KEY_REALTIME_BLUR, v).apply()
 
     var sensorAssist: Boolean

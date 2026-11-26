@@ -196,6 +196,11 @@ class GuardService : Service() {
             }
             val (blurBmp, rawBmp) = buildGlassBackdrop(panel)
             val screenBmp = raw.copy(Bitmap.Config.ARGB_8888, false)
+            if (!liveLogged) {
+                liveLogged = true
+                ErrorLog.log("Guard", "实时玻璃底图首帧：blur=" + blurBmp.width + "x" + blurBmp.height +
+                    " raw=" + rawBmp.width + "x" + rawBmp.height + " screen=" + screenBmp.width + "x" + screenBmp.height)
+            }
             main.post {
                 islandView?.setGlassBackdrop(blurBmp, rawBmp)
                 pillView?.setScreenGlass(
@@ -816,9 +821,63 @@ class GuardService : Service() {
         }
         removePill()
         captureBackdrop()
+        liveLogged = false
+        // 底图未能交付（非 Shizuku / 抓取失败）时：尝试合成器级实时模糊（区域=面板窗口，自排除自身）
+        main.post {
+            if (islandView?.hasGlassBackdrop() != true) {
+                compositorActive = tryCompositorBlur()
+                islandView?.setCompositorMode(compositorActive)
+            }
+        }
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
+    }
+
+    private var compositorActive = false
+    private var liveLogged = false
+
+    /**
+     * 合成器级实时模糊（新 API：SurfaceControl.Transaction.setBackgroundBlurRadius，API 31+）。
+     * 与窗口级 FLAG_BLUR_BEHIND 不同：直接作用于本面板窗口的 SurfaceControl，
+     * 模糊区域=窗口 bounds（区域化），由 SurfaceFlinger 合成器实时计算（GPU，逐帧），
+     * **天生排除自身窗口内容**——只模糊背后的其他应用画面（用户要求的组合器方案）。
+     * 需要 ROM 支持（ro.surface_flinger.supports_background_blur=1 且省电未禁用 cross-window blur）。
+     */
+    private fun tryCompositorBlur(): Boolean {
+        val iv = islandView ?: return false
+        return try {
+            val wmLocal = wm
+            if (wmLocal == null || !wmLocal.isCrossWindowBlurEnabled) {
+                ErrorLog.log("Guard", "组合器模糊不可用：cross-window blur 被 ROM/省电禁用")
+                return false
+            }
+            val sc = iv.rootSurfaceControl
+            if (sc == null) {
+                ErrorLog.log("Guard", "组合器模糊不可用：无 RootSurfaceControl")
+                return false
+            }
+            android.view.SurfaceControl.Transaction()
+                .setBackgroundBlurRadius(sc, (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240))
+                .apply()
+            ErrorLog.log("Guard", "组合器级实时模糊已启用（区域=面板窗口，半径=" + (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240) + "px）")
+            true
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "组合器模糊启用失败", t)
+            false
+        }
+    }
+
+    private fun compositorBlurOff() {
+        if (!compositorActive) return
+        try {
+            islandView?.rootSurfaceControl?.let { sc ->
+                android.view.SurfaceControl.Transaction().setBackgroundBlurRadius(sc, 0).apply()
+            }
+        } catch (_: Throwable) {
+        }
+        compositorActive = false
+        islandView?.setCompositorMode(false)
     }
 
     /**
@@ -890,6 +949,7 @@ class GuardService : Service() {
      * 面板播放"收起动画"（胶囊形变 + 贝塞尔缓动）结束后再移除窗口、恢复流体云胶囊。
      */
     private fun disengage(reason: String = "手掌移开") {
+        compositorBlurOff()
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
