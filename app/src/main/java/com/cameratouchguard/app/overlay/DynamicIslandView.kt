@@ -94,15 +94,6 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
         body.invalidate()
     }
 
-    /** 底图是否已交付（面板+胶囊玻璃可用） */
-    fun hasGlassBackdrop(): Boolean = body.glassBackdrop != null && body.rawGlass != null
-
-    /** 合成器模糊模式：无底图但系统组合器在面板背后实时模糊 => 半透明拟态 */
-    fun setCompositorMode(on: Boolean) {
-        body.compositorMode = on
-        body.invalidate()
-    }
-
     /** 胶囊液态玻璃：全屏底图 + 胶囊窗口在屏幕中的原点（shader 按坐标采样） */
     fun setScreenGlass(bmp: android.graphics.Bitmap?, originX: Int, originY: Int, screenW: Int, screenH: Int) {
         body.screenGlass = bmp
@@ -238,9 +229,6 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
 
         /** 预烘焙模糊渐变+染色底图（不透明，垂直渐变由 shader 控制） */
         var glassBackdrop: android.graphics.Bitmap? = null
-
-        /** 合成器模糊模式（无底图、系统组合器在窗口背后实时模糊） */
-        var compositorMode = false
 
         /** 胶囊全屏底图（排除自身悬浮窗后的整屏采样源）+ 窗口原点/屏幕尺寸 */
         var screenGlass: android.graphics.Bitmap? = null
@@ -462,35 +450,21 @@ half4 main(float2 fragCoord) {
             } else {
                 if (!fallbackLogged) {
                     fallbackLogged = true
-                    ErrorLog.log("Guard", "面板玻璃回退：底图=" + (gb != null) + "/" + (rg != null) + " HW画布=" + canvas.isHardwareAccelerated + " 组合器模糊=" + compositorMode)
+                    ErrorLog.log("Guard", "面板玻璃回退拟态：底图=" + (gb != null) + "/" + (rg != null) + " HW画布=" + canvas.isHardwareAccelerated)
                 }
                 val y0 = if (bottomAnchored) r.bottom else r.top
                 val y1 = if (bottomAnchored) r.top else r.bottom
-                if (compositorMode) {
-                    // 组合器在窗口背后实时模糊（自排除自身内容）：亚克力染色随高度渐隐
-                    paint.shader = LinearGradient(
-                        0f, y0, 0f, y1,
-                        intArrayOf(
-                            applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
-                            applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
-                            applyAlpha(dark, 0f)
-                        ),
-                        floatArrayOf(0f, 0.5f, 0.85f),
-                        Shader.TileMode.CLAMP
-                    )
-                } else {
-                    // 无任何模糊来源：仅淡染色+轮廓光示意玻璃形态
-                    paint.shader = LinearGradient(
-                        0f, y0, 0f, y1,
-                        intArrayOf(
-                            applyAlpha(dark, 0.28f * blurAmount.coerceAtLeast(0.30f)),
-                            applyAlpha(dark, 0.12f * blurAmount.coerceAtLeast(0.30f)),
-                            applyAlpha(dark, 0f)
-                        ),
-                        floatArrayOf(0f, 0.5f, 0.85f),
-                        Shader.TileMode.CLAMP
-                    )
-                }
+                // 无任何模糊来源（无底图）：亚克力染色随高度渐隐 + 轮廓光
+                paint.shader = LinearGradient(
+                    0f, y0, 0f, y1,
+                    intArrayOf(
+                        applyAlpha(dark, 0.34f * blurAmount.coerceAtLeast(0.30f)),
+                        applyAlpha(dark, 0.16f * blurAmount.coerceAtLeast(0.30f)),
+                        applyAlpha(dark, 0f)
+                    ),
+                    floatArrayOf(0f, 0.5f, 0.85f),
+                    Shader.TileMode.CLAMP
+                )
                 canvas.drawPath(path, paint)
                 paint.shader = null
                 paint.style = Paint.Style.STROKE

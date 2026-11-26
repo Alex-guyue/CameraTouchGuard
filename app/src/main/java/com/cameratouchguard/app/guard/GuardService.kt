@@ -187,8 +187,9 @@ class GuardService : Service() {
     /** 实时帧：裁全面板 -> 帽区条带渐变模糊（亚克力帽）+ 主体轻平滑底图（液态玻璃折射源） */
     private fun applyLiveBackdrop(raw: Bitmap) {
         try {
-            val panelHFull = halfHeightPx.coerceIn(8, raw.height)
-            val panelH = (panelHFull * raw.height / screenHPx).coerceIn(8, raw.height)
+            // 半屏高度换算到底图分辨率：只做一次缩放（旧实现先钳制再二次缩放，
+            // 面板底图只有 2/3 高度 → 纵向拉伸成色块）
+            val panelH = (halfHeightPx * raw.height / screenHPx).coerceIn(8, raw.height)
             val panel = if (prefs.inverted) {
                 Bitmap.createBitmap(raw, 0, (raw.height - panelH).coerceAtLeast(0), raw.width, panelH)
             } else {
@@ -286,7 +287,7 @@ class GuardService : Service() {
         p.shader = LinearGradient(
             0f, 0f, 0f, h * 0.45f,
             intArrayOf(
-                Color.argb((255 * lerpF(0.16f, 0.48f, amount)).toInt(), 24, 24, 28),
+                Color.argb((255 * lerpF(0.16f, 0.34f, amount)).toInt(), 24, 24, 28),
                 Color.TRANSPARENT
             ),
             floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
@@ -822,64 +823,12 @@ class GuardService : Service() {
         removePill()
         captureBackdrop()
         liveLogged = false
-        // 底图未能交付（非 Shizuku / 抓取失败）时：尝试合成器级实时模糊（区域=面板窗口，自排除自身）
-        main.post {
-            if (islandView?.hasGlassBackdrop() != true) {
-                compositorActive = tryCompositorBlur()
-                islandView?.setCompositorMode(compositorActive)
-            }
-        }
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
     }
 
-    private var compositorActive = false
     private var liveLogged = false
-
-    /**
-     * 窗口背景实时模糊（公开 API 31+：FLAG_BLUR_BEHIND + blurBehindRadius）。
-     * 与旧"整屏 blurBehind"不同：模糊区域=本窗口 bounds（区域化），由 SurfaceFlinger 合成器
-     * 逐帧实时计算（GPU），且天生排除自身窗口内容——只模糊背后的其他应用画面。
-     * 需要 ROM 支持 cross-window blur（surface_flinger background blur 且未被省电/设置禁用），
-     * 运行时用 isCrossWindowBlurEnabled 探测，不可用则安全回退拟态。
-     */
-    private fun tryCompositorBlur(): Boolean {
-        val iv = islandView ?: return false
-        val lp = lpIsland ?: return false
-        return try {
-            val wmLocal = wm
-            if (wmLocal == null || !wmLocal.isCrossWindowBlurEnabled) {
-                ErrorLog.log("Guard", "组合器模糊不可用：cross-window blur 被 ROM/省电禁用")
-                return false
-            }
-            val radius = (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240)
-            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-            lp.blurBehindRadius = radius
-            wmLocal.updateViewLayout(iv, lp)
-            ErrorLog.log("Guard", "窗口背景实时模糊已启用（半径=" + radius + "px，区域=面板窗口 bounds）")
-            true
-        } catch (t: Throwable) {
-            ErrorLog.err("Guard", "窗口背景模糊启用失败", t)
-            false
-        }
-    }
-
-    private fun compositorBlurOff() {
-        if (!compositorActive) return
-        try {
-            val iv = islandView
-            val lp = lpIsland
-            if (iv != null && lp != null) {
-                lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
-                lp.blurBehindRadius = 0
-                wm?.updateViewLayout(iv, lp)
-            }
-        } catch (_: Throwable) {
-        }
-        compositorActive = false
-        islandView?.setCompositorMode(false)
-    }
 
     /**
      * Shizuku 模式专属：screencap 抓取当前底层画面 => 帽区真模糊。
@@ -950,7 +899,6 @@ class GuardService : Service() {
      * 面板播放"收起动画"（胶囊形变 + 贝塞尔缓动）结束后再移除窗口、恢复流体云胶囊。
      */
     private fun disengage(reason: String = "手掌移开") {
-        compositorBlurOff()
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
