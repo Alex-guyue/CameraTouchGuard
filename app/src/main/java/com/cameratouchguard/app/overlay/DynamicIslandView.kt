@@ -368,7 +368,7 @@ half4 main(float2 fragCoord) {
                 } else {
                     null
                 }
-                if (shPill != null) {
+                if (sg != null && shPill != null) {
                     // 全屏底图映射：uv = (胶囊本地坐标 + 窗口原点) × (位图/全屏)
                     shPill.setFloatUniform("uTexOrigin", -glassOriginX.toFloat(), -glassOriginY.toFloat())
                     shPill.setFloatUniform("uTexScale", sg.width.toFloat() / glassScreenW.coerceAtLeast(1), sg.height.toFloat() / glassScreenH.coerceAtLeast(1))
@@ -429,7 +429,7 @@ half4 main(float2 fragCoord) {
             } else {
                 null
             }
-            if (sh != null) {
+            if (gb != null && rg != null && sh != null) {
                 sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
                 sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
                 sh.setFloatUniform(
