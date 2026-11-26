@@ -6,6 +6,8 @@ import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.cameratouchguard.app.guard.GuardService
+import com.cameratouchguard.app.ErrorLog
+import com.cameratouchguard.app.guard.ShellRunner
 import com.google.android.material.materialswitch.MaterialSwitch
 
 /**
@@ -38,6 +40,7 @@ class LabActivity : AppCompatActivity() {
     }
 
     private lateinit var sw: MaterialSwitch
+    private lateinit var swVd: MaterialSwitch
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,6 +58,15 @@ class LabActivity : AppCompatActivity() {
                 prefs.realtimeBlur = false
                 startService(Intent(this, GuardService::class.java).setAction(GuardService.ACTION_PROJECTION_STOP))
             }
+        }
+
+        // 虚拟屏模式（实验性）：未显式设置过时仅 Shizuku 模式默认开启
+        swVd = findViewById(R.id.switchVirtualDisplay)
+        val shizukuActive = ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        swVd.isChecked = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode else shizukuActive
+        swVd.setOnCheckedChangeListener { _, checked ->
+            prefs.virtualDisplayMode = checked
+            ErrorLog.log("Lab", "虚拟屏模式已" + (if (checked) "开启" else "关闭") + "（下次武装生效）")
         }
     }
 

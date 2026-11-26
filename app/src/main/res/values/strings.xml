@@ -80,6 +80,8 @@
     <string name="lab_realtime_blur">实时模糊背景</string>
     <string name="lab_realtime_blur_desc">防误触期间持续采集屏幕（1/6 低分辨率），流体云帽区的模糊背景实时流转。开启时需系统投屏授权，采集期间系统会显示投屏提示；所有检测模式可用，关闭立即停止。默认关。</string>
     <string name="lab_realtime_blur_denied">未授权投屏，实时模糊未开启</string>
+    <string name="lab_vd_title">虚拟屏模式（实验性）</string>
+    <string name="lab_vd_desc">通过 Shizuku 在虚拟显示器中运行目标应用并只读取其画面（不使用标准录屏 API），模糊底图天然不含自身悬浮窗。流程较特殊，出问题可关闭回退到拟态效果。未显式设置时仅 Shizuku 模式默认开启；修改后下次武装生效。当前阶段先以静态截图管线运行，虚拟屏管线随后接入。</string>
     <string name="sensor_sens_title">传感器触发灵敏度</string>
     <string name="sensor_sens_desc">拉到最低：仅极值（完全贴紧屏幕/近乎全黑）才触发；调高则预留更多距离与亮度空间，更快触发</string>
     <string name="mode_btn_pref">选择首选检测模式</string>

@@ -52,6 +52,17 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_PREF_MODE, "auto") ?: "auto"
         set(v) = sp.edit().putString(KEY_PREF_MODE, v).apply()
 
+    /** 虚拟屏模式（实验性）：开启后通过 Shizuku shell 建立虚拟显示器读取目标 APP 画面
+     *  （替代标准录屏 API，天然排除自身悬浮窗）。未显式设置过时：仅 Shizuku 模式默认开启。
+     *  过渡期（虚拟屏管线未落地）该开关控制静态截图管线的启停。 */
+    var virtualDisplayMode: Boolean
+        get() = sp.getBoolean(KEY_VIRTUAL_DISPLAY, false)
+        set(v) = sp.edit().putBoolean(KEY_VIRTUAL_DISPLAY, v).apply()
+
+    /** 是否显式设置过虚拟屏开关（决定默认值：未设置时仅 Shizuku 模式默认开启） */
+    val virtualDisplayTouched: Boolean
+        get() = sp.contains(KEY_VIRTUAL_DISPLAY)
+
     /** 传感器辅助判定（距离/光线）：持续覆盖 1.5 秒才触发。默认关闭——
      *  握持姿势可能让距离传感器持续报"近"，引发误触发；主判定靠原始触摸流 */
     /** 实验室：实时模糊背景（MediaProjection 采集；Shizuku 模式下默认开启） */
@@ -81,6 +92,7 @@ class Prefs(context: Context) {
         private const val KEY_INVERTED = "inverted"
         private const val KEY_PREF_MODE = "preferred_mode"
         private const val KEY_SENSOR_ASSIST = "sensor_assist"
+        private const val KEY_VIRTUAL_DISPLAY = "virtual_display_mode"
         private const val KEY_REALTIME_BLUR = "realtime_blur"
         private const val KEY_SENSOR_SENS = "sensor_sensitivity"
         private const val KEY_WHITELIST = "whitelist"

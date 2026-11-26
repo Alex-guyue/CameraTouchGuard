@@ -844,6 +844,7 @@ class GuardService : Service() {
     }
 
     private var liveLogged = false
+    private var vdLogged = false
 
     // 实时投屏管线已停用（MediaProjection 自反馈：采集帧包含自身悬浮窗，玻璃底图反复
     // 叠加导致越来越白）。用户指令：不再使用标准录屏 API；虚拟显示器方案（Shizuku shell
@@ -923,6 +924,16 @@ class GuardService : Service() {
      * 非 Shizuku 模式（Root/无障碍/普通）自动跳过，帽区回退为磨砂拟态。
      */
     private fun captureBackdrop() {
+        // 虚拟屏模式门控：未开启（且未在 Shizuku 下默认开启）时完全不做屏幕读取，玻璃走拟态
+        val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
+        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        if (!vdOn) {
+            if (!vdLogged) {
+                vdLogged = true
+                ErrorLog.log("Guard", "虚拟屏模式关闭：跳过屏幕读取，玻璃使用拟态回退")
+            }
+            return
+        }
         if (projection != null && (ShellRunner.channel == ShellRunner.Channel.SHIZUKU || prefs.realtimeBlur)) {
             return  // 实时帧管线在跑（Shizuku 模式常开 / 实验室开关开启），静态快照让位
         }
