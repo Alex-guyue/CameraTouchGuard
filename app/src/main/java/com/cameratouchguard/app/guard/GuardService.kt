@@ -838,32 +838,29 @@ class GuardService : Service() {
     private var liveLogged = false
 
     /**
-     * 合成器级实时模糊（新 API：SurfaceControl.Transaction.setBackgroundBlurRadius，API 31+）。
-     * 与窗口级 FLAG_BLUR_BEHIND 不同：直接作用于本面板窗口的 SurfaceControl，
-     * 模糊区域=窗口 bounds（区域化），由 SurfaceFlinger 合成器实时计算（GPU，逐帧），
-     * **天生排除自身窗口内容**——只模糊背后的其他应用画面（用户要求的组合器方案）。
-     * 需要 ROM 支持（ro.surface_flinger.supports_background_blur=1 且省电未禁用 cross-window blur）。
+     * 窗口背景实时模糊（公开 API 31+：FLAG_BLUR_BEHIND + blurBehindRadius）。
+     * 与旧"整屏 blurBehind"不同：模糊区域=本窗口 bounds（区域化），由 SurfaceFlinger 合成器
+     * 逐帧实时计算（GPU），且天生排除自身窗口内容——只模糊背后的其他应用画面。
+     * 需要 ROM 支持 cross-window blur（surface_flinger background blur 且未被省电/设置禁用），
+     * 运行时用 isCrossWindowBlurEnabled 探测，不可用则安全回退拟态。
      */
     private fun tryCompositorBlur(): Boolean {
         val iv = islandView ?: return false
+        val lp = lpIsland ?: return false
         return try {
             val wmLocal = wm
             if (wmLocal == null || !wmLocal.isCrossWindowBlurEnabled) {
                 ErrorLog.log("Guard", "组合器模糊不可用：cross-window blur 被 ROM/省电禁用")
                 return false
             }
-            val sc = iv.rootSurfaceControl
-            if (sc == null) {
-                ErrorLog.log("Guard", "组合器模糊不可用：无 RootSurfaceControl")
-                return false
-            }
-            android.view.SurfaceControl.Transaction()
-                .setBackgroundBlurRadius(sc, (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240))
-                .apply()
-            ErrorLog.log("Guard", "组合器级实时模糊已启用（区域=面板窗口，半径=" + (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240) + "px）")
+            val radius = (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240)
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            lp.blurBehindRadius = radius
+            wmLocal.updateViewLayout(iv, lp)
+            ErrorLog.log("Guard", "窗口背景实时模糊已启用（半径=" + radius + "px，区域=面板窗口 bounds）")
             true
         } catch (t: Throwable) {
-            ErrorLog.err("Guard", "组合器模糊启用失败", t)
+            ErrorLog.err("Guard", "窗口背景模糊启用失败", t)
             false
         }
     }
@@ -871,8 +868,12 @@ class GuardService : Service() {
     private fun compositorBlurOff() {
         if (!compositorActive) return
         try {
-            islandView?.rootSurfaceControl?.let { sc ->
-                android.view.SurfaceControl.Transaction().setBackgroundBlurRadius(sc, 0).apply()
+            val iv = islandView
+            val lp = lpIsland
+            if (iv != null && lp != null) {
+                lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND.inv()
+                lp.blurBehindRadius = 0
+                wm?.updateViewLayout(iv, lp)
             }
         } catch (_: Throwable) {
         }

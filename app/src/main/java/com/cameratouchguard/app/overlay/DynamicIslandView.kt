@@ -264,7 +264,7 @@ class DynamicIslandView(context: Context) : FrameLayout(context) {
          * + RGB 色散 + Fresnel 边缘光 + 厚度暗环。
          * 垂直存在感在 shader 内做（uEdgeSideY/uPanelH）：顶部最实 -> 远端完全透明，中心无接缝。
          */
-        private fun ensureGlassShader(): RuntimeShader {
+        private fun ensureGlassShader(): RuntimeShader? {
             glassShader?.let { return it }
             val agsl = """
 uniform shader uBlur;
@@ -363,25 +363,29 @@ half4 main(float2 fragCoord) {
                 val radius = lerp(r.height() / 2f, 28f * dp, progress / 0.5f)
                 val glow = (0.35f + 0.20f * breath) * alphaScale
                 val sg = screenGlass
-                if (sg != null && !sg.isRecycled && canvas.isHardwareAccelerated) {
-                    val sh = ensureGlassShader()
+                val shPill = if (sg != null && !sg.isRecycled && canvas.isHardwareAccelerated) {
+                    ensureGlassShader()
+                } else {
+                    null
+                }
+                if (shPill != null) {
                     // 全屏底图映射：uv = (胶囊本地坐标 + 窗口原点) × (位图/全屏)
-                    sh.setFloatUniform("uTexOrigin", -glassOriginX.toFloat(), -glassOriginY.toFloat())
-                    sh.setFloatUniform("uTexScale", sg.width.toFloat() / glassScreenW.coerceAtLeast(1), sg.height.toFloat() / glassScreenH.coerceAtLeast(1))
-                    sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
-                    sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
-                    sh.setFloatUniform("uRadii", radius, radius, radius, radius)
-                    sh.setFloatUniform("uBand", (0.6f * radius).coerceAtLeast(4f))
-                    sh.setFloatUniform("uOffset", 8f * dp)
+                    shPill.setFloatUniform("uTexOrigin", -glassOriginX.toFloat(), -glassOriginY.toFloat())
+                    shPill.setFloatUniform("uTexScale", sg.width.toFloat() / glassScreenW.coerceAtLeast(1), sg.height.toFloat() / glassScreenH.coerceAtLeast(1))
+                    shPill.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
+                    shPill.setFloatUniform("uCenter", r.centerX(), r.centerY())
+                    shPill.setFloatUniform("uRadii", radius, radius, radius, radius)
+                    shPill.setFloatUniform("uBand", (0.6f * radius).coerceAtLeast(4f))
+                    shPill.setFloatUniform("uOffset", 8f * dp)
                     // 胶囊整体均匀存在感：把"边缘参照"放到中心、把参照高度放大 10 倍
-                    sh.setFloatUniform("uEdgeSideY", r.centerY())
-                    sh.setFloatUniform("uPlateau", r.height() * 10f)
-                    sh.setFloatUniform("uFade", r.height() * 10f)
-                    sh.setFloatUniform("uPresence", 1.0f)
-                    sh.setFloatUniform("uEdgeA", 0.9f)
-                    sh.setInputShader("uBlur", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
-                    sh.setInputShader("uRaw", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
-                    paint.shader = sh
+                    shPill.setFloatUniform("uEdgeSideY", r.centerY())
+                    shPill.setFloatUniform("uPlateau", r.height() * 10f)
+                    shPill.setFloatUniform("uFade", r.height() * 10f)
+                    shPill.setFloatUniform("uPresence", 1.0f)
+                    shPill.setFloatUniform("uEdgeA", 0.9f)
+                    shPill.setInputShader("uBlur", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                    shPill.setInputShader("uRaw", BitmapShader(sg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+                    paint.shader = shPill
                     paint.color = Color.WHITE
                     canvas.drawRoundRect(r, radius, radius, paint)
                     paint.shader = null
@@ -420,8 +424,12 @@ half4 main(float2 fragCoord) {
             path.addRoundRect(r, radiiPanel, Path.Direction.CW)
             val gb = glassBackdrop
             val rg = rawGlass
-            if (gb != null && rg != null && !gb.isRecycled && !rg.isRecycled && canvas.isHardwareAccelerated) {
-                val sh = ensureGlassShader()
+            val sh = if (gb != null && rg != null && !gb.isRecycled && !rg.isRecycled && canvas.isHardwareAccelerated) {
+                ensureGlassShader()
+            } else {
+                null
+            }
+            if (sh != null) {
                 sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
                 sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
                 sh.setFloatUniform(
