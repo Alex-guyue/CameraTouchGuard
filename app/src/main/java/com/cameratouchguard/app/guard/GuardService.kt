@@ -117,7 +117,7 @@ class GuardService : Service() {
         blurHandler = android.os.Handler(th.looper)
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            if (state != STATE_ENGAGED) {
+            if (state != STATE_ENGAGED && state != STATE_ARMED) {
                 try { img.close() } catch (_: Throwable) {}
                 return@setOnImageAvailableListener
             }
@@ -823,12 +823,84 @@ class GuardService : Service() {
         removePill()
         captureBackdrop()
         liveLogged = false
+        // 延迟等待实时底图首帧（约 0.3s 到达）；确无底图（非 Shizuku/采集失败）才走 Shizuku 组合器反射
+        main.postDelayed({
+            if (state == STATE_ENGAGED && islandView?.hasGlassBackdrop() != true) {
+                compositorActive = tryCompositorBlurViaShizuku()
+                islandView?.setCompositorMode(compositorActive)
+            }
+        }, 700)
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
         GuardBus.notifyUi()
     }
 
     private var liveLogged = false
+
+    private var compositorActive = false
+
+    /**
+     * Shizuku 高权限变通：区域化合成器模糊。
+     * 公开 API 无解（blurBehindRadius=整屏背后模糊；Window.setBackgroundBlurRadius 需要
+     * Window 对象而 addView 悬浮窗没有），但 @SystemApi
+     * SurfaceControl.Transaction.setBackgroundBlurRadius(sc, r) 可以反射调用——
+     * 唯一障碍是隐藏 API 限制，Shizuku shell 用 settings put global hidden_api_policy 解除。
+     * 区域 = 面板窗口 bounds（半屏），SurfaceFlinger 逐帧实时 GPU 模糊，天生排除自身窗口。
+     * 仅当采集底图不可用时启用（采集玻璃仍是首选：不透明平台+烘焙模糊）。
+     */
+    private fun tryCompositorBlurViaShizuku(): Boolean {
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return false
+        val iv = islandView ?: return false
+        return try {
+            // ROM 能力检查
+            val supports = ShellRunner.exec("getprop ro.surface_flinger.supports_background_blur").trim()
+            if (supports != "1") {
+                ErrorLog.log("Guard", "组合器模糊不可用：surface_flinger background blur=" + supports.ifEmpty { "null" })
+                return false
+            }
+            // 解除隐藏 API 限制（shell 权限；1=仅警告即允许反射）
+            ShellRunner.exec("settings put global hidden_api_policy 1")
+            val sc = iv.rootSurfaceControl
+            if (sc == null) {
+                ErrorLog.log("Guard", "组合器模糊不可用：无 RootSurfaceControl")
+                return false
+            }
+            val m = android.view.SurfaceControl.Transaction::class.java.getMethod(
+                "setBackgroundBlurRadius",
+                android.view.SurfaceControl::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val radius = (prefs.blurRadiusDp * density).toInt().coerceIn(1, 240)
+            val t = android.view.SurfaceControl.Transaction()
+            m.invoke(t, sc, radius)
+            t.apply()
+            ErrorLog.log("Guard", "组合器区域化模糊已启用（反射 SystemApi，半径=" + radius + "px，区域=面板窗口）")
+            true
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "组合器模糊反射调用失败（ROM 可能裁剪了该 API）", t)
+            false
+        }
+    }
+
+    private fun compositorBlurOff() {
+        if (!compositorActive) return
+        try {
+            val sc = islandView?.rootSurfaceControl
+            if (sc != null) {
+                val m = android.view.SurfaceControl.Transaction::class.java.getMethod(
+                    "setBackgroundBlurRadius",
+                    android.view.SurfaceControl::class.java,
+                    Int::class.javaPrimitiveType
+                )
+                val t = android.view.SurfaceControl.Transaction()
+                m.invoke(t, sc, 0)
+                t.apply()
+            }
+        } catch (_: Throwable) {
+        }
+        compositorActive = false
+        islandView?.setCompositorMode(false)
+    }
 
     /**
      * Shizuku 模式专属：screencap 抓取当前底层画面 => 帽区真模糊。
@@ -899,6 +971,7 @@ class GuardService : Service() {
      * 面板播放"收起动画"（胶囊形变 + 贝塞尔缓动）结束后再移除窗口、恢复流体云胶囊。
      */
     private fun disengage(reason: String = "手掌移开") {
+        compositorBlurOff()
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
