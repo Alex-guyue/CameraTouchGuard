@@ -117,7 +117,7 @@ class GuardService : Service() {
         blurHandler = android.os.Handler(th.looper)
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            if (state != STATE_ENGAGED && state != STATE_ARMED) {
+            if (!USE_LIVE_PROJECTION || state != STATE_ENGAGED) {
                 try { img.close() } catch (_: Throwable) {}
                 return@setOnImageAvailableListener
             }
@@ -408,6 +408,7 @@ class GuardService : Service() {
     }
 
     private fun ensureStarted() {
+        if (!USE_LIVE_PROJECTION) return
         if (fgManager == null) {
             ShellRunner.channel = ShellRunner.Channel.NONE
             // 后台预绑定 Shizuku UserService，加速模式切换
@@ -501,13 +502,17 @@ class GuardService : Service() {
         }
         screenHPx = screenH
         halfHeightPx = screenH / 2
+        // 投屏管线已停用：残留连接主动释放，保证静态截图路径不被跳过
+        if (!USE_LIVE_PROJECTION && projection != null) {
+            try { releaseProjection() } catch (_: Throwable) {}
+        }
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
         // Shizuku 模式：无论实验室开关，实时模糊常开（逐帧 ~60fps 采样）。
         // 先用 shell appops 静默授权 PROJECT_MEDIA（多数 ROM 跳过系统弹窗），
         // 再拉起透明桥 Activity 完成 MediaProjection 令牌获取（令牌失效后下次武装自动重试）。
-        if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
+        if (USE_LIVE_PROJECTION && ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
             projectionRequested = true
             try {
                 ShellRunner.exec("appops set $packageName PROJECT_MEDIA allow")
@@ -525,6 +530,9 @@ class GuardService : Service() {
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
+        // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）；
+        // 截图完成后 main.post 送达 screenGlass，此时胶囊已挂载，直接变成全不透明磨砂玻璃。
+        captureBackdrop()
         showPill()
         if (pillView == null) return // 胶囊添加失败则不武装
 
@@ -836,6 +844,11 @@ class GuardService : Service() {
     }
 
     private var liveLogged = false
+
+    // 实时投屏管线已停用（MediaProjection 自反馈：采集帧包含自身悬浮窗，玻璃底图反复
+    // 叠加导致越来越白）。用户指令：不再使用标准录屏 API；虚拟显示器方案（Shizuku shell
+    // 建虚拟屏、只读目标 APP 内容）落地后以新管线替代实时能力。静态快照管线维持。
+
 
     private var compositorActive = false
 
@@ -1412,6 +1425,9 @@ class GuardService : Service() {
 
         const val STATE_IDLE = 0
         const val STATE_ARMED = 1
+        /** 实时投屏开关（停用：见 liveLogged 注释） */
+        private const val USE_LIVE_PROJECTION = false
+
         const val STATE_ENGAGED = 2
 
         @Volatile
