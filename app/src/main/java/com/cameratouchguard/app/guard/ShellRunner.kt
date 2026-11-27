@@ -87,7 +87,7 @@ object ShellRunner {
         )
             .processNameSuffix("cameratouchguard_shell") // Shizuku 要求必填，缺失会 NPE
             // ShellService.kt 有改动时必须递增版本，否则 Shizuku 服务端缓存旧类
-            .version(7)
+            .version(8) // ShellService.kt 有改动时必须递增；7→8 修复：Shizuku 复用旧进程跑旧类导致 AIDL 返回 null
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 synchronized(lock) {

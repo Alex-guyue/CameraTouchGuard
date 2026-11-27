@@ -18,6 +18,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.cameratouchguard.app.guard.GuardService
+import com.cameratouchguard.app.guard.ShellRunner
 import rikka.shizuku.Shizuku
 
 /**
@@ -42,6 +43,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         swGuard = findViewById(R.id.swGuard)
         tvStatus = findViewById(R.id.tvStatus)
         val ivLogo = findViewById<ImageView>(R.id.ivLogo)
+        val btnVdLaunch = findViewById<MaterialButton>(R.id.btnVdLaunch)
         val btnSettings = findViewById<MaterialButton>(R.id.btnSettings)
         val btnPerms = findViewById<MaterialButton>(R.id.btnPerms)
         val chipOverlay = findViewById<Chip>(R.id.chipOverlay)
@@ -70,7 +72,17 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             }
         }
 
-        btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        // 虚拟屏直启按钮：仅在虚拟屏模式开启时出现（未显式设置过：Shizuku 默认开启）
+        val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
+        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        btnVdLaunch.visibility = if (vdOn) android.view.View.VISIBLE else android.view.View.GONE
+        btnVdLaunch.setOnClickListener {
+            startForegroundService(
+                Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_VD_LAUNCH)
+            )
+        }
+                btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         btnPerms.setOnClickListener { showPermissionDialog() }
         chipOverlay.setOnClickListener { openOverlaySettings() }
         chipShizuku.setOnClickListener { requestShizuku() }

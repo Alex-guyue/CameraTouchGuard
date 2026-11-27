@@ -375,6 +375,32 @@ class GuardService : Service() {
                     releaseProjection()
                 }
             }
+            ACTION_VD_LAUNCH -> {
+                // 主界面按钮：虚拟屏就绪后把白名单应用直接生在虚拟屏（无移交过程）
+                Thread {
+                    setupVirtualDisplay(moveCurrent = false)
+                    if (!vdActive) {
+                        ErrorLog.warn("VD", "按钮启动失败：虚拟屏未就绪（见上方建屏诊断）")
+                        if (state == STATE_ARMED && pillView == null) main.post { showPill() }
+                        return@Thread
+                    }
+                    val pkg = prefs.whitelist.firstOrNull()
+                    if (pkg == null) {
+                        ErrorLog.warn("VD", "按钮启动失败：白名单为空")
+                        return@Thread
+                    }
+                    val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
+                    val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+                    if (!comp.contains("/")) {
+                        ErrorLog.warn("VD", "按钮启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
+                        return@Thread
+                    }
+                    val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
+                    val started = out2.isNotBlank() && !out2.contains("Error")
+                    ErrorLog.log("VD", "按钮直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
+                    main.post { arm() }  // 手动武装（前台检测在 VD 模式下看主屏，不影响）
+                }.start()
+            }
             ACTION_VD_REFRESH -> {
                 // 实验室开关即时生效：武装中按新状态重建/拆除虚拟屏
                 val on = vdEnabled()
@@ -448,7 +474,8 @@ class GuardService : Service() {
         if (state == STATE_IDLE) return@Runnable
         ErrorLog.log("Guard", "迟滞复核：重新查询真实前台 …")
         fgManager?.queryForeground { fresh ->
-            val inList = fresh != null && fresh in prefs.whitelist
+            // VD 模式：宿主 Activity（本应用）前台是预期状态，不退出
+            val inList = fresh != null && (fresh in prefs.whitelist || (vdActive && fresh == packageName))
             if (!inList && state != STATE_IDLE) {
                 ErrorLog.log("Guard", "迟滞复核：前台=${fresh ?: "null"} 不在名单，退出防护")
                 disarmAll()
@@ -467,7 +494,7 @@ class GuardService : Service() {
 
     private fun handleForeground(pkg: String?) {
         GuardBus.foregroundPkg = pkg
-        val inList = pkg != null && pkg in prefs.whitelist
+        val inList = pkg != null && (pkg in prefs.whitelist || (vdActive && pkg == packageName))
         main.removeCallbacks(disarmCheck)
         when {
             inList && state == STATE_IDLE -> {
@@ -1004,7 +1031,7 @@ class GuardService : Service() {
      * 建虚拟屏 + 挂镜像窗 + 把目标应用搬进虚拟屏。
      * 全程 shell（UserService 反射静态 SurfaceControl API），失败逐级回退静态管线。
      */
-    private fun setupVirtualDisplay() {
+    private fun setupVirtualDisplay(moveCurrent: Boolean = true) {
         if (vdActive) return
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
         val w = try {
@@ -1079,16 +1106,16 @@ class GuardService : Service() {
             if (displayId <= 0) {
                 ErrorLog.err("VD", "虚拟屏创建失败（res=$res，差集无新屏）", null)
                 teardownVirtualDisplay()
-                if (state == STATE_ARMED && pillView == null) showPill()  // 回退：恢复悬浮胶囊
+                if (state == STATE_ARMED && pillView == null) main.post { showPill() }  // 回退（必须主线程：ViewRootImpl 需要 Looper）
                 return
             }
             vdDisplayId = displayId
             // 虚拟屏模式：全屏透传 Activity 宿主（无悬浮窗）
             main.post { launchVdGuard() }
             Thread.sleep(500)
-            // 目标应用搬进虚拟屏
+            // 目标应用搬进虚拟屏（按钮直启模式跳过：应用直接生在虚拟屏，无移交）
             val pkg = GuardBus.foregroundPkg
-            if (pkg != null && pkg != "com.meizu.flyme.launcher") {
+            if (moveCurrent && pkg != null && pkg != "com.meizu.flyme.launcher") {
                 val tid = findTaskId(pkg)
                 if (tid > 0) {
                     val moved = ShellRunner.exec("am move-task $tid $displayId").isNotBlank()
@@ -1698,6 +1725,7 @@ class GuardService : Service() {
         const val ACTION_START = "com.cameratouchguard.app.action.START"
         const val ACTION_STOP = "com.cameratouchguard.app.action.STOP"
         const val ACTION_EXIT = "com.cameratouchguard.app.action.EXIT"
+        const val ACTION_VD_LAUNCH = "com.cameratouchguard.app.action.VD_LAUNCH"
         const val ACTION_VD_REFRESH = "com.cameratouchguard.app.action.VD_REFRESH"
         const val ACTION_PROJECTION = "com.cameratouchguard.app.action.PROJECTION"
         const val ACTION_PROJECTION_STOP = "com.cameratouchguard.app.action.PROJECTION_STOP"

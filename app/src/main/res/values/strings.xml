@@ -6,6 +6,8 @@
     <string name="main_subtitle">手掌覆盖上半屏时，自动屏蔽触摸并提示</string>
     <string name="main_switch_title">启动防误触</string>
     <string name="main_status_idle">未启动</string>
+    <string name="main_btn_vd_launch">在虚拟屏中启动相机（无移交）</string>
+    <string name="main_btn_vd_launch_desc">虚拟屏模式开启时可用：直接把相机生在虚拟屏，跳过移交环节</string>
     <string name="main_btn_settings">设置</string>
     <string name="perm_chip_overlay">悬浮窗</string>
     <string name="perm_chip_shizuku">Shizuku</string>
