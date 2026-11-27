@@ -25,6 +25,7 @@ class ShellService : IShellService.Stub() {
 
     // ===== 虚拟显示器状态 =====
     @Volatile private var vdToken: IBinder? = null
+    @Volatile private var vdFallback: android.hardware.display.VirtualDisplay? = null
     private val vdLock = Any()
 
     @Volatile private var touchCb: IShellTouchCallback? = null
@@ -39,7 +40,7 @@ class ShellService : IShellService.Stub() {
     @Volatile private var inputDiag = ""
 
     // ===== 虚拟显示器：SurfaceControl.createDisplay（隐藏静态 API，scrcpy 同款，shell uid 可用）=====
-    override fun createVirtualDisplay(name: String, w: Int, h: Int, dpi: Int, surface: Surface): Int =
+    override fun createVirtualDisplay(name: String, w: Int, h: Int, dpi: Int, surface: Surface): String =
         synchronized(vdLock) {
             try {
                 releaseVirtualDisplayInternal()
@@ -64,18 +65,44 @@ class ShellService : IShellService.Stub() {
                     null
                 }
                 val id = (getId?.invoke(null, token) as? Int) ?: -1
-                Log.i(TAG, "虚拟屏已创建 token=${token != null} id=$id")
-                id
+                Log.i(TAG, "虚拟屏已创建(SurfaceControl) token=${token != null} id=$id")
+                if (id > 0) "id:$id" else "displayunknown:${token != null}"
             } catch (t: Throwable) {
-                Log.e(TAG, "createVirtualDisplay 失败", t)
+                Log.e(TAG, "SurfaceControl 建屏失败，尝试 DisplayManager 回退", t)
                 vdToken = null
-                -1
+                try {
+                    // 回退：ActivityThread.currentApplication() 上下文 + DisplayManager 隐藏重载
+                    val at = Class.forName("android.app.ActivityThread")
+                    val app = at.getDeclaredMethod("currentApplication").invoke(null) as? android.content.Context
+                    if (app == null) return@synchronized "err:ActivityThread无Application"
+                    val dm = app.getSystemService(android.content.Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+                    val flags = 1 or 16 or 32 or 512 // PUBLIC|OWN_FOCUS|SUPPORTS_TOUCH|TRUSTED
+                    val m = dm.javaClass.getDeclaredMethod(
+                        "createVirtualDisplay",
+                        String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Surface::class.java,
+                        android.hardware.display.VirtualDisplay.Callback::class.java,
+                        android.os.Handler::class.java, String::class.java
+                    )
+                    m.isAccessible = true
+                    val vdm = m.invoke(dm, name, w, h, dpi, flags, surface, null, null, name)
+                            as android.hardware.display.VirtualDisplay
+                    vdFallback = vdm
+                    Log.i(TAG, "虚拟屏已创建(DisplayManager) id=${vdm.display.displayId}")
+                    "id:" + vdm.display.displayId
+                } catch (t2: Throwable) {
+                    Log.e(TAG, "DisplayManager 建屏也失败", t2)
+                    "err:" + t.javaClass.simpleName + ":" + (t.message ?: "?") + " | " +
+                        t2.javaClass.simpleName + ":" + (t2.message ?: "?")
+                }
             }
         }
 
     override fun releaseVirtualDisplay(): Boolean = synchronized(vdLock) { releaseVirtualDisplayInternal() }
 
     private fun releaseVirtualDisplayInternal(): Boolean {
+        try { vdFallback?.release() } catch (_: Throwable) {}
+        vdFallback = null
         val token = vdToken ?: return false
         return try {
             val cls = Class.forName("android.view.SurfaceControl")

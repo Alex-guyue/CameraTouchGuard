@@ -49,6 +49,13 @@
         <activity
             android:name=".SettingsActivity"
             android:exported="false" />
+        <activity
+            android:name=".guard.VDGuardActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:showOnLockScreen="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 核心守护服务：承载传感条 / 拦截层 / 灵动岛提示窗 -->
         <service

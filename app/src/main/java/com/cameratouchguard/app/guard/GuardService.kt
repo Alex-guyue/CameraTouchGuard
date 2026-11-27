@@ -544,11 +544,15 @@ class GuardService : Service() {
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
-        // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）；
-        // 截图完成后 main.post 送达 screenGlass，此时胶囊已挂载，直接变成全不透明磨砂玻璃。
+        // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）。
         captureBackdrop()
-        showPill()
-        if (pillView == null) return // 胶囊添加失败则不武装
+        // VD 模式：胶囊由全屏宿主 Activity 绘制，不走悬浮窗
+        if (vdEnabled()) {
+            ErrorLog.log("Guard", "VD 模式：跳过悬浮胶囊（宿主 Activity 接管）")
+        } else {
+            showPill()
+            if (pillView == null) return // 胶囊添加失败则不武装
+        }
 
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
@@ -599,6 +603,7 @@ class GuardService : Service() {
         iv.setRoundOutline((28 * density).toInt())
         lpPill = lpP
         if (!attachWindow(iv, lpP)) {
+            ErrorLog.err("Guard", "悬浮胶囊挂载失败（overlay 权限/窗口管理器拒绝？）", null)
             lpPill = null
             return
         }
@@ -606,6 +611,7 @@ class GuardService : Service() {
         iv.showFluid()
         iv.onShownAsPill()
         pillView = iv
+        ErrorLog.log("Guard", "悬浮胶囊已挂载（${pillW}x$pillH @y=${lpP.y}）")
     }
 
     // ---------------- 流体云下拉手势（主动启动防误触，动画跟手） ----------------
@@ -760,6 +766,8 @@ class GuardService : Service() {
     private fun disarmAll() {
         if (vdActive || vdDisplayId > 0) {
             Thread { teardownVirtualDisplay() }.start()
+        } else if (VDGuardActivity.instance != null) {
+            main.post { closeVdGuard() }
         }
         detachWindows()
         state = STATE_IDLE
@@ -806,9 +814,27 @@ class GuardService : Service() {
      */
     private fun engage(reason: String, pulledPanel: DynamicIslandView? = null) {
         if (state != STATE_ARMED || interceptView != null) return
-        val manager = wm ?: return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
+        if (vdActive) {
+            // 虚拟屏模式：流体云 = 宿主 Activity 内控件，无悬浮窗
+            main.post {
+                val act = VDGuardActivity.instance
+                if (act != null) {
+                    act.setModeFluid(halfHeightPx, prefs.inverted)
+                    islandView?.showFluid()
+                    islandView?.expand()
+                } else {
+                    ErrorLog.warn("Guard", "ENGAGED 但宿主不在，回退解除")
+                    main.post { disengage("宿主丢失") }
+                }
+            }
+            ErrorLog.log("Guard", "防误触生效（$reason）（VD 面板）")
+            updateNotification()
+            GuardBus.notifyUi()
+            return
+        }
+        val manager = wm ?: return
 
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         val lpI = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
@@ -874,8 +900,6 @@ class GuardService : Service() {
     private var vdReader: android.media.ImageReader? = null
     private var vdThread: android.os.HandlerThread? = null
     private var vdHandler: android.os.Handler? = null
-    private var vdMirror: MirrorView? = null
-    private var vdMirrorLp: WindowManager.LayoutParams? = null
     private var vdLastDecode = 0L
     private var vdLoggedFrames = false
 
@@ -1009,7 +1033,7 @@ class GuardService : Service() {
                         ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
                     }
                     main.post {
-                        vdMirror?.render(bmp)
+                        try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { applyLiveBackdrop(bmp) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
                     }
                 } finally {
@@ -1026,21 +1050,28 @@ class GuardService : Service() {
             val before = try {
                 (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
             } catch (_: Throwable) { emptySet<Int>() }
-            val id = svc.createVirtualDisplay("ctg_vd", w, h, dpi, reader.surface)
-            var displayId = id
+            val res = svc.createVirtualDisplay("ctg_vd", w, h, dpi, reader.surface)
+            var displayId = -1
+            when {
+                res.startsWith("id:") -> displayId = res.substring(3).trim().toIntOrNull() ?: -1
+                res.startsWith("err:") -> ErrorLog.err("VD", "建屏失败（诊断）: $res", null)
+                else -> ErrorLog.warn("VD", "屏已建但displayId未知（$res），尝试差集发现")
+            }
             if (displayId <= 0) {
-                // getDisplayId 反射不可用时：用 DisplayManager 差集发现
+                // displayId 未知/反射缺失：用 DisplayManager 差集发现
                 try { Thread.sleep(400) } catch (_: Throwable) {}
                 val after = (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
                 displayId = (after - before).firstOrNull() ?: -1
             }
             if (displayId <= 0) {
-                ErrorLog.err("VD", "虚拟屏创建失败（displayId=$id，差集无新屏）", null)
+                ErrorLog.err("VD", "虚拟屏创建失败（res=$res，差集无新屏）", null)
                 teardownVirtualDisplay()
+                if (state == STATE_ARMED && pillView == null) showPill()  // 回退：恢复悬浮胶囊
                 return
             }
             vdDisplayId = displayId
-            main.post { attachMirrorWindow() }
+            // 虚拟屏模式：全屏透传 Activity 宿主（无悬浮窗）
+            main.post { launchVdGuard() }
             Thread.sleep(500)
             // 目标应用搬进虚拟屏
             val pkg = GuardBus.foregroundPkg
@@ -1050,7 +1081,6 @@ class GuardService : Service() {
                     val moved = ShellRunner.exec("am move-task $tid $displayId").isNotBlank()
                     vdTaskId = if (moved) tid else -1
                     ErrorLog.log("VD", "move-task $tid -> $displayId " + (if (moved) "OK" else "命令失败"))
-                    if (moved) main.post { bringPillToFront() }
                 } else {
                     ErrorLog.warn("VD", "taskId 解析失败（dumpsys 格式差异），本次不搬迁")
                 }
@@ -1073,7 +1103,7 @@ class GuardService : Service() {
         } catch (_: Throwable) {}
         vdTaskId = -1
         vdActive = false
-        main.post { detachMirrorWindow() }
+        main.post { closeVdGuard() }
         try { vdReader?.close() } catch (_: Throwable) {}
         vdReader = null
         try {
@@ -1087,72 +1117,60 @@ class GuardService : Service() {
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
-    /** 镜像窗：SurfaceView 直挂窗口（Surface 内容=虚拟屏帧），触摸注入转发到虚拟屏 */
-    inner class MirrorView(ctx: android.content.Context) : android.view.SurfaceView(ctx) {
-        fun render(bmp: android.graphics.Bitmap) {
-            val sf = holder
-            if (sf.surface?.isValid != true) return
-            val c = try { sf.lockHardwareCanvas() } catch (_: Throwable) { null } ?: return
-            try {
-                c.drawBitmap(bmp, 0f, 0f, null)
-            } finally {
-                try { sf.unlockCanvasAndPost(c) } catch (_: Throwable) {}
-            }
-        }
-
-        override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
-            if (vdActive && vdDisplayId > 0) {
-                try {
-                    ShellRunner.remoteService()?.injectMotion(e, vdDisplayId)
-                } catch (_: Throwable) {}
-                return true
-            }
-            return super.onTouchEvent(e)
-        }
-    }
-
-    private fun attachMirrorWindow() {
-        if (vdMirror != null) return
-        val manager = wm ?: return
-        val lp = overlayLp(
-            WindowManager.LayoutParams.MATCH_PARENT, screenHPx.coerceAtLeast(8),
-            touchable = true
-        )
-        lp.y = if (prefs.inverted) 0 else 0
-        lp.format = android.graphics.PixelFormat.TRANSLUCENT
+    /** 启动全屏透传宿主：镜像 SurfaceView + 流体云控件（Activity 内） */
+    private fun launchVdGuard() {
         try {
-            val mv = MirrorView(this)
-            if (attachWindow(mv, lp)) {
-                vdMirror = mv
-                vdMirrorLp = lp
-                ErrorLog.log("VD", "镜像窗已挂载")
-                bringPillToFront()
-            } else {
-                ErrorLog.warn("VD", "镜像窗挂载失败")
-            }
+            startActivity(
+                android.content.Intent(this, VDGuardActivity::class.java)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            )
+            // 等 Activity 就绪（最多 2s），把流体云控件接管为投递目标
+            Thread {
+                var n = 0
+                while (VDGuardActivity.instance == null && n < 20) {
+                    Thread.sleep(100); n++
+                }
+                val act = VDGuardActivity.instance
+                if (act == null) {
+                    ErrorLog.warn("VD", "宿主 Activity 未就绪（后台启动限制？）")
+                    return@Thread
+                }
+                main.post {
+                    islandView = act.island
+                    val pillW = (230 * density).toInt()
+                    val pillH = (56 * density).toInt()
+                    act.setModePill(pillW, pillH, 10)
+                    ErrorLog.log("VD", "流体云已迁入 Activity 宿主（胶囊模式）")
+                }
+            }.start()
         } catch (t: Throwable) {
-            ErrorLog.err("VD", "镜像窗异常", t)
+            ErrorLog.err("VD", "宿主 Activity 启动失败", t)
+            if (state == STATE_ARMED && pillView == null) showPill()  // 回退：悬浮胶囊
         }
     }
 
-    private fun detachMirrorWindow() {
-        val mv = vdMirror ?: return
-        vdMirror = null
-        vdMirrorLp = null
-        try { detachWindow(mv) } catch (_: Throwable) {}
-        ErrorLog.log("VD", "镜像窗已移除")
+    private fun closeVdGuard() {
+        try { VDGuardActivity.instance?.finishVd() } catch (_: Throwable) {}
+        islandView = null
     }
 
-    /** 镜像窗后加者居顶会盖住胶囊：重挂胶囊抬层 */
-    private fun bringPillToFront() {
-        val pv = pillView ?: return
-        val lp = lpPill ?: return
-        try {
-            detachWindow(pv)
-            attachWindow(pv, lp)
+    // ===== 供 VDGuardActivity 调用的桥 =====
+    fun currentBlurAmount(): Float = prefs.blurAmount
+    fun isInverted(): Boolean = prefs.inverted
+    fun screenH(): Int = screenHPx
+    fun isEngaged(): Boolean = state == STATE_ENGAGED
+    fun injectToVd(ev: android.view.MotionEvent): Boolean {
+        if (!vdActive || vdDisplayId <= 0) return false
+        return try {
+            ShellRunner.remoteService()?.injectMotion(ev, vdDisplayId) ?: false
         } catch (t: Throwable) {
-            ErrorLog.err("VD", "胶囊抬层失败", t)
+            ErrorLog.warn("VD", "触摸注入失败：" + (t.message ?: "?"))
+            false
         }
+    }
+    fun onVdGuardClosed() {
+        // HOME 退出宿主 => 解除守护（虚拟屏搬回任务由 disarmAll 完成）
+        main.post { if (state != STATE_IDLE) disarmAll() }
     }
 
     private fun captureBackdrop() {
@@ -1241,11 +1259,19 @@ class GuardService : Service() {
         if (iv != null) {
             animIsland = iv
             iv.collapse {
-                detachWindow(iv)
+                if (!vdActive) detachWindow(iv)
                 if (animIsland === iv) animIsland = null
                 // 关键守卫：只有仍处于"武装待命"才恢复胶囊。
                 // 若动画期间已离开相机（state=IDLE），绝不创建孤儿胶囊
-                if (state == STATE_ARMED) showPill()
+                if (state == STATE_ARMED) {
+                    if (vdActive) {
+                        val act = VDGuardActivity.instance
+                        if (act != null) act.setModePill((230 * density).toInt(), (56 * density).toInt(), 10)
+                        else showPill()
+                    } else {
+                        showPill()
+                    }
+                }
             }
         } else if (state == STATE_ARMED) {
             showPill()
