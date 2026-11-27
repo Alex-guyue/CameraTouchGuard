@@ -65,6 +65,16 @@ object ErrorLog {
             if (t != null) {
                 append(" | ").append(t.javaClass.simpleName)
                 append(": ").append(t.message ?: "")
+                // 关键：堆栈帧（前6帧）——空消息的 NPE 必须靠行号定位
+                try {
+                    t.stackTrace.take(6).forEach { el ->
+                        append("\n    at ").append(el.toString())
+                    }
+                    t.cause?.let { c ->
+                        append("\n    Caused by: ").append(c.javaClass.simpleName)
+                            .append(": ").append(c.message ?: "")
+                    }
+                } catch (_: Throwable) {}
             }
         }
         synchronized(lock) {

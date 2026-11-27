@@ -1050,7 +1050,20 @@ class GuardService : Service() {
             val before = try {
                 (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
             } catch (_: Throwable) { emptySet<Int>() }
-            val res = svc.createVirtualDisplay("ctg_vd", w, h, dpi, reader.surface)
+            val surface = try { reader.surface } catch (t: Throwable) {
+                ErrorLog.err("VD", "ImageReader.surface 获取失败", t)
+                null
+            }
+            if (surface == null) {
+                teardownVirtualDisplay()
+                if (state == STATE_ARMED && pillView == null) main.post { showPill() }
+                return
+            }
+            val res = try {
+                svc.createVirtualDisplay("ctg_vd", w, h, dpi, surface) ?: "err:AIDL返回null"
+            } catch (t: Throwable) {
+                "err:调用异常:" + t.javaClass.simpleName + ":" + (t.message ?: "?")
+            }
             var displayId = -1
             when {
                 res.startsWith("id:") -> displayId = res.substring(3).trim().toIntOrNull() ?: -1
@@ -1091,6 +1104,8 @@ class GuardService : Service() {
             ErrorLog.err("VD", "虚拟屏建立异常", t)
             ErrorLog.captureSystemLog("VD 建立异常现场", { ShellRunner.exec(it) })
             teardownVirtualDisplay()
+            // 关键回退：异常路径也要恢复悬浮胶囊（此前只挂了正常失败路径，胶囊未现根因）
+            if (state == STATE_ARMED && pillView == null) main.post { showPill() }
         }
     }
 
