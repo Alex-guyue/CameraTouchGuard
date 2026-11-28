@@ -158,6 +158,7 @@ class GuardService : Service() {
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
     /** VD 帧通道对调决策：null=未校准（默认不对调）；由四色探针 screencap 实测决定，进程内缓存 */
     @Volatile private var vdSwapDecided: Boolean? = null
+    @Volatile private var vdSwapKnown = false  // 持久化决策已加载
     private var vdCalibRunning = false
     @Volatile private var vdCalibFrame: Bitmap? = null  // 校准期间保留的原始帧（含探针画面）
     @Volatile private var vdCalibHold = false           // 校准期间 listener 暂存一帧原始位图
@@ -182,18 +183,34 @@ class GuardService : Service() {
         return out
     }
 
-    /** 四色探针校准：探针推上虚拟屏 → screencap 原始字节为真值 → 与读帧像素对比 → 决定是否 R/B 对调 */
+    /** 四色探针校准：前台宿主拉探针上 VD → screencap -d VD 为真值 → 与读帧像素对比 → 决定是否 R/B 对调（持久化） */
     private fun startColorCalibration() {
+        // 已有持久化决策 → 直接应用（无历史记录时必须继续校准，不能默认 false）
+        if (!vdSwapKnown) {
+            vdSwapKnown = true
+            val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
+            if (sp.contains("swap")) {
+                vdSwapDecided = sp.getBoolean("swap", false)
+                ErrorLog.log("VD", "色彩校准使用持久化决策：swap=" + vdSwapDecided)
+                return
+            }
+        }
         if (vdSwapDecided != null || vdCalibRunning || !vdActive) return
+        val act = VDGuardActivity.instance
+        if (act == null) {
+            ErrorLog.warn("VD", "色彩校准跳过（宿主不在，探针无法前台拉起；本次沿用默认不对调）")
+            return
+        }
         vdCalibRunning = true
         Thread {
             try {
                 val id = vdDisplayId
                 if (id <= 0) return@Thread
                 vdCalibHold = true
-                ShellRunner.exec("am start --display $id -n com.cameratouchguard.app/.guard.ColorProbeActivity")
-                Thread.sleep(1100)
-                ShellRunner.exec("screencap /data/local/tmp/ctg_calib.raw")
+                main.post { act.launchProbeOnDisplay(id) }  // 前台宿主拉探针（Flyme 拦不住前台启动）
+                Thread.sleep(1200)
+                // 关键修正：-d 指定虚拟屏（此前抓的是主屏 → 全黑 → 垃圾投票）
+                ShellRunner.exec("screencap -d $id /data/local/tmp/ctg_calib.raw")
                 val hdr = ShellRunner.exec("od -An -tx1 -N16 /data/local/tmp/ctg_calib.raw").trim()
                 val hb = hdr.split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
                 if (hb.size < 8) { ErrorLog.warn("VD", "色彩校准：screencap 头解析失败（" + hdr.take(60) + "）"); return@Thread }
@@ -202,6 +219,22 @@ class GuardService : Service() {
                 val hdrBytes = 16
                 ErrorLog.log("VD", "校准 screencap：${tw}x${th} hdr=$hdrBytes")
                 if (tw <= 0 || th <= 0) return@Thread
+                // 白条健全性检查：探针若真上了屏，白色条真值必须够亮
+                fun sample(x: Int, y: Int): List<Int>? {
+                    val skip = (hdrBytes + (y * tw + x) * 4) / 4
+                    val px = ShellRunner.exec("dd if=/data/local/tmp/ctg_calib.raw bs=4 skip=$skip count=1 2>/dev/null | od -An -tx1")
+                        .trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
+                    return if (px.size >= 4) px else null
+                }
+                run {
+                    val wx = (tw * 7 / 8).coerceIn(0, tw - 1); val wy = (th / 2).coerceIn(0, th - 1)
+                    val wpx = sample(wx, wy)
+                    val bright = wpx?.take(3)?.maxOrNull() ?: 0
+                    if (bright < 120) {
+                        ErrorLog.warn("VD", "色彩校准失败：白色条真值仅 $bright（探针未上屏或 screencap 目标不对），保留旧决策")
+                        return@Thread
+                    }
+                }
                 // 取我们自己的探针帧（与 screencap 同画面）
                 val frame = vdCalibFrame
                 if (frame == null) { ErrorLog.warn("VD", "色彩校准：未捕获到探针帧"); return@Thread }
@@ -213,10 +246,8 @@ class GuardService : Service() {
                 for (i in 0 until 4) {
                     val x = (tw * (2 * i + 1) / 8).coerceIn(0, tw - 1)
                     val y = (th / 2).coerceIn(0, th - 1)
-                    val skip = (hdrBytes + (y * tw + x) * 4) / 4
-                    val px = ShellRunner.exec("dd if=/data/local/tmp/ctg_calib.raw bs=4 skip=$skip count=1 2>/dev/null | od -An -tx1")
-                        .trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
-                    if (px.size < 4) { detail.append("[采样${i}失败]"); continue }
+                    val px = sample(x, y)
+                    if (px == null) { detail.append("[采样${i}失败]"); continue }
                     // screencap 原始像素字节序 = R,G,B,A
                     val (er, eg, eb) = expected[i]
                     // 我们读帧：getPixel 得 ARGB int
@@ -232,7 +263,12 @@ class GuardService : Service() {
                 }
                 val decide = if (swapVotes > noSwapVotes) true else if (noSwapVotes > swapVotes) false else null
                 vdSwapDecided = decide
-                ErrorLog.log("VD", "色彩校准完成：swap=$decide（noSwap=$noSwapVotes swap=$swapVotes）" + detail)
+                if (decide != null) {
+                    getSharedPreferences("vd_color", MODE_PRIVATE).edit().putBoolean("swap", decide).commit()
+                    ErrorLog.log("VD", "色彩校准完成并已持久化：swap=$decide（noSwap=$noSwapVotes swap=$swapVotes）" + detail)
+                } else {
+                    ErrorLog.warn("VD", "色彩校准无有效决策（票数平局），保持默认" + detail)
+                }
             } catch (t: Throwable) {
                 ErrorLog.err("VD", "色彩校准异常", t)
             } finally {

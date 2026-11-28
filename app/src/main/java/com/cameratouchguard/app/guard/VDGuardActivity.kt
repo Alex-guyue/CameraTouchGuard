@@ -26,7 +26,7 @@ class VDGuardActivity : Activity() {
 
     lateinit var island: DynamicIslandView
         private set
-    private lateinit var mirror: SurfaceView
+    private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
     private var halfHpx = 0
     private var pendingFrame: Bitmap? = null
 
@@ -49,10 +49,13 @@ class VDGuardActivity : Activity() {
         applyBars()
 
         val root = FrameLayout(this)
-        mirror = SurfaceView(this)
+        mirror = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        }
         root.addView(mirror, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         island = DynamicIslandView(this)
+        island.elevation = 16 * resources.displayMetrics.density  // 双保险：控件永远在镜像之上
         island.setBlurAmount(GuardService.instance?.currentBlurAmount() ?: 0.72f)
         island.setBottomAnchored(GuardService.instance?.isInverted() ?: false)
         island.setBodyAlphaScale(0.55f)
@@ -60,14 +63,18 @@ class VDGuardActivity : Activity() {
         root.addView(island, FrameLayout.LayoutParams(0, 0))
         setContentView(root)
         instance = this
-        // 镜像 Surface 就绪前可能已有帧：.SurfaceHolder 回调里补画
-        mirror.holder.addCallback(object : android.view.SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: android.view.SurfaceHolder) {
-                pendingFrame?.let { render(it) }
-            }
-            override fun surfaceChanged(holder: android.view.SurfaceHolder, f: Int, w: Int, h: Int) {}
-            override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {}
-        })
+    }
+
+    /** 校准探针：前台宿主用 launchDisplayId 拉上虚拟屏（前台启动不被 ROM 拦截） */
+    fun launchProbeOnDisplay(displayId: Int) {
+        try {
+            val i = android.content.Intent(this, ColorProbeActivity::class.java)
+            val opts = android.app.ActivityOptions.makeBasic()
+            opts.launchDisplayId = displayId
+            startActivity(i, opts.toBundle())
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "探针前台拉起失败", t)
+        }
     }
 
     /** 胶囊模式：小窗尺寸 + 顶部居中（与悬浮窗版 showPill 几何一致） */
@@ -97,18 +104,8 @@ class VDGuardActivity : Activity() {
     }
 
     fun render(bmp: Bitmap) {
-        val sf = mirror.holder
-        if (sf.surface?.isValid != true) {
-            pendingFrame = bmp
-            return
-        }
-        pendingFrame = null
-        val c = try { sf.lockHardwareCanvas() } catch (_: Throwable) { null } ?: return
-        try {
-            c.drawBitmap(bmp, 0f, 0f, null)
-        } finally {
-            try { sf.unlockCanvasAndPost(c) } catch (_: Throwable) {}
-        }
+        // ImageView 直接显示位图：硬件上传 ~2-4ms，帧率足够且无任何 z 序/表面兼容性问题
+        mirror.setImageBitmap(bmp)
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
