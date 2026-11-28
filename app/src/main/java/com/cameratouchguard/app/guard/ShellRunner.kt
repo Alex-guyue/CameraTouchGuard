@@ -87,7 +87,7 @@ object ShellRunner {
         )
             .processNameSuffix("cameratouchguard_shell") // Shizuku 要求必填，缺失会 NPE
             // ShellService.kt 有改动时必须递增版本，否则 Shizuku 服务端缓存旧类
-            .version(8) // ShellService.kt 有改动时必须递增；7→8 修复：Shizuku 复用旧进程跑旧类导致 AIDL 返回 null
+            .version(9) // ShellService 建屏重写：shell uid 公开API（scrcpy同款），规避 Flyme 对应用 uid 的 SHOW_WHEN_LOCKED_INSECURE 注入 // ShellService.kt 有改动时必须递增；7→8 修复：Shizuku 复用旧进程跑旧类导致 AIDL 返回 null
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 synchronized(lock) {

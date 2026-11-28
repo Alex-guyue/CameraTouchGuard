@@ -1091,9 +1091,10 @@ class GuardService : Service() {
             var displayId = -1
             try {
                 val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+                // scrcpy 同款位值：SUPPORTS_TOUCH=1<<6=64，TRUSTED=1<<10=1024（此前 32/512 是错的位）
                 val flagSets = listOf(
-                    "PUBLIC|SUPPORTS_TOUCH|TRUSTED" to (1 or 32 or 512),
-                    "PUBLIC|SUPPORTS_TOUCH" to (1 or 32)
+                    "PUBLIC|SUPPORTS_TOUCH|TRUSTED" to (1 or 64 or 1024),
+                    "PUBLIC|SUPPORTS_TOUCH" to (1 or 64)
                 )
                 for ((name, flags) in flagSets) {
                     try {
