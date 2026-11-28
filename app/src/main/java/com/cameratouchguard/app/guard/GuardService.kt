@@ -216,7 +216,7 @@ class GuardService : Service() {
                     val skip = (hdrBytes + (y * tw + x) * 4) / 4
                     val px = ShellRunner.exec("dd if=/data/local/tmp/ctg_calib.raw bs=4 skip=$skip count=1 2>/dev/null | od -An -tx1")
                         .trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
-                    if (px.size < 4) { detail.append("[采样$i失败]"); continue }
+                    if (px.size < 4) { detail.append("[采样${i}失败]"); continue }
                     // screencap 原始像素字节序 = R,G,B,A
                     val (er, eg, eb) = expected[i]
                     // 我们读帧：getPixel 得 ARGB int

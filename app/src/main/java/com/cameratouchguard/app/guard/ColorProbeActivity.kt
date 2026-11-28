@@ -21,12 +21,9 @@ class ColorProbeActivity : Activity() {
             0xFFFFFFFF.toInt()   // 白
         )
         for (c in colors) {
-            row.addView(
-                android.view.View(this),
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setBackgroundColor(c)
-                }
-            )
+            val v = android.view.View(this)
+            v.setBackgroundColor(c)
+            row.addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         }
         setContentView(row)
         window.decorView.postDelayed({ finish() }, 3000)
