@@ -156,6 +156,27 @@ class GuardService : Service() {
     }
 
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
+    /** VD 帧字节序校正开关：本机型（Flyme/Qualcomm）实测 BGRA，若换设备颜色反了改为 false */
+    private val VD_BGRA_SWAP = true
+    private var vdSwizzlePaint: android.graphics.Paint? = null
+
+    /** R<->B 通道互换（GPU/Skia 一次 draw，开销 ~2ms） */
+    private fun swizzleRB(src: Bitmap): Bitmap {
+        val p = vdSwizzlePaint ?: android.graphics.Paint().also { paint ->
+            val m = floatArrayOf(
+                0f, 0f, 1f, 0f, 0f,   // R_out = B_in
+                0f, 1f, 0f, 0f, 0f,   // G
+                1f, 0f, 0f, 0f, 0f,   // B_out = R_in
+                0f, 0f, 0f, 1f, 0f    // A
+            )
+            paint.colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(m))
+            vdSwizzlePaint = paint
+        }
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(out).drawBitmap(src, 0f, 0f, p)
+        return out
+    }
+
     private fun imageToBitmap(image: Image): Bitmap? = try {
         val plane = image.planes[0]
         val buf = plane.buffer
@@ -782,7 +803,7 @@ class GuardService : Service() {
     private fun applyInvertNow() {
         main.post {
             val pkg = GuardBus.foregroundPkg
-            if (state != STATE_IDLE && pkg != null && pkg in prefs.whitelist) {
+            if (state != STATE_IDLE && pkg != null && (pkg in prefs.whitelist || pkg == packageName)) {
                 ErrorLog.log("Guard", "应用反转设置: 重排窗口")
                 detachWindows()
                 arm()
@@ -1054,9 +1075,12 @@ class GuardService : Service() {
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - vdLastDecode < 30) return@setOnImageAvailableListener
+                    if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
-                    val bmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
+                    val rawBmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
+                    // 该机型 SurfaceFlinger 向 RGBA_8888 ImageReader 写入 BGRA 字节序 → R/B 互换（橙→蓝实证）
+                    val bmp = if (VD_BGRA_SWAP) swizzleRB(rawBmp) else rawBmp
+                    if (VD_BGRA_SWAP) { try { rawBmp.recycle() } catch (_: Throwable) {} }
                     if (!vdLoggedFrames) {
                         vdLoggedFrames = true
                         ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
@@ -1159,6 +1183,7 @@ class GuardService : Service() {
                 }
             }
             vdActive = true
+            main.post { startBarPoll() }
             ErrorLog.log("VD", "虚拟屏就绪 displayId=$displayId")
         } catch (t: Throwable) {
             ErrorLog.err("VD", "虚拟屏建立异常", t)
@@ -1196,16 +1221,26 @@ class GuardService : Service() {
         vdThread = null
         vdHandler = null
         vdLoggedFrames = false
+        stopBarPoll()
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
     /** 启动全屏透传宿主：镜像 SurfaceView + 流体云控件（Activity 内） */
     private fun launchVdGuard() {
         try {
-            startActivity(
-                android.content.Intent(this, VDGuardActivity::class.java)
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
-            )
+            // Flyme 拦后台 startActivity：优先 shell am start（无后台启动限制，必成）
+            val comp = "com.cameratouchguard.app/com.cameratouchguard.app.guard.VDGuardActivity"
+            val out = ShellRunner.exec("am start -n $comp")
+            val shellOk = out.isNotBlank() && !out.contains("Error") && !out.contains("not found")
+            if (shellOk) {
+                ErrorLog.log("VD", "宿主 Activity 已通过 shell am start 拉起")
+            } else {
+                ErrorLog.warn("VD", "shell am start 未成功（" + out.take(120) + "），回退 startActivity")
+                startActivity(
+                    android.content.Intent(this, VDGuardActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                )
+            }
             // 等 Activity 就绪（最多 2s），把流体云控件接管为投递目标
             Thread {
                 var n = 0
@@ -1222,6 +1257,7 @@ class GuardService : Service() {
                     val pillW = (230 * density).toInt()
                     val pillH = (56 * density).toInt()
                     act.setModePill(pillW, pillH, 10)
+                    act.setImmersive(true)  // 默认沉浸（相机类应用）；随后轮询按目标 APP 状态自适应
                     ErrorLog.log("VD", "流体云已迁入 Activity 宿主（胶囊模式）")
                 }
             }.start()
@@ -1229,6 +1265,46 @@ class GuardService : Service() {
             ErrorLog.err("VD", "宿主 Activity 启动失败", t)
             if (state == STATE_ARMED && pillView == null) showPill()  // 回退：悬浮胶囊
         }
+    }
+
+    // ===== 宿主全屏样式自适应：跟随目标 APP 请求的状态栏形式 =====
+    private val vdBarHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var vdBarImmersive = true
+    private fun startBarPoll() {
+        val r = object : Runnable {
+            override fun run() {
+                if (!vdActive) return
+                Thread {
+                    val dump = try { ShellRunner.exec("dumpsys window") } catch (_: Throwable) { "" }
+                    val hide = parseImmersive(dump)
+                    if (hide != null && hide != vdBarImmersive) {
+                        vdBarImmersive = hide
+                        main.post { VDGuardActivity.instance?.setImmersive(hide) }
+                    }
+                }.start()
+                vdBarHandler.postDelayed(this, 3000)
+            }
+        }
+        vdBarHandler.postDelayed(r, 1500)
+    }
+    private fun stopBarPoll() { vdBarHandler.removeCallbacksAndMessages(null) }
+
+    /** 解析焦点窗口的状态栏请求：返回 null=信号不可用保持现状。现代信号 "Requested visible types"，老信号 mSystemUiVisibility */
+    private fun parseImmersive(dump: String): Boolean? {
+        if (dump.isBlank()) return null
+        // 优先：InsetsController 现代信号（取最后一次出现≈最顶层窗口）
+        val req = Regex("Requested visible types: ([^\n]*)").findAll(dump).lastOrNull()?.groupValues?.get(1)
+        if (req != null) {
+            val barsVisible = req.contains("statusBars()") || req.contains("navigationBars()")
+            return !barsVisible
+        }
+        // 老信号：mSystemUiVisibility（全屏/隐藏导航/沉浸位）
+        val v = Regex("mSystemUiVisibility=0x([0-9a-fA-F]+)").findAll(dump).lastOrNull()
+            ?.groupValues?.get(1)?.toLongOrNull(16) ?: return null
+        val fullscreen = (v and 0x4L) != 0L
+        val hideNav = (v and 0x2L) != 0L
+        val immersiveSticky = (v and 0x400L) != 0L
+        return fullscreen || hideNav || immersiveSticky
     }
 
     private fun closeVdGuard() {

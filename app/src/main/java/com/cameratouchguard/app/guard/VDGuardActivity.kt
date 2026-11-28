@@ -30,6 +30,8 @@ class VDGuardActivity : Activity() {
     private var halfHpx = 0
     private var pendingFrame: Bitmap? = null
 
+    private var immersive = true
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
@@ -39,12 +41,12 @@ class VDGuardActivity : Activity() {
             }
         } catch (_: Throwable) {}
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                window.insetsController?.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                window.insetsController?.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
+            // 镜像铺满全屏（内容延伸进系统栏区域）；系统栏显隐由 setImmersive 按目标 APP 状态自适应
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+            window.statusBarColor = android.graphics.Color.TRANSPARENT
+            window.navigationBarColor = android.graphics.Color.TRANSPARENT
         } catch (_: Throwable) {}
+        applyBars()
 
         val root = FrameLayout(this)
         mirror = SurfaceView(this)
@@ -121,6 +123,40 @@ class VDGuardActivity : Activity() {
             if (svc.injectToVd(ev)) return true
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    /** 目标 APP 沉浸=>隐藏系统栏（全屏镜像可见）；目标 APP 需要状态栏=>透明系统栏悬浮于镜像上 */
+    fun setImmersive(hide: Boolean) {
+        immersive = hide
+        applyBars()
+    }
+
+    private fun applyBars() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val c = window.insetsController ?: return
+                if (immersive) {
+                    c.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    c.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (immersive) {
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                } else {
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyBars()  // 沉浸模式被系统栏唤出打断后自动恢复
     }
 
     override fun onStop() {
