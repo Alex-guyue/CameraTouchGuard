@@ -45,7 +45,7 @@
             android:name=".ProjectionBridgeActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
         <activity
             android:name=".SettingsActivity"
             android:exported="false" />
@@ -53,14 +53,19 @@
             android:name=".guard.ErrorDebugActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+        <activity
+            android:name=".guard.ColorProbeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
         <activity
             android:name=".guard.VDGuardActivity"
             android:exported="true"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:showOnLockScreen="false"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
 
         <!-- 核心守护服务：承载传感条 / 拦截层 / 灵动岛提示窗 -->
         <service

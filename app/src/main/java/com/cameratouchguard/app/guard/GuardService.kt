@@ -156,8 +156,13 @@ class GuardService : Service() {
     }
 
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
-    /** VD 帧字节序校正开关：本机型（Flyme/Qualcomm）实测 BGRA，若换设备颜色反了改为 false */
-    private val VD_BGRA_SWAP = true
+    /** VD 帧通道对调决策：null=未校准（默认不对调）；由四色探针 screencap 实测决定，进程内缓存 */
+    @Volatile private var vdSwapDecided: Boolean? = null
+    private var vdCalibRunning = false
+    @Volatile private var vdCalibFrame: Bitmap? = null  // 校准期间保留的原始帧（含探针画面）
+    @Volatile private var vdCalibHold = false           // 校准期间 listener 暂存一帧原始位图
+    private var vdStrideLogged = false
+    private var i2bErrLast = 0L
     private var vdSwizzlePaint: android.graphics.Paint? = null
 
     /** R<->B 通道互换（GPU/Skia 一次 draw，开销 ~2ms） */
@@ -175,6 +180,69 @@ class GuardService : Service() {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         android.graphics.Canvas(out).drawBitmap(src, 0f, 0f, p)
         return out
+    }
+
+    /** 四色探针校准：探针推上虚拟屏 → screencap 原始字节为真值 → 与读帧像素对比 → 决定是否 R/B 对调 */
+    private fun startColorCalibration() {
+        if (vdSwapDecided != null || vdCalibRunning || !vdActive) return
+        vdCalibRunning = true
+        Thread {
+            try {
+                val id = vdDisplayId
+                if (id <= 0) return@Thread
+                vdCalibHold = true
+                ShellRunner.exec("am start --display $id -n com.cameratouchguard.app/.guard.ColorProbeActivity")
+                Thread.sleep(1100)
+                ShellRunner.exec("screencap /data/local/tmp/ctg_calib.raw")
+                val hdr = ShellRunner.exec("od -An -tx1 -N16 /data/local/tmp/ctg_calib.raw").trim()
+                val hb = hdr.split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
+                if (hb.size < 8) { ErrorLog.warn("VD", "色彩校准：screencap 头解析失败（" + hdr.take(60) + "）"); return@Thread }
+                val tw = hb[0] or (hb[1] shl 8) or (hb[2] shl 16) or (hb[3] shl 24)
+                val th = hb[4] or (hb[5] shl 8) or (hb[6] shl 16) or (hb[7] shl 24)
+                val hdrBytes = 16
+                ErrorLog.log("VD", "校准 screencap：${tw}x${th} hdr=$hdrBytes")
+                if (tw <= 0 || th <= 0) return@Thread
+                // 取我们自己的探针帧（与 screencap 同画面）
+                val frame = vdCalibFrame
+                if (frame == null) { ErrorLog.warn("VD", "色彩校准：未捕获到探针帧"); return@Thread }
+                val expected = listOf(
+                    Triple(255, 0, 0), Triple(0, 255, 0), Triple(0, 0, 255), Triple(255, 255, 255)
+                )
+                var noSwapVotes = 0; var swapVotes = 0
+                val detail = StringBuilder()
+                for (i in 0 until 4) {
+                    val x = (tw * (2 * i + 1) / 8).coerceIn(0, tw - 1)
+                    val y = (th / 2).coerceIn(0, th - 1)
+                    val skip = (hdrBytes + (y * tw + x) * 4) / 4
+                    val px = ShellRunner.exec("dd if=/data/local/tmp/ctg_calib.raw bs=4 skip=$skip count=1 2>/dev/null | od -An -tx1")
+                        .trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
+                    if (px.size < 4) { detail.append("[采样$i失败]"); continue }
+                    // screencap 原始像素字节序 = R,G,B,A
+                    val (er, eg, eb) = expected[i]
+                    // 我们读帧：getPixel 得 ARGB int
+                    val argb = frame.getPixel(x.coerceAtMost(frame.width - 1), y.coerceAtMost(frame.height - 1))
+                    val fr = (argb shr 16) and 0xFF; val fg = (argb shr 8) and 0xFF; val fb = argb and 0xFF
+                    // 无对调假设：读帧R=真值R；对调假设：读帧R=真值B
+                    val errNo = Math.abs(fr - er) + Math.abs(fb - eb)
+                    val errSwap = Math.abs(fr - eb) + Math.abs(fb - er)
+                    if (i < 3) {  // 白色无方向性，不投票
+                        if (errNo <= errSwap) noSwapVotes++ else swapVotes++
+                    }
+                    detail.append("[条$i 期望($er,$eg,$eb) 真值(${px[0]},${px[1]},${px[2]}) 读帧($fr,$fg,$fb) errNo=$errNo errSwap=$errSwap]")
+                }
+                val decide = if (swapVotes > noSwapVotes) true else if (noSwapVotes > swapVotes) false else null
+                vdSwapDecided = decide
+                ErrorLog.log("VD", "色彩校准完成：swap=$decide（noSwap=$noSwapVotes swap=$swapVotes）" + detail)
+            } catch (t: Throwable) {
+                ErrorLog.err("VD", "色彩校准异常", t)
+            } finally {
+                vdCalibHold = false
+                try { ShellRunner.exec("rm -f /data/local/tmp/ctg_calib.raw") } catch (_: Throwable) {}
+                try { vdCalibFrame?.recycle() } catch (_: Throwable) {}
+                vdCalibFrame = null
+                vdCalibRunning = false
+            }
+        }.start()
     }
 
     private fun imageToBitmap(image: Image): Bitmap? = try {
@@ -196,7 +264,11 @@ class GuardService : Service() {
         }
         out
     } catch (t: Throwable) {
-        ErrorLog.err("Guard", "实时模糊帧转换失败", t)
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - i2bErrLast > 5000) {
+            i2bErrLast = now
+            ErrorLog.err("VD", "帧转换失败（5s 内仅记一次）", t)
+        }
         null
     } finally {
         try {
@@ -207,6 +279,7 @@ class GuardService : Service() {
 
     /** 实时帧：裁全面板 -> 帽区条带渐变模糊（亚克力帽）+ 主体轻平滑底图（液态玻璃折射源） */
     private fun applyLiveBackdrop(raw: Bitmap) {
+        if (state != STATE_ENGAGED) return  // 武装期用静态底图；仅面板展开时跑实时模糊管线（帧率）
         try {
             // 半屏高度换算到底图分辨率：只做一次缩放（旧实现先钳制再二次缩放，
             // 面板底图只有 2/3 高度 → 纵向拉伸成色块）
@@ -1078,12 +1151,25 @@ class GuardService : Service() {
                     if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
                     val rawBmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
-                    // 该机型 SurfaceFlinger 向 RGBA_8888 ImageReader 写入 BGRA 字节序 → R/B 互换（橙→蓝实证）
-                    val bmp = if (VD_BGRA_SWAP) swizzleRB(rawBmp) else rawBmp
-                    if (VD_BGRA_SWAP) { try { rawBmp.recycle() } catch (_: Throwable) {} }
+                    if (!vdStrideLogged) {
+                        vdStrideLogged = true
+                        try {
+                            val p0 = img.planes[0]
+                            ErrorLog.log("VD", "帧格式：format=" + img.format + " pixelStride=" + p0.pixelStride + " rowStride=" + p0.rowStride + " w*4=" + img.width * 4)
+                        } catch (_: Throwable) {}
+                    }
+                    if (vdCalibHold) {
+                        // 校准期：保留一帧探针画面供对比，其余丢弃
+                        if (vdCalibFrame == null) vdCalibFrame = rawBmp else try { rawBmp.recycle() } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+                    val swap = vdSwapDecided ?: false
+                    val bmp = if (swap) swizzleRB(rawBmp) else rawBmp
+                    if (swap) { try { rawBmp.recycle() } catch (_: Throwable) {} }
                     if (!vdLoggedFrames) {
                         vdLoggedFrames = true
                         ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
+                        startColorCalibration()
                     }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
@@ -1221,7 +1307,11 @@ class GuardService : Service() {
         vdThread = null
         vdHandler = null
         vdLoggedFrames = false
+        vdStrideLogged = false
         stopBarPoll()
+        main.post {
+            try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
+        }
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
