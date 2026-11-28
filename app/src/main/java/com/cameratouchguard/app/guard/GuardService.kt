@@ -1087,8 +1087,9 @@ class GuardService : Service() {
             }
 
             // ===== 建屏 主力：shell uid 公开 API（TRUSTED 可用、不受 Flyme 应用 uid 注入影响）=====
-            // ===== 建屏 Tier2：shell 反射（SurfaceControl / DisplayManager 隐藏路径）=====
-            if (displayId <= 0) {
+            // PUBLIC 无 OWN_CONTENT_ONLY = 共享型需 ADD_MIRROR_DISPLAY；TRUSTED 需 CREATE_VIRTUAL_DISPLAY
+            var displayId = -1
+            {
                 val before = try {
                     (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
                 } catch (_: Throwable) { emptySet<Int>() }
@@ -1109,7 +1110,6 @@ class GuardService : Service() {
             }
             // ===== 建屏 回退：应用 uid 公开 API（shell 建屏失败时）=====
             // 应用 uid 会裁掉 TRUSTED 位，PUBLIC|SUPPORTS_TOUCH 足够承载应用；shell 反射降为后备
-            var displayId = -1
             try {
                 val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
                 // scrcpy 同款位值：SUPPORTS_TOUCH=1<<6=64，TRUSTED=1<<10=1024（此前 32/512 是错的位）
