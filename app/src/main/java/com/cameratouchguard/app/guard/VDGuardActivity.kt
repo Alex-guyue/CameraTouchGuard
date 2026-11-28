@@ -126,7 +126,7 @@ class VDGuardActivity : Activity() {
     }
 
     /** 目标 APP 沉浸=>隐藏系统栏（全屏镜像可见）；目标 APP 需要状态栏=>透明系统栏悬浮于镜像上 */
-    fun setImmersive(hide: Boolean) {
+    fun setVdImmersive(hide: Boolean) {
         immersive = hide
         applyBars()
     }

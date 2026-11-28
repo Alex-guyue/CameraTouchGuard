@@ -1257,7 +1257,7 @@ class GuardService : Service() {
                     val pillW = (230 * density).toInt()
                     val pillH = (56 * density).toInt()
                     act.setModePill(pillW, pillH, 10)
-                    act.setImmersive(true)  // 默认沉浸（相机类应用）；随后轮询按目标 APP 状态自适应
+                    act.setVdImmersive(true)  // 默认沉浸（相机类应用）；随后轮询按目标 APP 状态自适应
                     ErrorLog.log("VD", "流体云已迁入 Activity 宿主（胶囊模式）")
                 }
             }.start()
@@ -1279,7 +1279,7 @@ class GuardService : Service() {
                     val hide = parseImmersive(dump)
                     if (hide != null && hide != vdBarImmersive) {
                         vdBarImmersive = hide
-                        main.post { VDGuardActivity.instance?.setImmersive(hide) }
+                        main.post { VDGuardActivity.instance?.setVdImmersive(hide) }
                     }
                 }.start()
                 vdBarHandler.postDelayed(this, 3000)
