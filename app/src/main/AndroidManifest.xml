@@ -50,6 +50,11 @@
             android:name=".SettingsActivity"
             android:exported="false" />
         <activity
+            android:name=".guard.ErrorDebugActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity
             android:name=".guard.VDGuardActivity"
             android:exported="false"
             android:excludeFromRecents="true"

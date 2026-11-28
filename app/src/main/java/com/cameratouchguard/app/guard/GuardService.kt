@@ -925,6 +925,7 @@ class GuardService : Service() {
     @Volatile private var vdDisplayId = -1
     @Volatile private var vdTaskId = -1
     private var vdReader: android.media.ImageReader? = null
+    @Volatile private var vdOwned: android.hardware.display.VirtualDisplay? = null
     private var vdThread: android.os.HandlerThread? = null
     private var vdHandler: android.os.Handler? = null
     private var vdLastDecode = 0L
@@ -1039,7 +1040,8 @@ class GuardService : Service() {
         } catch (_: Throwable) {
             resources.displayMetrics.widthPixels
         }
-        val h = screenHPx.coerceAtLeast(8)
+        // 按钮直启路径 arm() 尚未运行，screenHPx 可能为 0 → 回退物理屏高（此前 h=8 bug 根因）
+        val h = if (screenHPx >= 100) screenHPx else resources.displayMetrics.heightPixels
         val dpi = resources.displayMetrics.densityDpi
         ErrorLog.log("VD", "建屏开始 w=$w h=$h dpi=$dpi")
         try {
@@ -1074,9 +1076,6 @@ class GuardService : Service() {
                 teardownVirtualDisplay()
                 return
             }
-            val before = try {
-                (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
-            } catch (_: Throwable) { emptySet<Int>() }
             val surface = try { reader.surface } catch (t: Throwable) {
                 ErrorLog.err("VD", "ImageReader.surface 获取失败", t)
                 null
@@ -1086,25 +1085,57 @@ class GuardService : Service() {
                 if (state == STATE_ARMED && pillView == null) main.post { showPill() }
                 return
             }
-            val res = try {
-                svc.createVirtualDisplay("ctg_vd", w, h, dpi, surface) ?: "err:AIDL返回null"
-            } catch (t: Throwable) {
-                "err:调用异常:" + t.javaClass.simpleName + ":" + (t.message ?: "?")
-            }
+
+            // ===== 建屏 Tier1：公开 API（scrcpy 3.x NewDisplayCapture 同款，Android 15 兼容）=====
+            // 应用 uid 会裁掉 TRUSTED 位，PUBLIC|SUPPORTS_TOUCH 足够承载应用；shell 反射降为后备
             var displayId = -1
-            when {
-                res.startsWith("id:") -> displayId = res.substring(3).trim().toIntOrNull() ?: -1
-                res.startsWith("err:") -> ErrorLog.err("VD", "建屏失败（诊断）: $res", null)
-                else -> ErrorLog.warn("VD", "屏已建但displayId未知（$res），尝试差集发现")
+            try {
+                val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+                val flagSets = listOf(
+                    "PUBLIC|SUPPORTS_TOUCH|TRUSTED" to (1 or 32 or 512),
+                    "PUBLIC|SUPPORTS_TOUCH" to (1 or 32)
+                )
+                for ((name, flags) in flagSets) {
+                    try {
+                        val v = dm.createVirtualDisplay("ctg_vd", w, h, dpi, flags, surface)
+                        if (v != null) {
+                            displayId = v.display.displayId
+                            vdOwned = v
+                            ErrorLog.log("VD", "公开API建屏成功（flags=$name）displayId=$displayId")
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        ErrorLog.warn("VD", "公开API建屏（flags=$name）异常：" + t.javaClass.simpleName + ":" + (t.message ?: "?"))
+                    }
+                }
+            } catch (t: Throwable) {
+                ErrorLog.err("VD", "公开API建屏层异常", t)
+            }
+
+            // ===== 建屏 Tier2：shell 反射（SurfaceControl / DisplayManager 隐藏路径）=====
+            if (displayId <= 0) {
+                val before = try {
+                    (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
+                } catch (_: Throwable) { emptySet<Int>() }
+                val res = try {
+                    svc.createVirtualDisplay("ctg_vd", w, h, dpi, surface) ?: "err:AIDL返回null"
+                } catch (t: Throwable) {
+                    "err:调用异常:" + t.javaClass.simpleName + ":" + (t.message ?: "?")
+                }
+                when {
+                    res.startsWith("id:") -> displayId = res.substring(3).trim().toIntOrNull() ?: -1
+                    else -> ErrorLog.warn("VD", "shell建屏未获displayId（$res），尝试差集发现")
+                }
+                if (displayId <= 0) {
+                    try { Thread.sleep(400) } catch (_: Throwable) {}
+                    val after = (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
+                    displayId = (after - before).firstOrNull() ?: -1
+                }
             }
             if (displayId <= 0) {
-                // displayId 未知/反射缺失：用 DisplayManager 差集发现
-                try { Thread.sleep(400) } catch (_: Throwable) {}
-                val after = (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).displays.map { it.displayId }.toSet()
-                displayId = (after - before).firstOrNull() ?: -1
-            }
-            if (displayId <= 0) {
-                ErrorLog.err("VD", "虚拟屏创建失败（res=$res，差集无新屏）", null)
+                val dbg = "虚拟屏建屏失败\n\n尺寸: ${w}x${h} dpi=$dpi\nTier1(公开API)与Tier2(shell反射)均未获 displayId\n\n---- 应用日志 ----\n" + ErrorLog.dump()
+                ErrorLog.err("VD", "虚拟屏创建失败（两层均失败）", null)
+                ErrorDebugActivity.show(dbg)
                 teardownVirtualDisplay()
                 if (state == STATE_ARMED && pillView == null) main.post { showPill() }  // 回退（必须主线程：ViewRootImpl 需要 Looper）
                 return
@@ -1130,6 +1161,11 @@ class GuardService : Service() {
         } catch (t: Throwable) {
             ErrorLog.err("VD", "虚拟屏建立异常", t)
             ErrorLog.captureSystemLog("VD 建立异常现场", { ShellRunner.exec(it) })
+            val dbg = "虚拟屏建立异常\n\n" + t.javaClass.name + ": " + (t.message ?: "?") +
+                "\n" + t.stackTrace.take(10).joinToString("\n") { "    at " + it } +
+                (t.cause?.let { c -> "\n\nCaused by: " + c.javaClass.name + ": " + (c.message ?: "?") } ?: "") +
+                "\n\n---- 应用日志 ----\n" + ErrorLog.dump()
+            ErrorDebugActivity.show(dbg)
             teardownVirtualDisplay()
             // 关键回退：异常路径也要恢复悬浮胶囊（此前只挂了正常失败路径，胶囊未现根因）
             if (state == STATE_ARMED && pillView == null) main.post { showPill() }
@@ -1148,6 +1184,8 @@ class GuardService : Service() {
         main.post { closeVdGuard() }
         try { vdReader?.close() } catch (_: Throwable) {}
         vdReader = null
+        try { vdOwned?.release() } catch (_: Throwable) {}
+        vdOwned = null
         try {
             ShellRunner.remoteService()?.releaseVirtualDisplay()
         } catch (_: Throwable) {}
