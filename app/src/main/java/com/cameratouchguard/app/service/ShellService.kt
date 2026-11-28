@@ -56,11 +56,16 @@ class ShellService : IShellService.Stub() {
                 // scrcpy NewDisplayCapture 标志位（注意：SUPPORTS_TOUCH=1<<6=64，TRUSTED=1<<10=1024）
                 val fullFlags = 1 or 2 or 8 or 64 or 128 or // PUBLIC|PRESENTATION|OWN_CONTENT_ONLY|SUPPORTS_TOUCH|ROTATES_WITH_CONTENT
                     1024 or 2048 or 4096 or 8192 or 16384   // TRUSTED|OWN_DISPLAY_GROUP|ALWAYS_UNLOCKED|TOUCH_FEEDBACK_DISABLED|OWN_FOCUS
+                // PUBLIC 无 OWN_CONTENT_ONLY = 屏幕共享型 → 需 ADD_MIRROR_DISPLAY（我们没有）。
+                // 我们是独立内容屏（应用渲染在 VD 上），必须带 OWN_CONTENT_ONLY(1<<3=8)。
+                // TRUSTED 需 CREATE_VIRTUAL_DISPLAY：shell 无则异常，放低档尝试。
+                val OWN = 8
                 val attempts = listOf(
-                    "scrcpy全量flags" to fullFlags,
-                    "精简flags" to (1 or 64 or 1024),        // PUBLIC|SUPPORTS_TOUCH|TRUSTED
-                    "最简flags" to (1 or 64)                  // PUBLIC|SUPPORTS_TOUCH
+                    "全量+OWN" to (fullFlags or OWN),
+                    "PUBLIC|TOUCH|OWN" to ((1 or 64) or OWN),
+                    "PUBLIC|TOUCH|OWN|TRUSTED" to ((1 or 64 or 1024) or OWN)
                 )
+                val diag = StringBuilder()
                 for ((desc, flags) in attempts) {
                     try {
                         val vd = dm.createVirtualDisplay(name, w, h, dpi, surface, flags)
@@ -70,6 +75,7 @@ class ShellService : IShellService.Stub() {
                             return@synchronized "id:" + vd.display.displayId
                         }
                     } catch (t: Throwable) {
+                        diag.append(desc).append("=").append(t.javaClass.simpleName).append(":").append(t.message ?: "?").append(" | ")
                         Log.e(TAG, "建屏($desc)失败", t)
                     }
                 }
@@ -94,7 +100,7 @@ class ShellService : IShellService.Stub() {
                 } catch (t: Throwable) {
                     Log.e(TAG, "SurfaceControl 回退也失败", t)
                 }
-                "err:shell建屏全部尝试失败（详见UserService logcat）"
+                "err:shell全部尝试失败: " + diag.toString()
             } catch (t: Throwable) {
                 Log.e(TAG, "createVirtualDisplay 异常", t)
                 "err:" + t.javaClass.simpleName + ":" + (t.message ?: "?")

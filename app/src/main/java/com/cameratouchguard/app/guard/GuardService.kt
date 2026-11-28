@@ -1086,33 +1086,7 @@ class GuardService : Service() {
                 return
             }
 
-            // ===== 建屏 Tier1：公开 API（scrcpy 3.x NewDisplayCapture 同款，Android 15 兼容）=====
-            // 应用 uid 会裁掉 TRUSTED 位，PUBLIC|SUPPORTS_TOUCH 足够承载应用；shell 反射降为后备
-            var displayId = -1
-            try {
-                val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-                // scrcpy 同款位值：SUPPORTS_TOUCH=1<<6=64，TRUSTED=1<<10=1024（此前 32/512 是错的位）
-                val flagSets = listOf(
-                    "PUBLIC|SUPPORTS_TOUCH|TRUSTED" to (1 or 64 or 1024),
-                    "PUBLIC|SUPPORTS_TOUCH" to (1 or 64)
-                )
-                for ((name, flags) in flagSets) {
-                    try {
-                        val v = dm.createVirtualDisplay("ctg_vd", w, h, dpi, surface, flags)
-                        if (v != null) {
-                            displayId = v.display.displayId
-                            vdOwned = v
-                            ErrorLog.log("VD", "公开API建屏成功（flags=$name）displayId=$displayId")
-                            break
-                        }
-                    } catch (t: Throwable) {
-                        ErrorLog.warn("VD", "公开API建屏（flags=$name）异常：" + t.javaClass.simpleName + ":" + (t.message ?: "?"))
-                    }
-                }
-            } catch (t: Throwable) {
-                ErrorLog.err("VD", "公开API建屏层异常", t)
-            }
-
+            // ===== 建屏 主力：shell uid 公开 API（TRUSTED 可用、不受 Flyme 应用 uid 注入影响）=====
             // ===== 建屏 Tier2：shell 反射（SurfaceControl / DisplayManager 隐藏路径）=====
             if (displayId <= 0) {
                 val before = try {
@@ -1133,6 +1107,33 @@ class GuardService : Service() {
                     displayId = (after - before).firstOrNull() ?: -1
                 }
             }
+            // ===== 建屏 回退：应用 uid 公开 API（shell 建屏失败时）=====
+            // 应用 uid 会裁掉 TRUSTED 位，PUBLIC|SUPPORTS_TOUCH 足够承载应用；shell 反射降为后备
+            var displayId = -1
+            try {
+                val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+                // scrcpy 同款位值：SUPPORTS_TOUCH=1<<6=64，TRUSTED=1<<10=1024（此前 32/512 是错的位）
+                // 应用 uid：无 ADD_MIRROR_DISPLAY → PUBLIC 必带 OWN_CONTENT_ONLY(8)；TRUSTED 被裁
+                val flagSets = listOf(
+                    "PUBLIC|TOUCH|OWN" to ((1 or 64) or 8)
+                )
+                for ((name, flags) in flagSets) {
+                    try {
+                        val v = dm.createVirtualDisplay("ctg_vd", w, h, dpi, surface, flags)
+                        if (v != null) {
+                            displayId = v.display.displayId
+                            vdOwned = v
+                            ErrorLog.log("VD", "公开API建屏成功（flags=$name）displayId=$displayId")
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        ErrorLog.warn("VD", "公开API建屏（flags=$name）异常：" + t.javaClass.simpleName + ":" + (t.message ?: "?"))
+                    }
+                }
+            } catch (t: Throwable) {
+                ErrorLog.err("VD", "公开API建屏层异常", t)
+            }
+
             if (displayId <= 0) {
                 val dbg = "虚拟屏建屏失败\n\n尺寸: ${w}x${h} dpi=$dpi\nTier1(公开API)与Tier2(shell反射)均未获 displayId\n\n---- 应用日志 ----\n" + ErrorLog.dump()
                 ErrorLog.err("VD", "虚拟屏创建失败（两层均失败）", null)
