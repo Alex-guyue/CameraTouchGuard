@@ -1,6 +1,7 @@
 package com.cameratouchguard.app.guard
 
 import android.app.Activity
+import com.cameratouchguard.app.ErrorLog
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.Gravity
