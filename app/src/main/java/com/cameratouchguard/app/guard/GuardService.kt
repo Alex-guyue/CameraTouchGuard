@@ -1228,28 +1228,40 @@ class GuardService : Service() {
     /** 启动全屏透传宿主：镜像 SurfaceView + 流体云控件（Activity 内） */
     private fun launchVdGuard() {
         try {
-            // Flyme 拦后台 startActivity：优先 shell am start（无后台启动限制，必成）
-            val comp = "com.cameratouchguard.app/com.cameratouchguard.app.guard.VDGuardActivity"
-            val out = ShellRunner.exec("am start -n $comp")
-            val shellOk = out.isNotBlank() && !out.contains("Error") && !out.contains("not found")
-            if (shellOk) {
-                ErrorLog.log("VD", "宿主 Activity 已通过 shell am start 拉起")
+            if (VDGuardActivity.instance != null) {
+                ErrorLog.log("VD", "宿主 Activity 已在前台路径启动，跳过服务侧拉起")
             } else {
-                ErrorLog.warn("VD", "shell am start 未成功（" + out.take(120) + "），回退 startActivity")
-                startActivity(
-                    android.content.Intent(this, VDGuardActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                )
+                // 服务侧后台拉起：shell am start（Flyme 可能静默拦截，严格校验输出）
+                val comp = "com.cameratouchguard.app/com.cameratouchguard.app.guard.VDGuardActivity"
+                val out = ShellRunner.exec("am start -n $comp")
+                // AMS 成功输出必以 Starting: Intent 开头；异常/拦截会出现 Exception/Denial/其他
+                val shellOk = out.trimStart().startsWith("Starting")
+                ErrorLog.log("VD", "shell am start 输出：" + out.take(160).replace("\n", " | "))
+                if (!shellOk) {
+                    ErrorLog.warn("VD", "shell am start 校验失败，回退 startActivity")
+                    startActivity(
+                        android.content.Intent(this, VDGuardActivity::class.java)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    )
+                }
             }
-            // 等 Activity 就绪（最多 2s），把流体云控件接管为投递目标
+            // 等 Activity 就绪（最多 3s；1.5s 未就绪补发一次 shell am start），接管流体云控件
             Thread {
                 var n = 0
-                while (VDGuardActivity.instance == null && n < 20) {
+                var retried = false
+                while (VDGuardActivity.instance == null && n < 30) {
                     Thread.sleep(100); n++
+                    if (n == 15 && !retried && ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
+                        retried = true
+                        val comp = "com.cameratouchguard.app/com.cameratouchguard.app.guard.VDGuardActivity"
+                        val out2 = ShellRunner.exec("am start -n $comp")
+                        ErrorLog.log("VD", "宿主补拉：am start 输出：" + out2.take(140).replace("\n", " | "))
+                    }
                 }
                 val act = VDGuardActivity.instance
                 if (act == null) {
-                    ErrorLog.warn("VD", "宿主 Activity 未就绪（后台启动限制？）")
+                    ErrorLog.warn("VD", "宿主 Activity 未就绪（前台路径/shell 均未成功）→ 降级悬浮胶囊")
+                    if (state == STATE_ARMED && pillView == null) main.post { showPill() }
                     return@Thread
                 }
                 main.post {

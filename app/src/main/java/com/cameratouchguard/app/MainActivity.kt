@@ -77,6 +77,14 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
         btnVdLaunch.visibility = if (vdOn) android.view.View.VISIBLE else android.view.View.GONE
         btnVdLaunch.setOnClickListener {
+            // 关键：从【前台】直接启动透传宿主（前台启动任何 ROM 都不拦），
+            // 服务侧建屏完成后自动接管这个已存在的 Activity
+            try {
+                startActivity(
+                    android.content.Intent(this, com.cameratouchguard.app.guard.VDGuardActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                )
+            } catch (_: Throwable) {}
             startForegroundService(
                 Intent(this, GuardService::class.java)
                     .setAction(GuardService.ACTION_VD_LAUNCH)

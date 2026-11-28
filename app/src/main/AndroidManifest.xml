@@ -56,7 +56,7 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity
             android:name=".guard.VDGuardActivity"
-            android:exported="false"
+            android:exported="true"android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:showOnLockScreen="false"
