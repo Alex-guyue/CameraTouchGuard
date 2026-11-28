@@ -183,99 +183,54 @@ class GuardService : Service() {
         return out
     }
 
-    /** 四色探针校准：前台宿主拉探针上 VD → screencap -d VD 为真值 → 与读帧像素对比 → 决定是否 R/B 对调（持久化） */
+    /** Lab 手动覆盖即时生效：开=强制对调；关=清决策回到自动自检 */
+    fun applyManualSwap(on: Boolean) {
+        vdSwapDecided = if (on) true else null
+    }
+
+    /** 字节序本地自检：硬件 Canvas 画纯红进 64x64 ImageReader → 同管线读回 → 判定 R/B 是否互换。
+     *  零权限、无需屏幕内容/探针 Activity/screencap，50ms 出结果；手动覆盖开关优先。 */
     private fun startColorCalibration() {
-        // 已有持久化决策 → 直接应用（无历史记录时必须继续校准，不能默认 false）
-        if (!vdSwapKnown) {
-            vdSwapKnown = true
-            val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
-            if (sp.contains("swap")) {
-                vdSwapDecided = sp.getBoolean("swap", false)
-                ErrorLog.log("VD", "色彩校准使用持久化决策：swap=" + vdSwapDecided)
-                return
-            }
-        }
-        if (vdSwapDecided != null || vdCalibRunning || !vdActive) return
-        val act = VDGuardActivity.instance
-        if (act == null) {
-            ErrorLog.warn("VD", "色彩校准跳过（宿主不在，探针无法前台拉起；本次沿用默认不对调）")
+        val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
+        if (sp.getBoolean("vd_swap_manual", false)) {
+            vdSwapDecided = true
+            ErrorLog.log("VD", "色彩：手动覆盖生效（红蓝互换）")
             return
         }
+        if (vdSwapDecided != null || vdCalibRunning) return
         vdCalibRunning = true
         Thread {
             try {
-                val id = vdDisplayId
-                if (id <= 0) return@Thread
-                vdCalibHold = true
-                main.post { act.launchProbeOnDisplay(id) }  // 前台宿主拉探针（Flyme 拦不住前台启动）
-                Thread.sleep(1200)
-                // 关键修正：-d 指定虚拟屏（此前抓的是主屏 → 全黑 → 垃圾投票）
-                ShellRunner.exec("screencap -d $id /data/local/tmp/ctg_calib.raw")
-                val hdr = ShellRunner.exec("od -An -tx1 -N16 /data/local/tmp/ctg_calib.raw").trim()
-                val hb = hdr.split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
-                if (hb.size < 8) { ErrorLog.warn("VD", "色彩校准：screencap 头解析失败（" + hdr.take(60) + "）"); return@Thread }
-                val tw = hb[0] or (hb[1] shl 8) or (hb[2] shl 16) or (hb[3] shl 24)
-                val th = hb[4] or (hb[5] shl 8) or (hb[6] shl 16) or (hb[7] shl 24)
-                val hdrBytes = 16
-                ErrorLog.log("VD", "校准 screencap：${tw}x${th} hdr=$hdrBytes")
-                if (tw <= 0 || th <= 0) return@Thread
-                // 白条健全性检查：探针若真上了屏，白色条真值必须够亮
-                fun sample(x: Int, y: Int): List<Int>? {
-                    val skip = (hdrBytes + (y * tw + x) * 4) / 4
-                    val px = ShellRunner.exec("dd if=/data/local/tmp/ctg_calib.raw bs=4 skip=$skip count=1 2>/dev/null | od -An -tx1")
-                        .trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it.toInt(16) }
-                    return if (px.size >= 4) px else null
+                val r = android.media.ImageReader.newInstance(64, 64, android.graphics.PixelFormat.RGBA_8888, 2)
+                val surf = r.surface
+                val c = try { surf.lockHardwareCanvas() } catch (_: Throwable) { null }
+                if (c == null) { ErrorLog.warn("VD", "字节序自检失败：lockHardwareCanvas 为空"); return@Thread }
+                c.drawColor(0xFFFF0000.toInt())
+                try { surf.unlockCanvasAndPost(c) } catch (_: Throwable) {}
+                var img: android.media.Image? = null
+                var waited = 0L
+                while (img == null && waited < 600) {
+                    img = try { r.acquireLatestImage() } catch (_: Throwable) { null }
+                    if (img == null) { Thread.sleep(15); waited += 15 }
                 }
-                run {
-                    val wx = (tw * 7 / 8).coerceIn(0, tw - 1); val wy = (th / 2).coerceIn(0, th - 1)
-                    val wpx = sample(wx, wy)
-                    val bright = wpx?.take(3)?.maxOrNull() ?: 0
-                    if (bright < 120) {
-                        ErrorLog.warn("VD", "色彩校准失败：白色条真值仅 $bright（探针未上屏或 screencap 目标不对），保留旧决策")
-                        return@Thread
-                    }
+                if (img == null) { ErrorLog.warn("VD", "字节序自检失败：未取回测试帧"); return@Thread }
+                val raw = imageToBitmap(img)
+                try { img.close() } catch (_: Throwable) {}
+                try { r.close() } catch (_: Throwable) {}
+                if (raw == null) { ErrorLog.warn("VD", "字节序自检失败：测试帧转换失败"); return@Thread }
+                val px = raw.getPixel(32, 32)
+                val rr = (px shr 16) and 0xFF; val bb = px and 0xFF
+                val decide = when {
+                    rr >= 200 && bb <= 60 -> false
+                    bb >= 200 && rr <= 60 -> true
+                    else -> null
                 }
-                // 取我们自己的探针帧（与 screencap 同画面）
-                val frame = vdCalibFrame
-                if (frame == null) { ErrorLog.warn("VD", "色彩校准：未捕获到探针帧"); return@Thread }
-                val expected = listOf(
-                    Triple(255, 0, 0), Triple(0, 255, 0), Triple(0, 0, 255), Triple(255, 255, 255)
-                )
-                var noSwapVotes = 0; var swapVotes = 0
-                val detail = StringBuilder()
-                for (i in 0 until 4) {
-                    val x = (tw * (2 * i + 1) / 8).coerceIn(0, tw - 1)
-                    val y = (th / 2).coerceIn(0, th - 1)
-                    val px = sample(x, y)
-                    if (px == null) { detail.append("[采样${i}失败]"); continue }
-                    // screencap 原始像素字节序 = R,G,B,A
-                    val (er, eg, eb) = expected[i]
-                    // 我们读帧：getPixel 得 ARGB int
-                    val argb = frame.getPixel(x.coerceAtMost(frame.width - 1), y.coerceAtMost(frame.height - 1))
-                    val fr = (argb shr 16) and 0xFF; val fg = (argb shr 8) and 0xFF; val fb = argb and 0xFF
-                    // 无对调假设：读帧R=真值R；对调假设：读帧R=真值B
-                    val errNo = Math.abs(fr - er) + Math.abs(fb - eb)
-                    val errSwap = Math.abs(fr - eb) + Math.abs(fb - er)
-                    if (i < 3) {  // 白色无方向性，不投票
-                        if (errNo <= errSwap) noSwapVotes++ else swapVotes++
-                    }
-                    detail.append("[条$i 期望($er,$eg,$eb) 真值(${px[0]},${px[1]},${px[2]}) 读帧($fr,$fg,$fb) errNo=$errNo errSwap=$errSwap]")
-                }
-                val decide = if (swapVotes > noSwapVotes) true else if (noSwapVotes > swapVotes) false else null
                 vdSwapDecided = decide
-                if (decide != null) {
-                    getSharedPreferences("vd_color", MODE_PRIVATE).edit().putBoolean("swap", decide).commit()
-                    ErrorLog.log("VD", "色彩校准完成并已持久化：swap=$decide（noSwap=$noSwapVotes swap=$swapVotes）" + detail)
-                } else {
-                    ErrorLog.warn("VD", "色彩校准无有效决策（票数平局），保持默认" + detail)
-                }
+                if (decide != null) sp.edit().putBoolean("swap", decide).commit()
+                ErrorLog.log("VD", "字节序自检完成：画红读回 R=$rr B=$bb → swap=$decide" + if (decide != null) "（已持久化）" else "（判定模糊，保持默认）")
             } catch (t: Throwable) {
-                ErrorLog.err("VD", "色彩校准异常", t)
+                ErrorLog.err("VD", "字节序自检异常", t)
             } finally {
-                vdCalibHold = false
-                try { ShellRunner.exec("rm -f /data/local/tmp/ctg_calib.raw") } catch (_: Throwable) {}
-                try { vdCalibFrame?.recycle() } catch (_: Throwable) {}
-                vdCalibFrame = null
                 vdCalibRunning = false
             }
         }.start()

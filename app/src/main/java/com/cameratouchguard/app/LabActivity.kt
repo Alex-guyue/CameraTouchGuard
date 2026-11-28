@@ -72,6 +72,17 @@ class LabActivity : AppCompatActivity() {
                     .setAction(GuardService.ACTION_VD_REFRESH)
             )
         }
+
+        // 镜像红蓝互换手动覆盖：开=强制对调（写持久化，服务端下帧生效）；关=回到自动自检
+        val swSwap = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchVdSwap)
+        val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
+        swSwap.isChecked = sp.getBoolean("vd_swap_manual", false)
+        swSwap.setOnCheckedChangeListener { _, checked ->
+            sp.edit().putBoolean("vd_swap_manual", checked).commit()
+            sp.edit().putBoolean("swap", checked).commit()
+            ErrorLog.log("Lab", "镜像红蓝互换手动覆盖：" + (if (checked) "开（强制对调）" else "关（回到自动自检）"))
+            GuardService.instance?.applyManualSwap(checked)
+        }
     }
 
     private val prefs by lazy { Prefs(this) }
