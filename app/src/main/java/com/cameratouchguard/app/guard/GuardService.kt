@@ -1097,7 +1097,7 @@ class GuardService : Service() {
                 )
                 for ((name, flags) in flagSets) {
                     try {
-                        val v = dm.createVirtualDisplay("ctg_vd", w, h, dpi, flags, surface)
+                        val v = dm.createVirtualDisplay("ctg_vd", w, h, dpi, surface, flags)
                         if (v != null) {
                             displayId = v.display.displayId
                             vdOwned = v
