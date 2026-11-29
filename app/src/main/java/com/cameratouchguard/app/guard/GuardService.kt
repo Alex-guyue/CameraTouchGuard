@@ -189,6 +189,11 @@ class GuardService : Service() {
     }
 
     /** 字节序本地自检（备用诊断）。主路径：用户实测写死 swap=true（红蓝互换） */
+    @Volatile private var vdLaunching = false   // 按钮直启会话进行中（VD_LAUNCH 已受理、屏未就绪）
+    @Volatile var vdAppPkg: String? = null      // 虚拟屏内目标应用（teardown 时 force-stop，避免回主屏全屏弹出）
+    private var vdPendingImg: android.media.Image? = null  // 硬件缓冲帧延迟关闭（渲染完成前缓冲必须存活）
+    private var vdHwCount = 0L
+
     /** 宿主内独立 UI 实例引用（VD 模式专用，与悬浮窗字段 pillView/islandView 完全分离） */
     @Volatile var vdPillIsland: DynamicIslandView? = null
     @Volatile var vdPanelIsland: DynamicIslandView? = null
@@ -504,6 +509,7 @@ class GuardService : Service() {
             }
             ACTION_VD_LAUNCH -> {
                 // 主界面按钮：虚拟屏就绪后把白名单应用直接生在虚拟屏（无移交过程）
+                vdLaunching = true
                 Thread {
                     setupVirtualDisplay(moveCurrent = false)
                     if (!vdActive) {
@@ -524,6 +530,7 @@ class GuardService : Service() {
                     }
                     val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
                     val started = out2.isNotBlank() && !out2.contains("Error")
+                    vdAppPkg = comp.substringBefore("/")
                     ErrorLog.log("VD", "按钮直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
                     main.post { arm() }  // 手动武装（前台检测在 VD 模式下看主屏，不影响）
                 }.start()
@@ -625,8 +632,13 @@ class GuardService : Service() {
         main.removeCallbacks(disarmCheck)
         when {
             inList && state == STATE_IDLE -> {
-                ErrorLog.log("Guard", "前台在名单($pkg) => 武装")
-                arm()
+                if (vdEnabled() && !vdActive && !vdLaunching) {
+                    // VD 模式：前台检测禁用（VD 仅按钮直启触发；正常开 App 不建屏、不弹宿主）
+                    ErrorLog.log("Guard", "VD 模式：前台检测已禁用，忽略 $pkg（不武装不建屏）")
+                } else {
+                    ErrorLog.log("Guard", "前台在名单($pkg) => 武装")
+                    arm()
+                }
             }
             inList && state != STATE_IDLE -> {
                 // 已武装：保持常驻，不重复添加窗口（防闪烁）
@@ -1190,10 +1202,49 @@ class GuardService : Service() {
             vdReader = reader
             reader.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                var hwPath = false
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
+                    // ===== 硬件缓冲路径（首选）：GPU 按缓冲区自带格式解读 → 零拷贝/零字节序假设（修概率性偏色）=====
+                    val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
+                    if (hb != null) {
+                        val hwBmp = try { android.graphics.Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null }
+                        if (hwBmp != null) {
+                            hwPath = true
+                            // 上一帧缓冲延迟到此刻才还（当前帧渲染完成前必须存活）
+                            val prev = vdPendingImg
+                            vdPendingImg = img
+                            try { prev?.close() } catch (_: Throwable) {}
+                            vdHwCount++
+                            if (!vdLoggedFrames) {
+                                vdLoggedFrames = true
+                                ErrorLog.log("VD", "镜像首帧（硬件缓冲路径）" + hwBmp.width + "x" + hwBmp.height)
+                                startColorCalibration()
+                            }
+                            main.post {
+                                try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
+                                if (state == STATE_ENGAGED) {
+                                    try {
+                                        val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)  // GPU 回读（仅 ENGAGED）
+                                        vdHandler?.post {
+                                            try { applyLiveBackdrop(soft) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
+                                        }
+                                    } catch (t: Throwable) { ErrorLog.err("VD", "底图回读失败", t) }
+                                }
+                            }
+                            // 镜像帧率诊断
+                            val t0 = android.os.SystemClock.elapsedRealtime()
+                            if (vdFpsLast == 0L) vdFpsLast = t0
+                            else if (t0 - vdFpsLast >= 5000) {
+                                ErrorLog.log("VD", "镜像帧率：" + (vdHwCount * 1000 / (t0 - vdFpsLast)) + "fps（5s " + vdHwCount + " 帧，硬件路径）")
+                                vdHwCount = 0; vdFpsLast = t0
+                            }
+                            return@setOnImageAvailableListener
+                        }
+                    }
+                    // ===== CPU 回退路径（自检决定 swap）=====
                     val rawBmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
                     if (!vdStrideLogged) {
                         vdStrideLogged = true
@@ -1220,7 +1271,7 @@ class GuardService : Service() {
                         try { applyLiveBackdrop(bmp) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
                     }
                 } finally {
-                    try { img.close() } catch (_: Throwable) {}
+                    if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
                 }
             }, vdHandler)
 
@@ -1307,6 +1358,7 @@ class GuardService : Service() {
                 if (tid > 0) {
                     val moved = ShellRunner.exec("am move-task $tid $displayId").isNotBlank()
                     vdTaskId = if (moved) tid else -1
+                    if (moved) vdAppPkg = pkg
                     ErrorLog.log("VD", "move-task $tid -> $displayId " + (if (moved) "OK" else "命令失败"))
                 } else {
                     // 回退：解析组件后直接 am start --display（与按钮直启同路径，杜绝"空屏重建循环"）
@@ -1314,6 +1366,7 @@ class GuardService : Service() {
                         .trim().lines().lastOrNull { it.contains("/") } ?: ""
                     if (comp.isNotBlank()) {
                         val r = ShellRunner.exec("am start -n $comp --display $displayId")
+                        vdAppPkg = comp.substringBefore("/")
                         ErrorLog.log("VD", "直启回退：am start -n $comp --display $displayId → " + r.take(80).replace("\n", " | "))
                     } else {
                         ErrorLog.warn("VD", "taskId 解析失败且 resolve-activity 无结果，本次不搬迁")
@@ -1321,6 +1374,7 @@ class GuardService : Service() {
                 }
             }
             vdActive = true
+            vdLaunching = false
             main.post { startBarPoll() }
             ErrorLog.log("VD", "虚拟屏就绪 displayId=$displayId")
         } catch (t: Throwable) {
@@ -1344,6 +1398,18 @@ class GuardService : Service() {
                 ErrorLog.log("VD", "任务搬回主屏 " + (if (back.isNotBlank()) "OK" else "命令失败"))
             }
         } catch (_: Throwable) {}
+        // 退出虚拟屏 = 应用随之关闭（用户预期：上滑退出回桌面，而不是相机全屏弹回主屏）
+        try {
+            val vpkg = vdAppPkg
+            if (vpkg != null && vpkg != packageName) {
+                ShellRunner.exec("am force-stop $vpkg")
+                ErrorLog.log("VD", "已停止虚拟屏内应用 $vpkg")
+            }
+        } catch (_: Throwable) {}
+        vdAppPkg = null
+        vdLaunching = false
+        try { vdPendingImg?.close() } catch (_: Throwable) {}
+        vdPendingImg = null
         vdTaskId = -1
         vdActive = false
         main.post { closeVdGuard() }
