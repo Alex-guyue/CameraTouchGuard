@@ -321,10 +321,12 @@ class GuardService : Service() {
                 if (vdActive && VDGuardActivity.instance != null) {
                     // VD 模式：实时帧模糊底图直达宿主实例（独立系统）
                     val act = VDGuardActivity.instance
-                    act.panelIsland?.setGlassBackdrop(blurBmp, rawBmp)
-                    act.pillIsland?.setScreenGlass(
-                        screenBmp, (resources.displayMetrics.widthPixels - 230 * density) / 2f,
-                        10 * density, resources.displayMetrics.widthPixels, screenHPx
+                    act?.panelIsland?.setGlassBackdrop(blurBmp, rawBmp)
+                    act?.pillIsland?.setScreenGlass(
+                        screenBmp,
+                        ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt(),
+                        (10 * density).toInt(),
+                        resources.displayMetrics.widthPixels, screenHPx
                     )
                 } else {
                     islandView?.setGlassBackdrop(blurBmp, rawBmp)
