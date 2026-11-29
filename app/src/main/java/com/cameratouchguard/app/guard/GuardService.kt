@@ -188,14 +188,18 @@ class GuardService : Service() {
         vdSwapDecided = if (on) true else null
     }
 
-    /** 字节序本地自检：硬件 Canvas 画纯红进 64x64 ImageReader → 同管线读回 → 判定 R/B 是否互换。
-     *  零权限、无需屏幕内容/探针 Activity/screencap，50ms 出结果；手动覆盖开关优先。 */
+    /** 字节序本地自检（备用诊断）。主路径：用户实测写死 swap=true（红蓝互换） */
     private fun startColorCalibration() {
         val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
         if (sp.getBoolean("vd_swap_manual", false)) {
             vdSwapDecided = true
             ErrorLog.log("VD", "色彩：手动覆盖生效（红蓝互换）")
             return
+        }
+        // 用户实测确认本机型读帧为 BGRA：写死默认开启，不再依赖任何自检
+        if (vdSwapDecided == null) {
+            vdSwapDecided = true
+            ErrorLog.log("VD", "色彩：写死 swap=true（红蓝互换，用户实测定案）")
         }
         if (vdSwapDecided != null || vdCalibRunning) return
         vdCalibRunning = true
@@ -236,22 +240,47 @@ class GuardService : Service() {
         }.start()
     }
 
+    private val vdBufLock = Any()
+    private var vdRowCopyBuf: ByteArray? = null
+    private var vdAssembleBuf: java.nio.ByteBuffer? = null
+    private var vdFrameCount = 0L
+    private var vdFpsLast = 0L
+
     private fun imageToBitmap(image: Image): Bitmap? = try {
         val plane = image.planes[0]
         val buf = plane.buffer
         buf.rewind()
         val w = image.width
         val h = image.height
+        val rowBytes = w * 4
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        if (plane.rowStride == w * 4) {
+        if (plane.rowStride == rowBytes) {
             out.copyPixelsFromBuffer(buf)
         } else {
-            val pixels = IntArray(w)
-            for (y in 0 until h) {
-                buf.position(y * plane.rowStride)
-                for (x in 0 until w) pixels[x] = buf.int
-                out.setPixels(pixels, 0, w, 0, y, w, 1)
+            // 行级 memcpy（快路径）：每行整块拷贝再拼装，替代逐 int 循环（30-60ms → ~6ms）
+            synchronized(vdBufLock) {
+                var row = vdRowCopyBuf
+                if (row == null || row.size != rowBytes) { row = ByteArray(rowBytes); vdRowCopyBuf = row }
+                var asm = vdAssembleBuf
+                if (asm == null || asm.capacity() != rowBytes * h) { asm = java.nio.ByteBuffer.allocateDirect(rowBytes * h); vdAssembleBuf = asm }
+                asm.clear()
+                for (y in 0 until h) {
+                    buf.position(y * plane.rowStride)
+                    buf.get(row, 0, rowBytes)
+                    asm.put(row)
+                }
+                asm.flip()
+                out.copyPixelsFromBuffer(asm)
             }
+        }
+        // 镜像帧率诊断（5s 一次）
+        vdFrameCount++
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (vdFpsLast == 0L) vdFpsLast = now
+        else if (now - vdFpsLast >= 5000) {
+            ErrorLog.log("VD", "镜像帧率：" + (vdFrameCount * 1000 / (now - vdFpsLast)) + "fps（5s " + vdFrameCount + " 帧）")
+            vdFrameCount = 0
+            vdFpsLast = now
         }
         out
     } catch (t: Throwable) {
@@ -658,13 +687,10 @@ class GuardService : Service() {
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
         // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）。
         captureBackdrop()
-        // VD 模式：胶囊由全屏宿主 Activity 绘制，不走悬浮窗
-        if (vdEnabled()) {
-            ErrorLog.log("Guard", "VD 模式：跳过悬浮胶囊（宿主 Activity 接管）")
-        } else {
-            showPill()
-            if (pillView == null) return // 胶囊添加失败则不武装
-        }
+        // VD 模式 UI 也走悬浮窗（宿主 Activity 之上叠加，组件与普通模式完全一致——
+        // 宿主内 island 渲染不显示的根因未明，弃用宿主内 UI，回归已验证方案）
+        showPill()
+        if (pillView == null) return // 胶囊添加失败则不武装
 
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
@@ -928,24 +954,7 @@ class GuardService : Service() {
         if (state != STATE_ARMED || interceptView != null) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
-        if (vdActive) {
-            // 虚拟屏模式：流体云 = 宿主 Activity 内控件，无悬浮窗
-            main.post {
-                val act = VDGuardActivity.instance
-                if (act != null) {
-                    act.setModeFluid(halfHeightPx, prefs.inverted)
-                    islandView?.showFluid()
-                    islandView?.expand()
-                } else {
-                    ErrorLog.warn("Guard", "ENGAGED 但宿主不在，回退解除")
-                    main.post { disengage("宿主丢失") }
-                }
-            }
-            ErrorLog.log("Guard", "防误触生效（$reason）（VD 面板）")
-            updateNotification()
-            GuardBus.notifyUi()
-            return
-        }
+        // VD 模式与普通模式同构：拦截窗+流体面板悬浮于宿主镜像之上
         val manager = wm ?: return
 
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
@@ -1341,17 +1350,12 @@ class GuardService : Service() {
                 }
                 val act = VDGuardActivity.instance
                 if (act == null) {
-                    ErrorLog.warn("VD", "宿主 Activity 未就绪（前台路径/shell 均未成功）→ 降级悬浮胶囊")
-                    if (state == STATE_ARMED && pillView == null) main.post { showPill() }
-                    return@Thread
+                    ErrorLog.warn("VD", "宿主 Activity 未就绪（镜像可能不显示，触摸转发仍工作）")
                 }
+                if (act == null) return@Thread
                 main.post {
-                    islandView = act.island
-                    val pillW = (230 * density).toInt()
-                    val pillH = (56 * density).toInt()
-                    act.setModePill(pillW, pillH, 10)
                     act.setVdImmersive(true)  // 默认沉浸（相机类应用）；随后轮询按目标 APP 状态自适应
-                    ErrorLog.log("VD", "流体云已迁入 Activity 宿主（胶囊模式）")
+                    ErrorLog.log("VD", "宿主就绪（纯镜像+触摸转发，UI 走悬浮窗）")
                 }
             }.start()
         } catch (t: Throwable) {
