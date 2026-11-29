@@ -25,7 +25,9 @@ class VDGuardActivity : Activity() {
         @Volatile var instance: VDGuardActivity? = null
     }
 
-    lateinit var island: DynamicIslandView
+    lateinit var island: DynamicIslandView   // 旧字段（保留兼容，VD 模式不再使用）
+    lateinit var pillIsland: DynamicIslandView    // 宿主独立胶囊
+    lateinit var panelIsland: DynamicIslandView   // 宿主独立面板
         private set
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
     private var halfHpx = 0
@@ -62,8 +64,80 @@ class VDGuardActivity : Activity() {
         island.setBodyAlphaScale(0.55f)
         island.setRoundOutline((28 * resources.displayMetrics.density).toInt())
         root.addView(island, FrameLayout.LayoutParams(0, 0))
+
+        // ===== 宿主独立 UI（VD 模式两套系统之一；与悬浮窗系统完全分离）=====
+        val commonInit: (DynamicIslandView) -> Unit = { v ->
+            v.setBlurAmount(GuardService.instance?.currentBlurAmount() ?: 0.72f)
+            v.setBottomAnchored(GuardService.instance?.isInverted() ?: false)
+            v.setBodyAlphaScale(0.55f)
+            v.setRoundOutline((28 * resources.displayMetrics.density).toInt())
+        }
+        pillIsland = DynamicIslandView(this).also {
+            commonInit(it)
+            it.visibility = View.GONE
+            it.elevation = 8 * resources.displayMetrics.density
+            root.addView(it, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        }
+        panelIsland = DynamicIslandView(this).also {
+            commonInit(it)
+            it.visibility = View.GONE
+            it.elevation = 8 * resources.displayMetrics.density
+            root.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 0))
+        }
         setContentView(root)
         instance = this
+    }
+
+    /** 宿主独立胶囊（显示参数直接设置，alpha 直接 1，不依赖动画链） */
+    fun showHostPill(pillW: Int, pillH: Int) {
+        try {
+            panelIsland.visibility = View.GONE
+            val lp = pillIsland.layoutParams as FrameLayout.LayoutParams
+            lp.width = pillW
+            lp.height = pillH
+            lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            lp.topMargin = (10 * resources.displayMetrics.density).toInt()
+            pillIsland.layoutParams = lp
+            pillIsland.visibility = View.VISIBLE
+            pillIsland.alpha = 1f
+            pillIsland.scaleX = 1f; pillIsland.scaleY = 1f
+            pillIsland.showFluid()
+            pillIsland.onShownAsPill()
+            ErrorLog.log("VD", "宿主胶囊显示（" + pillW + "x" + pillH + "）")
+        } catch (t: Throwable) { ErrorLog.err("VD", "宿主胶囊显示失败", t) }
+    }
+
+    /** 宿主独立面板 */
+    fun showHostPanel(halfH: Int, inverted: Boolean) {
+        try {
+            pillIsland.visibility = View.GONE
+            halfHpx = halfH
+            val lp = panelIsland.layoutParams as FrameLayout.LayoutParams
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.height = halfH
+            lp.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            lp.topMargin = 0
+            panelIsland.layoutParams = lp
+            panelIsland.visibility = View.VISIBLE
+            panelIsland.alpha = 1f
+            panelIsland.scaleX = 1f; panelIsland.scaleY = 1f
+            panelIsland.showFluid()
+            panelIsland.post { panelIsland.expand() }
+            ErrorLog.log("VD", "宿主面板显示（halfH=" + halfH + " inverted=" + inverted + "）")
+        } catch (t: Throwable) { ErrorLog.err("VD", "宿主面板显示失败", t) }
+    }
+
+    fun hideHostUi() {
+        try { pillIsland.visibility = View.GONE } catch (_: Throwable) {}
+        try { panelIsland.visibility = View.GONE } catch (_: Throwable) {}
+    }
+
+    /** UI 状态探针（诊断"控件不显示"类问题：可见性/透明度/尺寸/挂载状态全量落盘） */
+    fun uiState(): String {
+        fun st(v: android.view.View) =
+            "vis=" + (v.visibility == View.VISIBLE) + " a=" + String.format("%.2f", v.alpha) +
+                " " + v.width + "x" + v.height + " shown=" + v.isShown
+        return "pill[" + st(pillIsland) + "] panel[" + st(panelIsland) + "] mirror[" + st(mirror) + "]"
     }
 
     /** 校准探针：前台宿主用 launchDisplayId 拉上虚拟屏（前台启动不被 ROM 拦截） */
@@ -115,7 +189,7 @@ class VDGuardActivity : Activity() {
             // ENGAGED 且触点落在面板区 => 守护吞掉（不透传）
             val panelTop = if (svc.isInverted()) svc.screenH() - halfHpx else 0
             val inPanel = svc.isEngaged() &&
-                ev.y >= panelTop && ev.y <= panelTop + halfHpx && island.progress > 0.5f
+                ev.y >= panelTop && ev.y <= panelTop + halfHpx && panelIsland.progress > 0.5f
             if (inPanel) return true
             // 其余全部注入虚拟屏（透传）
             if (svc.injectToVd(ev)) return true

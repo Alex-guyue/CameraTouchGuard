@@ -189,6 +189,10 @@ class GuardService : Service() {
     }
 
     /** 字节序本地自检（备用诊断）。主路径：用户实测写死 swap=true（红蓝互换） */
+    /** 宿主内独立 UI 实例引用（VD 模式专用，与悬浮窗字段 pillView/islandView 完全分离） */
+    @Volatile var vdPillIsland: DynamicIslandView? = null
+    @Volatile var vdPanelIsland: DynamicIslandView? = null
+
     private fun startColorCalibration() {
         val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
         if (sp.getBoolean("vd_swap_manual", false)) {
@@ -196,11 +200,8 @@ class GuardService : Service() {
             ErrorLog.log("VD", "色彩：手动覆盖生效（红蓝互换）")
             return
         }
-        // 用户实测确认本机型读帧为 BGRA：写死默认开启，不再依赖任何自检
-        if (vdSwapDecided == null) {
-            vdSwapDecided = true
-            ErrorLog.log("VD", "色彩：写死 swap=true（红蓝互换，用户实测定案）")
-        }
+        // v12 教训：慢路径改行级字节拷贝后与快路径语义一致（内存原样），旧写死 swap=true 会二次对调（开关无效果实锤）。
+        // 恢复自检决定：自检直接测量"当前管线"（画红读回），判什么用什么。
         if (vdSwapDecided != null || vdCalibRunning) return
         vdCalibRunning = true
         Thread {
@@ -317,11 +318,21 @@ class GuardService : Service() {
                     " raw=" + rawBmp.width + "x" + rawBmp.height + " screen=" + screenBmp.width + "x" + screenBmp.height)
             }
             main.post {
-                islandView?.setGlassBackdrop(blurBmp, rawBmp)
-                pillView?.setScreenGlass(
-                    screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
-                    resources.displayMetrics.widthPixels, screenHPx
-                )
+                if (vdActive && VDGuardActivity.instance != null) {
+                    // VD 模式：实时帧模糊底图直达宿主实例（独立系统）
+                    val act = VDGuardActivity.instance
+                    act.panelIsland?.setGlassBackdrop(blurBmp, rawBmp)
+                    act.pillIsland?.setScreenGlass(
+                        screenBmp, (resources.displayMetrics.widthPixels - 230 * density) / 2f,
+                        10 * density, resources.displayMetrics.widthPixels, screenHPx
+                    )
+                } else {
+                    islandView?.setGlassBackdrop(blurBmp, rawBmp)
+                    pillView?.setScreenGlass(
+                        screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
+                        resources.displayMetrics.widthPixels, screenHPx
+                    )
+                }
             }
             panel.recycle()
             raw.recycle()
@@ -686,11 +697,27 @@ class GuardService : Service() {
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
         // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）。
-        captureBackdrop()
-        // VD 模式 UI 也走悬浮窗（宿主 Activity 之上叠加，组件与普通模式完全一致——
-        // 宿主内 island 渲染不显示的根因未明，弃用宿主内 UI，回归已验证方案）
-        showPill()
-        if (pillView == null) return // 胶囊添加失败则不武装
+        if (vdEnabled()) {
+            // VD 模式：宿主内独立胶囊实例（两套系统之一；样式引擎同源、生命周期/挂载完全独立）
+            val act0 = VDGuardActivity.instance
+            if (act0 != null) {
+                main.post {
+                    act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
+                    vdPillIsland = act0.pillIsland
+                    vdPanelIsland = act0.panelIsland
+                }
+                captureBackdrop()
+            } else {
+                ErrorLog.warn("Guard", "VD 模式但宿主不在，胶囊走悬浮窗回退")
+                captureBackdrop()
+                showPill()
+                if (pillView == null) return
+            }
+        } else {
+            captureBackdrop()
+            showPill()
+            if (pillView == null) return // 胶囊添加失败则不武装
+        }
 
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
@@ -954,7 +981,22 @@ class GuardService : Service() {
         if (state != STATE_ARMED || interceptView != null) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
-        // VD 模式与普通模式同构：拦截窗+流体面板悬浮于宿主镜像之上
+        if (vdActive && VDGuardActivity.instance != null) {
+            // VD 模式：面板 = 宿主内独立实例（实时帧模糊底图由 applyLiveBackdrop 直达）
+            main.post {
+                val act = VDGuardActivity.instance
+                if (act != null) {
+                    act.showHostPanel(halfHeightPx, prefs.inverted)
+                    main.postDelayed({
+                        ErrorLog.log("VD", "宿主UI状态：" + (VDGuardActivity.instance?.uiState() ?: "宿主已销毁"))
+                    }, 2500)
+                }
+            }
+            ErrorLog.log("Guard", "防误触生效（$reason）（VD 宿主面板）")
+            updateNotification()
+            GuardBus.notifyUi()
+            return
+        }
         val manager = wm ?: return
 
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
@@ -1265,7 +1307,15 @@ class GuardService : Service() {
                     vdTaskId = if (moved) tid else -1
                     ErrorLog.log("VD", "move-task $tid -> $displayId " + (if (moved) "OK" else "命令失败"))
                 } else {
-                    ErrorLog.warn("VD", "taskId 解析失败（dumpsys 格式差异），本次不搬迁")
+                    // 回退：解析组件后直接 am start --display（与按钮直启同路径，杜绝"空屏重建循环"）
+                    val comp = ShellRunner.exec("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $pkg")
+                        .trim().lines().lastOrNull { it.contains("/") } ?: ""
+                    if (comp.isNotBlank()) {
+                        val r = ShellRunner.exec("am start -n $comp --display $displayId")
+                        ErrorLog.log("VD", "直启回退：am start -n $comp --display $displayId → " + r.take(80).replace("\n", " | "))
+                    } else {
+                        ErrorLog.warn("VD", "taskId 解析失败且 resolve-activity 无结果，本次不搬迁")
+                    }
                 }
             }
             vdActive = true
@@ -1310,8 +1360,11 @@ class GuardService : Service() {
         vdStrideLogged = false
         stopBarPoll()
         main.post {
+            try { VDGuardActivity.instance?.hideHostUi() } catch (_: Throwable) {}
             try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
         }
+        vdPillIsland = null
+        vdPanelIsland = null
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
@@ -1500,6 +1553,9 @@ class GuardService : Service() {
      * 面板播放"收起动画"（胶囊形变 + 贝塞尔缓动）结束后再移除窗口、恢复流体云胶囊。
      */
     private fun disengage(reason: String = "手掌移开") {
+        if (vdActive && VDGuardActivity.instance != null) {
+            main.post { VDGuardActivity.instance?.showHostPill((230 * density).toInt(), (56 * density).toInt()) }
+        }
         compositorBlurOff()
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
