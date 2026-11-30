@@ -35,7 +35,7 @@ import com.cameratouchguard.app.R
  *
  * 动画：展开/收起 = 胶囊⇄面板形变，贝塞尔缓动；出现/消失 = 缩放 + 渐入渐出。
  */
-class DynamicIslandView(context: Context) : FrameLayout(context) {
+class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouchguard.app.guard.PullTarget {
 
     private val body = BodyView(context)
     private val text = TextViewLayer(context)

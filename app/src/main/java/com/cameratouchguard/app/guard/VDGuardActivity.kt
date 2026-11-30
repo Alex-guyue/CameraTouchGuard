@@ -26,8 +26,7 @@ class VDGuardActivity : Activity() {
     }
 
     lateinit var island: DynamicIslandView   // 旧字段（保留兼容，VD 模式不再使用）
-    lateinit var pillIsland: DynamicIslandView    // 宿主独立胶囊
-    lateinit var panelIsland: DynamicIslandView   // 宿主独立面板
+    lateinit var vdGlass: VdGlassView             // VD 专用液态玻璃（原生模糊）
         private set
     private lateinit var rootLayout: FrameLayout
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
@@ -66,70 +65,29 @@ class VDGuardActivity : Activity() {
         island.setRoundOutline((28 * resources.displayMetrics.density).toInt())
         root.addView(island, FrameLayout.LayoutParams(0, 0))
 
-        // ===== 宿主独立 UI（VD 模式两套系统之一；与悬浮窗系统完全分离）=====
-        val commonInit: (DynamicIslandView) -> Unit = { v ->
-            v.setBlurAmount(GuardService.instance?.currentBlurAmount() ?: 0.72f)
-            v.setBottomAnchored(GuardService.instance?.isInverted() ?: false)
-            v.setBodyAlphaScale(0.55f)
-            v.setRoundOutline((28 * resources.displayMetrics.density).toInt())
-        }
-        pillIsland = DynamicIslandView(this).also {
-            commonInit(it)
-            it.setBodyAlphaScale(0.55f)  // 胶囊磨砂质感（与悬浮窗胶囊一致）
+        // ===== VD 专用液态玻璃（原生 GPU 模糊，与悬浮窗系统完全分离的第二套实现）=====
+        vdGlass = VdGlassView(this).also {
             it.visibility = View.GONE
             it.elevation = 8 * resources.displayMetrics.density
-            root.addView(it, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        }
-        panelIsland = DynamicIslandView(this).also {
-            commonInit(it)
-            // 面板保持默认 1f：顶部完全不透明（模糊+染色为底），向下渐变透明——悬浮窗面板即此参数
-            it.visibility = View.GONE
-            it.elevation = 8 * resources.displayMetrics.density
-            root.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 0))
+            root.addView(it, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, 0,
+                Gravity.TOP))
         }
         setContentView(root)
         instance = this
     }
 
-    /** 宿主独立胶囊（显示参数直接设置，alpha 直接 1，不依赖动画链） */
+    /** 宿主胶囊（VD 玻璃控件，胶囊模式） */
     fun showHostPill(pillW: Int, pillH: Int) {
-        try {
-            panelIsland.visibility = View.GONE
-            val lp = pillIsland.layoutParams as FrameLayout.LayoutParams
-            lp.width = pillW
-            lp.height = pillH
-            lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            lp.topMargin = (10 * resources.displayMetrics.density).toInt()
-            pillIsland.layoutParams = lp
-            pillIsland.visibility = View.VISIBLE
-            pillIsland.alpha = 1f
-            pillIsland.scaleX = 1f; pillIsland.scaleY = 1f
-            pillIsland.showFluid()
-            pillIsland.onShownAsPill()
-            ErrorLog.log("VD", "宿主胶囊显示（" + pillW + "x" + pillH + "）")
-        } catch (t: Throwable) { ErrorLog.err("VD", "宿主胶囊显示失败", t) }
+        try { vdGlass.showPill(pillW, pillH) } catch (t: Throwable) { ErrorLog.err("VD", "宿主胶囊显示失败", t) }
     }
 
-    /** 拉起中的面板：可见但进度 0，不展开（跟手用） */
+    /** 拉起中：面板几何、进度 0（跟手） */
     fun showHostPullPanel(halfH: Int, inverted: Boolean) {
-        try {
-            halfHpx = halfH
-            val lp = panelIsland.layoutParams as FrameLayout.LayoutParams
-            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-            lp.height = halfH
-            lp.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
-            lp.topMargin = 0
-            panelIsland.layoutParams = lp
-            panelIsland.visibility = View.VISIBLE
-            panelIsland.alpha = 1f
-            panelIsland.scaleX = 1f; panelIsland.scaleY = 1f
-            panelIsland.setPullProgress(0f)
-        } catch (t: Throwable) { ErrorLog.err("VD", "拉起面板失败", t) }
+        try { vdGlass.showPullPanel(halfH, inverted) } catch (t: Throwable) { ErrorLog.err("VD", "拉起面板失败", t) }
     }
 
-    fun hidePillDirect() {
-        try { pillIsland.visibility = View.GONE } catch (_: Throwable) {}
-    }
+    fun hidePillDirect() { /* 单容器形变，胶囊→面板无需显式隐藏 */ }
 
     private var hostIntercept: View? = null
 
@@ -150,81 +108,25 @@ class VDGuardActivity : Activity() {
         hostIntercept = null
     }
 
-    /** 宿主独立面板 */
+    /** 宿主面板（VD 玻璃控件，展开动画） */
     fun showHostPanel(halfH: Int, inverted: Boolean) {
         try {
-            pillIsland.visibility = View.GONE
             halfHpx = halfH
-            val lp = panelIsland.layoutParams as FrameLayout.LayoutParams
-            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-            lp.height = halfH
-            lp.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
-            lp.topMargin = 0
-            panelIsland.layoutParams = lp
-            panelIsland.visibility = View.VISIBLE
-            panelIsland.alpha = 1f
-            panelIsland.scaleX = 1f; panelIsland.scaleY = 1f
-            panelIsland.showFluid()
-            panelIsland.post { panelIsland.expand() }
+            vdGlass.showPanel(halfH, inverted)
             ErrorLog.log("VD", "宿主面板显示（halfH=" + halfH + " inverted=" + inverted + "）")
         } catch (t: Throwable) { ErrorLog.err("VD", "宿主面板显示失败", t) }
     }
 
     fun hideHostUi() {
-        try { pillIsland.visibility = View.GONE } catch (_: Throwable) {}
-        try { panelIsland.visibility = View.GONE } catch (_: Throwable) {}
+        try { vdGlass.hide() } catch (_: Throwable) {}
         removeHostIntercept()
     }
 
-    /** UI 状态探针（诊断"控件不显示"类问题：可见性/透明度/尺寸/挂载状态全量落盘） */
+    /** UI 状态探针 */
     fun uiState(): String {
-        fun st(v: android.view.View) =
-            "vis=" + (v.visibility == View.VISIBLE) + " a=" + String.format("%.2f", v.alpha) +
-                " " + v.width + "x" + v.height + " shown=" + v.isShown
-        return "pill[" + st(pillIsland) + "] panel[" + st(panelIsland) + "] mirror[" + st(mirror) + "]"
-    }
-
-    /** 校准探针：前台宿主用 launchDisplayId 拉上虚拟屏（前台启动不被 ROM 拦截） */
-    fun launchProbeOnDisplay(displayId: Int) {
-        try {
-            val i = android.content.Intent(this, ColorProbeActivity::class.java)
-            val opts = android.app.ActivityOptions.makeBasic()
-            opts.launchDisplayId = displayId
-            startActivity(i, opts.toBundle())
-        } catch (t: Throwable) {
-            ErrorLog.err("VD", "探针前台拉起失败", t)
-        }
-    }
-
-    /** 胶囊模式：小窗尺寸 + 顶部居中（与悬浮窗版 showPill 几何一致） */
-    fun setModePill(pillW: Int, pillH: Int, topMarginDp: Int) {
-        val lp = island.layoutParams as FrameLayout.LayoutParams
-        lp.width = pillW
-        lp.height = pillH
-        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        lp.topMargin = (topMarginDp * resources.displayMetrics.density).toInt()
-        island.layoutParams = lp
-        island.showFluid()
-        island.onShownAsPill()
-    }
-
-    /** 面板模式：全宽 × 半屏，顶部（inverted 时底部） */
-    fun setModeFluid(halfH: Int, inverted: Boolean) {
-        halfHpx = halfH
-        val lp = island.layoutParams as FrameLayout.LayoutParams
-        lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-        lp.height = halfH
-        lp.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
-        lp.topMargin = 0
-        island.layoutParams = lp
-        island.showFluid()
-        island.post { island.expand() }
-        if (inverted) halfHpx = halfH // 底部模式触摸判定仍按高度带
-    }
-
-    fun render(bmp: Bitmap) {
-        // ImageView 直接显示位图：硬件上传 ~2-4ms，帧率足够且无任何 z 序/表面兼容性问题
-        mirror.setImageBitmap(bmp)
+        return "glass[mode=" + vdGlass.mode + " vis=" + (vdGlass.visibility == View.VISIBLE) +
+            " a=" + String.format("%.2f", vdGlass.alpha) + " " + vdGlass.width + "x" + vdGlass.height +
+            " shown=" + vdGlass.isShown + "] mirror[" + (mirror.visibility == View.VISIBLE) + "]"
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
@@ -237,18 +139,14 @@ class VDGuardActivity : Activity() {
                     return hostIntercept!!.dispatchTouchEvent(ev)
                 }
             }
-            // ARMED：下拉进行中 → 全程路由胶囊实例（手指可越过胶囊区域，跟手到底）
+            // ARMED：下拉进行中 → 全程路由玻璃控件（手指可越过胶囊区域，跟手到底）
             if (svc.isArmed() && svc.isPulling()) {
-                return pillIsland.dispatchTouchEvent(ev)
+                return vdGlass.dispatchTouchEvent(ev)
             }
-            // ARMED：胶囊区触摸交胶囊实例（下拉展开手势）
+            // ARMED：胶囊区触摸交玻璃控件（下拉展开手势）
             if (svc.isArmed()) {
-                val loc = IntArray(2)
-                pillIsland.getLocationOnScreen(loc)
-                val pad = 24 * resources.displayMetrics.density
-                if (ev.rawX >= loc[0] - pad && ev.rawX <= loc[0] + pillIsland.width + pad &&
-                    ev.rawY >= loc[1] - pad && ev.rawY <= loc[1] + pillIsland.height + pad) {
-                    return pillIsland.dispatchTouchEvent(ev)
+                if (vdGlass.hitPill(ev.rawX, ev.rawY, 24f)) {
+                    return vdGlass.dispatchTouchEvent(ev)
                 }
             }
             // 其余全部注入虚拟屏（透传）
