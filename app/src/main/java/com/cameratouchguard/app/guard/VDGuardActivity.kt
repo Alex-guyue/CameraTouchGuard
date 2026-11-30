@@ -77,6 +77,23 @@ class VDGuardActivity : Activity() {
         instance = this
     }
 
+    /** 镜像渲染（实时帧直达 ImageView） */
+    fun render(bmp: Bitmap) {
+        mirror.setImageBitmap(bmp)
+    }
+
+    /** 校准探针：前台宿主用 launchDisplayId 拉上虚拟屏（CPU 回退路径的字节序自检用） */
+    fun launchProbeOnDisplay(displayId: Int) {
+        try {
+            val i = android.content.Intent(this, ColorProbeActivity::class.java)
+            val opts = android.app.ActivityOptions.makeBasic()
+            opts.launchDisplayId = displayId
+            startActivity(i, opts.toBundle())
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "探针前台拉起失败", t)
+        }
+    }
+
     /** 宿主胶囊（VD 玻璃控件，胶囊模式） */
     fun showHostPill(pillW: Int, pillH: Int) {
         try { vdGlass.showPill(pillW, pillH) } catch (t: Throwable) { ErrorLog.err("VD", "宿主胶囊显示失败", t) }

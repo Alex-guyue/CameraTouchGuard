@@ -323,27 +323,11 @@ class GuardService : Service() {
                     " raw=" + rawBmp.width + "x" + rawBmp.height + " screen=" + screenBmp.width + "x" + screenBmp.height)
             }
             main.post {
-                if (vdActive && VDGuardActivity.instance != null) {
-                    // VD 模式：实时帧模糊底图直达宿主实例（独立系统）
-                    val act = VDGuardActivity.instance
-                    act?.panelIsland?.setGlassBackdrop(blurBmp, rawBmp)
-                    if (!vdGlassDelivered) {
-                        vdGlassDelivered = true
-                        ErrorLog.log("VD", "实时玻璃底图已送达宿主面板（blur=" + blurBmp.width + "x" + blurBmp.height + "）")
-                    }
-                    act?.pillIsland?.setScreenGlass(
-                        screenBmp,
-                        ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt(),
-                        (10 * density).toInt(),
-                        resources.displayMetrics.widthPixels, screenHPx
-                    )
-                } else {
-                    islandView?.setGlassBackdrop(blurBmp, rawBmp)
-                    pillView?.setScreenGlass(
-                        screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
-                        resources.displayMetrics.widthPixels, screenHPx
-                    )
-                }
+                islandView?.setGlassBackdrop(blurBmp, rawBmp)
+                pillView?.setScreenGlass(
+                    screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
+                    resources.displayMetrics.widthPixels, screenHPx
+                )
             }
             panel.recycle()
             raw.recycle()
@@ -882,7 +866,7 @@ class GuardService : Service() {
                         if (state == STATE_ARMED) act?.showHostPill((230 * density).toInt(), (56 * density).toInt())
                     }
                 } else {
-                    detachWindow(panel)
+                    detachWindow(panel as? View)
                     if (state == STATE_ARMED) pillView?.showFluid()
                 }
             }
@@ -1011,7 +995,7 @@ class GuardService : Service() {
      * 展开拦截：添加覆盖半屏的拦截窗与流体云面板。
      * pulledPanel 非空时为"流体云下拉手势"路径——面板窗口已随拖动创建并跟手，直接接管。
      */
-    private fun engage(reason: String, pulledPanel: DynamicIslandView? = null) {
+    private fun engage(reason: String, pulledPanel: com.cameratouchguard.app.guard.PullTarget? = null) {
         if (state != STATE_ARMED || interceptView != null) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
@@ -1047,8 +1031,8 @@ class GuardService : Service() {
         }
 
         if (pulledPanel != null) {
-            // 下拉手势路径：进度已跟手，接管后展开到全屏
-            islandView = pulledPanel
+            // 下拉手势路径：进度已跟手，接管后展开到全屏（仅悬浮窗模式有窗口实体）
+            islandView = pulledPanel as? DynamicIslandView
             lpIsland = pullLp
             pullLp = null
             pulledPanel.expand()
@@ -1446,7 +1430,6 @@ class GuardService : Service() {
             try { VDGuardActivity.instance?.hideHostUi() } catch (_: Throwable) {}
             try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
         }
-        vdGlassDelivered = false
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
