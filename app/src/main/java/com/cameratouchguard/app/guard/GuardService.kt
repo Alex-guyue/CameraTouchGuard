@@ -195,7 +195,7 @@ class GuardService : Service() {
         try {
             val screenBmp = frame.copy(Bitmap.Config.ARGB_8888, false)
             main.post {
-                val act = VDGuardActivity.instance ?: return@main.post
+                val act = VDGuardActivity.instance ?: return@post
                 val x = ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt()
                 val y = (10 * density).toInt()
                 act.pillIsland.setScreenGlass(screenBmp, x, y, resources.displayMetrics.widthPixels, screenHPx)
