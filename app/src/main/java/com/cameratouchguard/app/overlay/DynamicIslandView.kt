@@ -167,7 +167,7 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     }
 
     /** 收起形变（贝塞尔缓动），结束后回调 */
-    override fun collapse(onEnd: (() -> Unit)? = null) {
+    override fun collapse(onEnd: (() -> Unit)?) {
         animateTo(0f, 280L, collapseEase, onEnd)
     }
 
