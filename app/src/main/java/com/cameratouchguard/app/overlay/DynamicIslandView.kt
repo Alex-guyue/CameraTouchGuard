@@ -157,17 +157,17 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     }
 
     /** 跟手拖动：直接设进度（无插值） */
-    fun setPullProgress(p: Float) {
+    override fun setPullProgress(p: Float) {
         animator?.cancel()
         setProgressInternal(p.coerceIn(0f, 1f))
     }
 
-    fun expand() {
+    override fun expand() {
         animateTo(1f, 320L, expandEase, null)
     }
 
     /** 收起形变（贝塞尔缓动），结束后回调 */
-    fun collapse(onEnd: (() -> Unit)? = null) {
+    override fun collapse(onEnd: (() -> Unit)? = null) {
         animateTo(0f, 280L, collapseEase, onEnd)
     }
 

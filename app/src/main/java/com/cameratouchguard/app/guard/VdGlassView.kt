@@ -21,10 +21,12 @@ import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.ImageView
+import com.cameratouchguard.app.R
 
 /** 下拉跟手目标（VD 玻璃控件与悬浮窗 DynamicIslandView 共用最小接口） */
 interface PullTarget {
     fun setPullProgress(p: Float)
+    fun expand()
     fun collapse(onEnd: (() -> Unit)? = null)
 }
 
@@ -111,8 +113,8 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             pane.setRenderEffect(RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP))
         }
         glassWrap.addView(pane, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
-        addView(glassWrap, LayoutParams(LayoutParams.MATCH_PARENT, 0))
-        addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, 0))
+        addView(glassWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = View.GONE
     }
 
