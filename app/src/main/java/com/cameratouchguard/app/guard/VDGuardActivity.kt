@@ -75,12 +75,14 @@ class VDGuardActivity : Activity() {
         }
         pillIsland = DynamicIslandView(this).also {
             commonInit(it)
+            it.setBodyAlphaScale(0.55f)  // 胶囊磨砂质感（与悬浮窗胶囊一致）
             it.visibility = View.GONE
             it.elevation = 8 * resources.displayMetrics.density
             root.addView(it, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         }
         panelIsland = DynamicIslandView(this).also {
             commonInit(it)
+            // 面板保持默认 1f：顶部完全不透明（模糊+染色为底），向下渐变透明——悬浮窗面板即此参数
             it.visibility = View.GONE
             it.elevation = 8 * resources.displayMetrics.density
             root.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 0))

@@ -1038,6 +1038,7 @@ class GuardService : Service() {
         GuardBus.guardState = GuardBus.STATE_ENGAGED
         if (vdActive && VDGuardActivity.instance != null) {
             // VD 模式：面板 = 宿主内独立实例（实时帧模糊底图由 applyLiveBackdrop 直达）
+            removePill()  // 清残留悬浮胶囊（防两套流体云干架）
             main.post {
                 val act = VDGuardActivity.instance
                 if (act != null) {
@@ -1691,17 +1692,11 @@ class GuardService : Service() {
                 if (animIsland === iv) animIsland = null
                 // 关键守卫：只有仍处于"武装待命"才恢复胶囊。
                 // 若动画期间已离开相机（state=IDLE），绝不创建孤儿胶囊
-                if (state == STATE_ARMED) {
-                    if (vdActive) {
-                        val act = VDGuardActivity.instance
-                        if (act != null) act.setModePill((230 * density).toInt(), (56 * density).toInt(), 10)
-                        else showPill()
-                    } else {
-                        showPill()
-                    }
-                }
+                if (state == STATE_ARMED && !vdActive) showPill()
+                // VD 模式回胶囊由函数头部 VD 分支处理（showHostPill），这里绝不创建悬浮窗
             }
-        } else if (state == STATE_ARMED) {
+        } else if (state == STATE_ARMED && !vdActive) {
+            // VD 模式 islandView 恒为 null：此前无门控走到这里 → 每次解除都弹悬浮窗胶囊（与宿主控件干架）
             showPill()
         }
         streamActive = false
