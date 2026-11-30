@@ -467,6 +467,41 @@ half4 main(float2 fragCoord) {
                 }
                 val y0 = if (bottomAnchored) r.bottom else r.top
                 val y1 = if (bottomAnchored) r.top else r.bottom
+                if (gb != null && !gb.isRecycled && canvas.isHardwareAccelerated) {
+                    // 底图可用但 AGSL 不可用：位图直绘——顶部完全不透明（重模糊玻璃）→ 向下渐变透明，
+                    // 观感与 AGSL 一致，杜绝"半透明叠加可见"（此前回退是淡染色假玻璃）
+                    try {
+                        val bs = BitmapShader(gb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                        val m = android.graphics.Matrix()
+                        m.setScale(r.width() / gb.width.toFloat(), r.height() / gb.height.toFloat())
+                        m.postTranslate(r.left, r.top)
+                        bs.setLocalMatrix(m)
+                        val fadeStart = if (bottomAnchored) r.bottom else r.top
+                        val fadeEnd = fadeStart + 56f * dp * 2.2f
+                        val sc = canvas.saveLayer(r.left, r.top, r.right, r.bottom, null)
+                        paint.shader = bs
+                        paint.color = Color.WHITE
+                        canvas.drawPath(path, paint)
+                        paint.shader = LinearGradient(
+                            0f, fadeStart, 0f, fadeEnd,
+                            intArrayOf(Color.WHITE, 0x00FFFFFF),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                        paint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+                        canvas.drawPath(path, paint)
+                        paint.xfermode = null
+                        paint.shader = null
+                        canvas.restoreToCount(sc)
+                        drawExitBar(canvas, r)
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 1f * dp
+                        paint.color = applyAlpha(Color.WHITE, 0.10f)
+                        canvas.drawPath(path, paint)
+                        paint.style = Paint.Style.FILL
+                        return
+                    } catch (_: Throwable) {}
+                }
                 if (compositorMode) {
                     // 组合器在窗口背后实时模糊（自排除自身内容）：染色衬托真模糊
                     paint.shader = LinearGradient(

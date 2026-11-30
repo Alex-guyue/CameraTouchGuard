@@ -188,6 +188,7 @@ class GuardService : Service() {
     fun isPulling(): Boolean = pillPulling
 
     private var vdPillGlassApplied = false
+    private var vdGlassDelivered = false
     private var vdPillGlassLast = 0L
 
     /** VD 武装期胶囊玻璃底图：从镜像帧持续更新（400ms 节流；黑帧跳过；下拉手势中暂停）。
@@ -372,6 +373,10 @@ class GuardService : Service() {
                     // VD 模式：实时帧模糊底图直达宿主实例（独立系统）
                     val act = VDGuardActivity.instance
                     act?.panelIsland?.setGlassBackdrop(blurBmp, rawBmp)
+                    if (!vdGlassDelivered) {
+                        vdGlassDelivered = true
+                        ErrorLog.log("VD", "实时玻璃底图已送达宿主面板（blur=" + blurBmp.width + "x" + blurBmp.height + "）")
+                    }
                     act?.pillIsland?.setScreenGlass(
                         screenBmp,
                         ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt(),
@@ -1502,6 +1507,7 @@ class GuardService : Service() {
         vdPillIsland = null
         vdPanelIsland = null
         vdPillGlassApplied = false
+        vdGlassDelivered = false
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
