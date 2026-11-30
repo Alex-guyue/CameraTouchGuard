@@ -184,6 +184,28 @@ class GuardService : Service() {
     }
 
     /** Lab 手动覆盖即时生效：开=强制对调；关=清决策回到自动自检 */
+    fun isArmed(): Boolean = state == STATE_ARMED
+
+    private var vdPillGlassApplied = false
+
+    /** VD 武装期胶囊玻璃底图：用镜像首帧构建（内容=虚拟屏真实画面，替代主屏截图自反馈） */
+    private fun applyVdPillGlassOnce(frame: Bitmap) {
+        if (vdPillGlassApplied || state != STATE_ARMED || !vdActive) return
+        vdPillGlassApplied = true
+        try {
+            val screenBmp = frame.copy(Bitmap.Config.ARGB_8888, false)
+            main.post {
+                val act = VDGuardActivity.instance ?: return@main.post
+                val x = ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt()
+                val y = (10 * density).toInt()
+                act.pillIsland.setScreenGlass(screenBmp, x, y, resources.displayMetrics.widthPixels, screenHPx)
+                ErrorLog.log("VD", "胶囊玻璃底图（镜像首帧）已应用")
+            }
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "胶囊玻璃底图构建失败", t)
+        }
+    }
+
     fun applyManualSwap(on: Boolean) {
         vdSwapDecided = if (on) true else null
     }
@@ -715,12 +737,13 @@ class GuardService : Service() {
             // VD 模式：宿主内独立胶囊实例（两套系统之一；样式引擎同源、生命周期/挂载完全独立）
             val act0 = VDGuardActivity.instance
             if (act0 != null) {
+                vdPillGlassApplied = false
                 main.post {
+                    act0.pillIsland.setOnTouchListener(pillTouchListener)
                     act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
                     vdPillIsland = act0.pillIsland
                     vdPanelIsland = act0.panelIsland
                 }
-                captureBackdrop()
             } else {
                 ErrorLog.warn("Guard", "VD 模式但宿主不在，胶囊走悬浮窗回退")
                 captureBackdrop()
@@ -827,6 +850,16 @@ class GuardService : Service() {
     private fun beginPull() {
         pillPulling = true
         pullProgress = 0f
+        if (vdActive && VDGuardActivity.instance != null) {
+            val act = VDGuardActivity.instance
+            pullPanel = act?.panelIsland
+            main.post {
+                act?.showHostPullPanel(halfHeightPx, prefs.inverted)
+                act?.hidePillDirect()
+            }
+            ErrorLog.log("Guard", "流体云下拉手势开始（VD 宿主面板）")
+            return
+        }
         val manager = wm ?: return
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         // 局部变量承载 lp（类级可变字段不做智能转换，直接传参会是可空类型）
@@ -863,8 +896,16 @@ class GuardService : Service() {
             engage("流体云下拉手势", panel)
         } else {
             panel.collapse {
-                detachWindow(panel)
-                if (state == STATE_ARMED) pillView?.showFluid()
+                if (vdActive) {
+                    main.post {
+                        val act = VDGuardActivity.instance
+                        act?.hideHostUi()
+                        if (state == STATE_ARMED) act?.showHostPill((230 * density).toInt(), (56 * density).toInt())
+                    }
+                } else {
+                    detachWindow(panel)
+                    if (state == STATE_ARMED) pillView?.showFluid()
+                }
             }
         }
         pullLp = null
@@ -1001,6 +1042,7 @@ class GuardService : Service() {
                 val act = VDGuardActivity.instance
                 if (act != null) {
                     act.showHostPanel(halfHeightPx, prefs.inverted)
+                    act.addHostIntercept(InterceptView(this), halfHeightPx, prefs.inverted)
                     main.postDelayed({
                         ErrorLog.log("VD", "宿主UI状态：" + (VDGuardActivity.instance?.uiState() ?: "宿主已销毁"))
                     }, 2500)
@@ -1223,6 +1265,7 @@ class GuardService : Service() {
                                 ErrorLog.log("VD", "镜像首帧（硬件缓冲路径）" + hwBmp.width + "x" + hwBmp.height)
                                 startColorCalibration()
                             }
+                            main.post { try { applyVdPillGlassOnce(hwBmp) } catch (_: Throwable) {} }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                                 if (state == STATE_ENGAGED) {
@@ -1266,6 +1309,7 @@ class GuardService : Service() {
                         ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
                         startColorCalibration()
                     }
+                    main.post { try { applyVdPillGlassOnce(bmp) } catch (_: Throwable) {} }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { applyLiveBackdrop(bmp) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
@@ -1433,6 +1477,7 @@ class GuardService : Service() {
         }
         vdPillIsland = null
         vdPanelIsland = null
+        vdPillGlassApplied = false
         ErrorLog.log("VD", "虚拟屏已释放")
     }
 
@@ -1622,7 +1667,11 @@ class GuardService : Service() {
      */
     private fun disengage(reason: String = "手掌移开") {
         if (vdActive && VDGuardActivity.instance != null) {
-            main.post { VDGuardActivity.instance?.showHostPill((230 * density).toInt(), (56 * density).toInt()) }
+            main.post {
+                val act = VDGuardActivity.instance
+                act?.removeHostIntercept()
+                act?.showHostPill((230 * density).toInt(), (56 * density).toInt())
+            }
         }
         compositorBlurOff()
         if (state != STATE_ENGAGED) return

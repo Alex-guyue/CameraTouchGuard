@@ -29,6 +29,7 @@ class VDGuardActivity : Activity() {
     lateinit var pillIsland: DynamicIslandView    // 宿主独立胶囊
     lateinit var panelIsland: DynamicIslandView   // 宿主独立面板
         private set
+    private lateinit var rootLayout: FrameLayout
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
     private var halfHpx = 0
     private var pendingFrame: Bitmap? = null
@@ -51,7 +52,7 @@ class VDGuardActivity : Activity() {
         } catch (_: Throwable) {}
         applyBars()
 
-        val root = FrameLayout(this)
+        val root = FrameLayout(this).also { rootLayout = it }
         mirror = android.widget.ImageView(this).apply {
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         }
@@ -107,6 +108,46 @@ class VDGuardActivity : Activity() {
         } catch (t: Throwable) { ErrorLog.err("VD", "宿主胶囊显示失败", t) }
     }
 
+    /** 拉起中的面板：可见但进度 0，不展开（跟手用） */
+    fun showHostPullPanel(halfH: Int, inverted: Boolean) {
+        try {
+            halfHpx = halfH
+            val lp = panelIsland.layoutParams as FrameLayout.LayoutParams
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.height = halfH
+            lp.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            lp.topMargin = 0
+            panelIsland.layoutParams = lp
+            panelIsland.visibility = View.VISIBLE
+            panelIsland.alpha = 1f
+            panelIsland.scaleX = 1f; panelIsland.scaleY = 1f
+            panelIsland.setPullProgress(0f)
+        } catch (t: Throwable) { ErrorLog.err("VD", "拉起面板失败", t) }
+    }
+
+    fun hidePillDirect() {
+        try { pillIsland.visibility = View.GONE } catch (_: Throwable) {}
+    }
+
+    private var hostIntercept: View? = null
+
+    /** 拦截层（含上拉收起手势）作为宿主子视图挂载在面板之上 */
+    fun addHostIntercept(v: View, halfH: Int, inverted: Boolean) {
+        try {
+            removeHostIntercept()
+            hostIntercept = v
+            v.elevation = 12 * resources.displayMetrics.density
+            rootLayout.addView(v, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, halfH,
+                if (inverted) Gravity.BOTTOM else Gravity.TOP))
+        } catch (t: Throwable) { ErrorLog.err("VD", "拦截层挂载失败", t) }
+    }
+
+    fun removeHostIntercept() {
+        try { hostIntercept?.let { rootLayout.removeView(it) } } catch (_: Throwable) {}
+        hostIntercept = null
+    }
+
     /** 宿主独立面板 */
     fun showHostPanel(halfH: Int, inverted: Boolean) {
         try {
@@ -130,6 +171,7 @@ class VDGuardActivity : Activity() {
     fun hideHostUi() {
         try { pillIsland.visibility = View.GONE } catch (_: Throwable) {}
         try { panelIsland.visibility = View.GONE } catch (_: Throwable) {}
+        removeHostIntercept()
     }
 
     /** UI 状态探针（诊断"控件不显示"类问题：可见性/透明度/尺寸/挂载状态全量落盘） */
@@ -186,11 +228,23 @@ class VDGuardActivity : Activity() {
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         val svc = GuardService.instance
         if (svc != null) {
-            // ENGAGED 且触点落在面板区 => 守护吞掉（不透传）
-            val panelTop = if (svc.isInverted()) svc.screenH() - halfHpx else 0
-            val inPanel = svc.isEngaged() &&
-                ev.y >= panelTop && ev.y <= panelTop + halfHpx && panelIsland.progress > 0.5f
-            if (inPanel) return true
+            // ENGAGED：面板区触摸交拦截层（守护判定 + 边缘横条上拉收起手势）
+            if (svc.isEngaged() && hostIntercept != null && halfHpx > 0) {
+                val panelTop = if (svc.isInverted()) svc.screenH() - halfHpx else 0
+                if (ev.y >= panelTop && ev.y <= panelTop + halfHpx) {
+                    return hostIntercept!!.dispatchTouchEvent(ev)
+                }
+            }
+            // ARMED：胶囊区触摸交胶囊实例（下拉展开手势）
+            if (svc.isArmed()) {
+                val loc = IntArray(2)
+                pillIsland.getLocationOnScreen(loc)
+                val pad = 24 * resources.displayMetrics.density
+                if (ev.rawX >= loc[0] - pad && ev.rawX <= loc[0] + pillIsland.width + pad &&
+                    ev.rawY >= loc[1] - pad && ev.rawY <= loc[1] + pillIsland.height + pad) {
+                    return pillIsland.dispatchTouchEvent(ev)
+                }
+            }
             // 其余全部注入虚拟屏（透传）
             if (svc.injectToVd(ev)) return true
         }
