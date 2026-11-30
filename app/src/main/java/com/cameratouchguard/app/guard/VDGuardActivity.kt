@@ -237,6 +237,10 @@ class VDGuardActivity : Activity() {
                     return hostIntercept!!.dispatchTouchEvent(ev)
                 }
             }
+            // ARMED：下拉进行中 → 全程路由胶囊实例（手指可越过胶囊区域，跟手到底）
+            if (svc.isArmed() && svc.isPulling()) {
+                return pillIsland.dispatchTouchEvent(ev)
+            }
             // ARMED：胶囊区触摸交胶囊实例（下拉展开手势）
             if (svc.isArmed()) {
                 val loc = IntArray(2)

@@ -185,24 +185,47 @@ class GuardService : Service() {
 
     /** Lab 手动覆盖即时生效：开=强制对调；关=清决策回到自动自检 */
     fun isArmed(): Boolean = state == STATE_ARMED
+    fun isPulling(): Boolean = pillPulling
 
     private var vdPillGlassApplied = false
+    private var vdPillGlassLast = 0L
 
-    /** VD 武装期胶囊玻璃底图：用镜像首帧构建（内容=虚拟屏真实画面，替代主屏截图自反馈） */
-    private fun applyVdPillGlassOnce(frame: Bitmap) {
-        if (vdPillGlassApplied || state != STATE_ARMED || !vdActive) return
-        vdPillGlassApplied = true
+    /** VD 武装期胶囊玻璃底图：从镜像帧持续更新（400ms 节流；黑帧跳过；下拉手势中暂停）。
+     *  首帧常为黑屏（相机启动中），一次性取样会固化黑底图 → 改为持续更新直到取到真实画面。 */
+    private fun maybeUpdateVdPillGlass(frame: Bitmap, isHw: Boolean) {
+        if (!vdActive || state != STATE_ARMED || vdCalibHold || pillPulling) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - vdPillGlassLast < (if (vdPillGlassApplied) 400L else 150L)) return
+        vdPillGlassLast = now
+        var soft: Bitmap? = null
         try {
-            val screenBmp = frame.copy(Bitmap.Config.ARGB_8888, false)
+            soft = if (isHw) frame.copy(Bitmap.Config.ARGB_8888, false) else frame
+            // 黑帧检测：5 点采样最大亮度 < 16 视为相机未出画，不更新（保留上次底图）
+            val w = soft.width; val h = soft.height
+            var bright = 0
+            val xs = intArrayOf(w / 4, w / 2, w / 2, w * 3 / 4, w / 2)
+            val ys = intArrayOf(h / 4, h / 4, h / 2, h * 3 / 4, h * 3 / 4)
+            for (i in xs.indices) {
+                val p = soft.getPixel(xs[i], ys[i])
+                bright = maxOf(bright, maxOf((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF))
+            }
+            if (bright < 16) return
+            val screenBmp = if (isHw) soft else frame.copy(Bitmap.Config.ARGB_8888, false)
+            if (isHw) soft = null
             main.post {
                 val act = VDGuardActivity.instance ?: return@post
                 val x = ((resources.displayMetrics.widthPixels - 230 * density) / 2f).toInt()
                 val y = (10 * density).toInt()
                 act.pillIsland.setScreenGlass(screenBmp, x, y, resources.displayMetrics.widthPixels, screenHPx)
-                ErrorLog.log("VD", "胶囊玻璃底图（镜像首帧）已应用")
+                if (!vdPillGlassApplied) {
+                    vdPillGlassApplied = true
+                    ErrorLog.log("VD", "胶囊玻璃底图已应用（非黑帧，亮度=$bright）")
+                }
             }
         } catch (t: Throwable) {
-            ErrorLog.err("VD", "胶囊玻璃底图构建失败", t)
+            ErrorLog.err("VD", "胶囊玻璃底图更新失败", t)
+        } finally {
+            if (isHw && soft != null) try { soft.recycle() } catch (_: Throwable) {}
         }
     }
 
@@ -1266,7 +1289,7 @@ class GuardService : Service() {
                                 ErrorLog.log("VD", "镜像首帧（硬件缓冲路径）" + hwBmp.width + "x" + hwBmp.height)
                                 startColorCalibration()
                             }
-                            main.post { try { applyVdPillGlassOnce(hwBmp) } catch (_: Throwable) {} }
+                            main.post { try { maybeUpdateVdPillGlass(hwBmp, true) } catch (_: Throwable) {} }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                                 if (state == STATE_ENGAGED) {
@@ -1310,7 +1333,7 @@ class GuardService : Service() {
                         ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
                         startColorCalibration()
                     }
-                    main.post { try { applyVdPillGlassOnce(bmp) } catch (_: Throwable) {} }
+                    main.post { try { maybeUpdateVdPillGlass(bmp, false) } catch (_: Throwable) {} }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { applyLiveBackdrop(bmp) } catch (t: Throwable) { ErrorLog.err("VD", "底图管线失败", t) }
