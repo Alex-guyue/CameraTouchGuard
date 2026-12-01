@@ -51,6 +51,25 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         const val MODE_PILL = 1
         const val MODE_PANEL = 2
 
+        /** 黑底 AGSL：纯黑 pane × 反向渐变（顶部 0~0.30h 不透明黑帽 → 0.90h 全透明）。
+         *  独立底层：alpha 仅由自身渐变决定，不受整体透明参数影响。
+         *  与锐利层同步渐变：黑渐隐+锐利渐显=渐变清晰；黑底保证顶部帽绝对不透明（设备无关兜底）。 */
+        private const val BLACK_AGSL =
+            "uniform shader uContent;\n" +
+            "uniform float uOffsetPx;\n" +
+            "uniform float uHeightPx;\n" +
+            "uniform float uInverted;\n" +
+            "uniform float uEnabled;\n" +
+            "half4 main(float2 p) {\n" +
+            "    half4 c = uContent.eval(p);\n" +
+            "    if (uEnabled < 0.5) { return half4(c.rgb, 0.0); }\n" +
+            "    float k = (p.y - uOffsetPx) / max(uHeightPx, 1.0);\n" +
+            "    k = clamp(k, 0.0, 1.0);\n" +
+            "    if (uInverted > 0.5) { k = 1.0 - k; }\n" +
+            "    float a = 1.0 - smoothstep(0.30, 0.90, k);\n" +
+            "    return half4(c.rgb, c.a * a);\n" +
+            "}"
+
         /** 渐变透明 AGSL：uContent=pane 内容（锐利镜像），按面板纵向位置输出 alpha。
          *  k=0（面板顶/锚定边）→ sharp=0（模糊主导）；smoothstep 0.22→0.60 渐显；k=1 → sharp=1（全清晰）。 */
         private const val FADE_AGSL =
@@ -65,7 +84,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             "    float k = (p.y - uOffsetPx) / max(uHeightPx, 1.0);\n" +
             "    k = clamp(k, 0.0, 1.0);\n" +
             "    if (uInverted > 0.5) { k = 1.0 - k; }\n" +
-            "    float a = smoothstep(0.30, 0.85, k);\n" +
+            "    float a = smoothstep(0.30, 0.90, k);\n" +
             "    return half4(c.rgb, c.a * a);\n" +
             "}"
     }
@@ -79,6 +98,8 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     private val textLayer = TextLayer(context)
 
     private var fadeShader: RuntimeShader? = null
+    private var blackShader: RuntimeShader? = null
+    private val blackPane = BlackDrawInner(context)
 
     var mode = MODE_HIDDEN
         private set
@@ -119,11 +140,31 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 fadeShader = null
             }
         }
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val bsh = RuntimeShader(BLACK_AGSL)
+                bsh.setFloatUniform("uOffsetPx", 0f)
+                bsh.setFloatUniform("uHeightPx", screenH.toFloat())
+                bsh.setFloatUniform("uInverted", 0f)
+                bsh.setFloatUniform("uEnabled", 0f)
+                blackShader = bsh
+                // 直接子视图 + RuntimeShaderEffect（与 paneSharp 同路径，v22/v23 已验证生效）
+                blackPane.setRenderEffect(
+                    RenderEffect.createRuntimeShaderEffect(bsh, "uContent")
+                )
+            } catch (_: Throwable) {
+                blackShader = null
+            }
+        }
+        if (blackShader == null) blackPane.visibility = View.GONE  // 着色器不可用→无黑底（退化 v23）
         // 关键：模糊 pane 必须在 LAYER_TYPE_HARDWARE 包裹层内——本机 RenderEffect 对直接子视图不生效（v22 教训）
         blurWrap.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         blurWrap.clipChildren = false
         blurWrap.clipToPadding = false
         blurWrap.addView(paneBlur, LayoutParams(LayoutParams.MATCH_PARENT, screenH,
+            if (inverted) Gravity.BOTTOM else Gravity.TOP))
+        // 层序（底→顶）：黑底 → 模糊 → 锐利渐变 → 文字/边框
+        addView(blackPane, LayoutParams(LayoutParams.MATCH_PARENT, screenH,
             if (inverted) Gravity.BOTTOM else Gravity.TOP))
         addView(blurWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(paneSharp, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
@@ -217,6 +258,13 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         return hitPill(e.rawX, e.rawY, 0f)
     }
 
+    /** 黑底 pane：onDraw 画纯黑作为 AGSL 的 uContent 输入，alpha 完全由 BLACK_AGSL 渐变决定（独立底层） */
+    private inner class BlackDrawInner(context: Context) : View(context) {
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawColor(Color.BLACK)
+        }
+    }
+
     private fun animateTo(target: Float, duration: Long, onEnd: (() -> Unit)? = null) {
         animator?.cancel()
         val from = progress
@@ -240,13 +288,24 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
 
     /** 渐变 uniform 同步：uOffsetPx=面板锚定边在 pane 坐标系的位置 */
     private fun setFade(enabled: Boolean, heightPx: Float) {
-        val sh = fadeShader ?: return
+        val offset = if (inverted) (screenH - heightPx).toFloat() else 0f
+        val inv = if (inverted) 1f else 0f
+        val en = if (enabled) 1f else 0f
         try {
-            val offset = if (inverted) (screenH - heightPx).toFloat() else 0f
-            sh.setFloatUniform("uOffsetPx", offset)
-            sh.setFloatUniform("uHeightPx", heightPx)
-            sh.setFloatUniform("uInverted", if (inverted) 1f else 0f)
-            sh.setFloatUniform("uEnabled", if (enabled) 1f else 0f)
+            fadeShader?.let { sh ->
+                sh.setFloatUniform("uOffsetPx", offset)
+                sh.setFloatUniform("uHeightPx", heightPx)
+                sh.setFloatUniform("uInverted", inv)
+                sh.setFloatUniform("uEnabled", en)
+            }
+        } catch (_: Throwable) {}
+        try {
+            blackShader?.let { sh ->
+                sh.setFloatUniform("uOffsetPx", offset)
+                sh.setFloatUniform("uHeightPx", heightPx)
+                sh.setFloatUniform("uInverted", inv)
+                sh.setFloatUniform("uEnabled", en)
+            }
         } catch (_: Throwable) {}
     }
 
@@ -269,6 +328,10 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         (paneBlur.layoutParams as? LayoutParams)?.let {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             paneBlur.layoutParams = it
+        }
+        (blackPane.layoutParams as? LayoutParams)?.let {
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            blackPane.layoutParams = it
         }
     }
 
@@ -329,8 +392,13 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
         private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f * dp
-            color = 0x46FFFFFF
+            strokeWidth = 2f * dp
+            color = 0x59FFFFFF
+        }
+        private val edgeGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f * dp
+            color = 0x1FFFFFFF
         }
         private val edgeDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -391,6 +459,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 canvas.translate(0.75f * dp, 0.75f * dp)
                 canvas.drawPath(p, edgeDarkPaint)
                 canvas.restore()
+                canvas.drawPath(p, edgeGlowPaint)
                 canvas.drawPath(p, edgeLightPaint)
             }
 
