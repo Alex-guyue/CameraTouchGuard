@@ -416,8 +416,8 @@ class GuardService : Service() {
 
     /** 玻璃帧喂给宿主（后台构建，主线程直显） */
     private fun feedVdGlass(frame: Bitmap, hwCopyNeeded: Boolean) {
-        blurHandler ?: return
-        blurHandler.post {
+        val bh = blurHandler ?: return
+        bh.post {
             try {
                 val soft = if (hwCopyNeeded) frame.copy(Bitmap.Config.ARGB_8888, false) else frame
                 val glass = buildVdGlass(soft, state != STATE_ENGAGED)
