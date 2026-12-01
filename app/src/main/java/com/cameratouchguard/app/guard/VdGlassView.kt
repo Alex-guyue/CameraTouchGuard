@@ -3,22 +3,23 @@ package com.cameratouchguard.app.guard
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.cameratouchguard.app.R
-import kotlin.math.abs
 import kotlin.random.Random
 
 /**
@@ -31,18 +32,16 @@ interface PullTarget {
 }
 
 /**
- * VD 模式专用液态玻璃控件（与悬浮窗系统完全独立的第二套实现，定版样式复刻）。
+ * VD 模式专用液态玻璃控件（与悬浮窗系统完全独立的第二套实现）。
  *
- * 渐变模糊（GPU）：双层 RenderEffect 高斯——重模糊层（顶部主导，0.55h 渐隐）+
- * 轻模糊层（基线铺垫，0.9h 渐隐）→ 顶部重磨砂、向下逐渐清晰；
- * 液态玻璃质感：亚克力染色（顶浓下淡）+ 轮廓光（外白内暗双描边）+ 磨砂噪点；
- * 底部全透明（所有层 alpha 渐变归零 → 露出锐利镜像 = 逐渐清晰）。
- * 实时帧每帧直达（与镜像同一 Bitmap 引用，零拷贝零节流，全帧率）。
- *
+ * 模糊层 = RenderEffect.createBlurEffect（原生 GPU 高斯，实测定版观感）；
+ * 渐变 = 上层锐利镜像 pane 经 AGSL RuntimeShaderEffect 逐像素调 alpha（API 33+）：
+ *        面板顶部 sharp=0（纯重模糊玻璃帽）→ 0.22h~0.6h smoothstep 渐显 → 底部 sharp=1
+ *        （锐利画面完全盖住模糊层=视觉全透明），不依赖 DST_IN/层合成，设备无关。
  * 结构：
  *   VdGlassView（轮廓形变胶囊↔面板，clipToOutline）
- *     ├─ glassLightWrap（HW 层：轻模糊 + DST_IN 基线渐变）
- *     ├─ glassHeavyWrap（HW 层：重模糊 + DST_IN 顶部渐变）
+ *     ├─ paneBlur（GPU 高斯模糊，全 alpha）
+ *     ├─ paneSharp（锐利镜像 + AGSL 渐变 alpha，盖在模糊上=渐变清晰）
  *     └─ textLayer（染色/噪点/轮廓光/文字/退出条，不参与模糊）
  */
 class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
@@ -51,12 +50,34 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         const val MODE_HIDDEN = 0
         const val MODE_PILL = 1
         const val MODE_PANEL = 2
+
+        /** 渐变透明 AGSL：uContent=pane 内容（锐利镜像），按面板纵向位置输出 alpha。
+         *  k=0（面板顶/锚定边）→ sharp=0（模糊主导）；smoothstep 0.22→0.60 渐显；k=1 → sharp=1（全清晰）。 */
+        private const val FADE_AGSL =
+            "uniform shader uContent;\n" +
+            "uniform float uOffsetPx;\n" +
+            "uniform float uHeightPx;\n" +
+            "uniform float uInverted;\n" +
+            "uniform float uEnabled;\n" +
+            "half4 main(float2 p) {\n" +
+            "    half4 c = uContent.eval(p);\n" +
+            "    if (uEnabled < 0.5) { return half4(c.rgb, 0.0); }\n" +
+            "    float k = (p.y - uOffsetPx) / max(uHeightPx, 1.0);\n" +
+            "    k = clamp(k, 0.0, 1.0);\n" +
+            "    if (uInverted > 0.5) { k = 1.0 - k; }\n" +
+            "    float a = smoothstep(0.22, 0.60, k);\n" +
+            "    return half4(c.rgb, c.a * a);\n" +
+            "}"
     }
 
     private val dp = context.resources.displayMetrics.density
+    private val screenH = context.resources.displayMetrics.heightPixels
 
-    private val pane = ImageView(context)
+    private val paneBlur = ImageView(context)
+    private val paneSharp = ImageView(context)
     private val textLayer = TextLayer(context)
+
+    private var fadeShader: RuntimeShader? = null
 
     var mode = MODE_HIDDEN
         private set
@@ -67,8 +88,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     private var inverted = false
     private var animator: ValueAnimator? = null
 
-    private var noiseShader: BitmapShader? = null
-
     init {
         clipToOutline = true
         outlineProvider = object : ViewOutlineProvider() {
@@ -77,17 +96,38 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 if (p != null) outline.setPath(p) else outline.setRect(0, 0, view.width, view.height)
             }
         }
-        pane.scaleType = ImageView.ScaleType.FIT_CENTER
-        // 玻璃 = 定版渐变模糊管线（buildVdGlass）产出的位图：顶部重模糊不透明→向下渐清晰→底部全透明，
-        // alpha 全部烘焙在位图里，普通 ImageView 直显——不依赖设备合成器的 DST_IN/层行为
-        addView(pane, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        paneBlur.scaleType = ImageView.ScaleType.FIT_CENTER
+        paneSharp.scaleType = ImageView.ScaleType.FIT_CENTER
+        if (Build.VERSION.SDK_INT >= 31) {
+            paneBlur.setRenderEffect(
+                RenderEffect.createBlurEffect(34f * dp, 34f * dp, Shader.TileMode.CLAMP)
+            )
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val sh = RuntimeShader(FADE_AGSL)
+                sh.setFloatUniform("uOffsetPx", 0f)
+                sh.setFloatUniform("uHeightPx", screenH.toFloat())
+                sh.setFloatUniform("uInverted", 0f)
+                sh.setFloatUniform("uEnabled", 0f)
+                fadeShader = sh
+                paneSharp.setRenderEffect(
+                    RenderEffect.createRuntimeShaderEffect(sh, "uContent")
+                )
+            } catch (_: Throwable) {
+                fadeShader = null
+            }
+        }
+        addView(paneBlur, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
+        addView(paneSharp, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
         addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = View.GONE
     }
 
-    /** 玻璃帧直显（服务层每帧构建渐变模糊位图） */
+    /** 实时帧直达（与镜像同源位图引用，零拷贝零节流；模糊与锐利层同帧同步） */
     fun setGlassFrame(b: Bitmap) {
-        pane.setImageBitmap(b)
+        paneBlur.setImageBitmap(b)
+        paneSharp.setImageBitmap(b)
     }
 
     fun showPill(pw: Int, ph: Int) {
@@ -98,6 +138,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         inverted = GuardService.instance?.isInverted() ?: false
         progress = 0f
         applyGeometry(ph)
+        setFade(enabled = false, heightPx = ph.toFloat())
         visibility = View.VISIBLE
         alpha = 1f
         textLayer.progress = 0f
@@ -111,6 +152,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         inverted = inv
         progress = 0f
         applyGeometry(halfH)
+        setFade(enabled = true, heightPx = halfH.toFloat())
         visibility = View.VISIBLE
         alpha = 1f
         textLayer.progress = 0f
@@ -158,7 +200,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         val cx = loc[0] + width / 2f
         val y0 = loc[1].toFloat()
         val half = pillW / 2f + pad
-        // 面板模式下容器=halfH 全高，但胶囊形体只有 pillH 高——按形体判定，防止解除瞬间误命中
+        // 面板模式下容器=halfH 全高，但胶囊形体只有 pillH 高——按形体判定
         val bodyH = if (mode == MODE_PANEL) pillH.toFloat() else height.toFloat()
         return x >= cx - half && x <= cx + half && y >= y0 - pad && y <= y0 + bodyH + pad
     }
@@ -179,14 +221,26 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 invalidateOutline()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
-                private var done = false
+                private var fired = false
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (!done) { done = true; onEnd?.invoke() }
+                    if (!fired) { fired = true; onEnd?.invoke() }
                 }
             })
         }
         animator = a
         a.start()
+    }
+
+    /** 渐变 uniform 同步：uOffsetPx=面板锚定边在 pane 坐标系的位置 */
+    private fun setFade(enabled: Boolean, heightPx: Float) {
+        val sh = fadeShader ?: return
+        try {
+            val offset = if (inverted) (screenH - heightPx).toFloat() else 0f
+            sh.setFloatUniform("uOffsetPx", offset)
+            sh.setFloatUniform("uHeightPx", heightPx)
+            sh.setFloatUniform("uInverted", if (inverted) 1f else 0f)
+            sh.setFloatUniform("uEnabled", if (enabled) 1f else 0f)
+        } catch (_: Throwable) {}
     }
 
     private fun applyGeometry(h: Int) {
@@ -196,9 +250,16 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             layoutParams = it
         }
+        alignPane(paneBlur)
+        alignPane(paneSharp)
     }
 
-
+    private fun alignPane(pane: ImageView) {
+        (pane.layoutParams as? LayoutParams)?.let {
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            pane.layoutParams = it
+        }
+    }
 
     /** 轮廓形变：胶囊（居中 pillW×pillH）↔ 面板（全宽×容器高） */
     private fun outlinePath(): Path? {
@@ -231,20 +292,18 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
 
     private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
-    private fun noise(): BitmapShader {
-        var n = noiseShader
-        if (n == null) {
-            val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
-            val rnd = Random(7)
-            for (y in 0 until 96) for (x in 0 until 96) {
-                val v = 128 + rnd.nextInt(64) - 32
-                bmp.setPixel(x, y, Color.argb(255, v, v, v))
-            }
-            n = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-            noiseShader = n
+    private fun noise(): Shader {
+        val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        val rnd = Random(7)
+        for (y in 0 until 96) for (x in 0 until 96) {
+            val v = 128 + rnd.nextInt(64) - 32
+            bmp.setPixel(x, y, Color.argb(255, v, v, v))
         }
-        return n
+        return BitmapShaderHolder(bmp)
     }
+
+    private class BitmapShaderHolder(bmp: Bitmap) :
+        android.graphics.BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
 
     /** 文字层：亚克力染色 + 噪点 + 轮廓光 + 文字/退出条（全部不参与模糊） */
     private inner class TextLayer(ctx: Context) : View(ctx) {
@@ -255,6 +314,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         private val title = context.getString(R.string.island_expanded_title)
         private val sub = context.getString(R.string.island_expanded_sub)
 
+        private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
         private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -285,16 +345,34 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             textAlign = Paint.Align.CENTER
         }
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x48FFFFFF }
+        private var noiseReady = false
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f || mode == MODE_HIDDEN) return
 
-            // 磨砂噪点（固定纹理，稳定颗粒感；染色已烘焙在玻璃位图里，不再叠加）
-            noisePaint.shader = noise()
+            // 1) 亚克力染色：顶部浓 → 向下淡 → 底部归零（胶囊：均匀轻染）
+            val tintColors: IntArray
+            val tintPos: FloatArray
+            if (mode == MODE_PILL) {
+                tintColors = intArrayOf(0x4018181C, 0x4018181C)
+                tintPos = floatArrayOf(0f, 1f)
+            } else {
+                tintColors = intArrayOf(0x6618181C, 0x2E18181C, 0x0018181C)
+                tintPos = floatArrayOf(0f, 0.5f, 0.85f)
+            }
+            tintPaint.shader = if (!inverted) {
+                LinearGradient(0f, 0f, 0f, h, tintColors, tintPos, Shader.TileMode.CLAMP)
+            } else {
+                LinearGradient(0f, h, 0f, 0f, tintColors, tintPos, Shader.TileMode.CLAMP)
+            }
+            canvas.drawRect(0f, 0f, w, h, tintPaint)
+            tintPaint.shader = null
+
+            // 2) 磨砂噪点（固定纹理，稳定颗粒感）
+            if (!noiseReady) { noisePaint.shader = noise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
-            noisePaint.shader = null
 
             // 3) 轮廓光：外圈白高光 + 内圈暗影（玻璃厚度感）
             outlinePath()?.let { p ->

@@ -344,92 +344,6 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
-
-    private fun vflip(b: Bitmap): Bitmap {
-        val m = android.graphics.Matrix()
-        m.setScale(1f, -1f, b.width / 2f, b.height / 2f)
-        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
-    }
-
-    /** VD 玻璃帧：实时帧 → 定版渐变模糊管线（软件画布 DST_IN，无设备合成器依赖）。
-     *  顶部重模糊不透明 → 向下渐清晰 → 底部全透明，alpha 全部烘焙进位图。黑帧返回 null（保留上一帧）。
-     *  pill=true：裁胶囊区域做均匀模糊（全不透明）。 */
-    private fun buildVdGlass(frame: Bitmap, pill: Boolean): Bitmap? {
-        try {
-            val inv = prefs.inverted
-            val dw = resources.displayMetrics.widthPixels
-            val dh = resources.displayMetrics.heightPixels
-            val src: Bitmap
-            if (pill) {
-                val pw = (230 * density).toInt()
-                val ph = (56 * density).toInt()
-                val px = ((dw - pw) / 2f).toInt()
-                val py = if (inv) dh - (10 * density).toInt() - ph else (10 * density).toInt()
-                src = Bitmap.createBitmap(frame, px, py, pw, ph)
-            } else {
-                val hh = if (halfHeightPx > 0) halfHeightPx else dh / 2
-                src = Bitmap.createBitmap(frame, 0, if (inv) dh - hh else 0, dw, hh)
-            }
-            // 黑帧检测（24×24 快速采样，亮度<16 视为相机未出画）
-            val probe = Bitmap.createScaledBitmap(src, 24, 24, true)
-            var bright = 0
-            for (pt in intArrayOf(6, 12, 18)) {
-                val p2 = probe.getPixel(pt, pt)
-                bright = maxOf(bright, maxOf((p2 shr 16) and 0xFF, (p2 shr 8) and 0xFF, p2 and 0xFF))
-            }
-            probe.recycle()
-            if (bright < 16) { src.recycle(); return null }
-            if (pill) {
-                val small = Bitmap.createScaledBitmap(src, (src.width / 8).coerceAtLeast(8), (src.height / 8).coerceAtLeast(8), true)
-                val out = Bitmap.createScaledBitmap(small, src.width, src.height, true)
-                small.recycle(); src.recycle()
-                val c = Canvas(out); val p3 = Paint(Paint.ANTI_ALIAS_FLAG)
-                p3.color = Color.argb(56, 24, 24, 28)
-                c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), p3)
-                return out
-            }
-            val oriented = if (inv) vflip(src) else src
-            if (oriented !== src) src.recycle()
-            val pair = buildGlassBackdrop(oriented)
-            val blur = pair.first
-            pair.second?.recycle()
-            // 底部渐变透明：1.0 @0 → 0.9 @0.3h → 0 @0.88h（软过渡无断层，底部露锐利镜像）
-            val c = Canvas(blur)
-            val p4 = Paint(Paint.ANTI_ALIAS_FLAG)
-            p4.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            p4.shader = LinearGradient(
-                0f, 0f, 0f, blur.height.toFloat(),
-                intArrayOf(Color.WHITE, 0xE6FFFFFF.toInt(), 0x00FFFFFF),
-                floatArrayOf(0f, 0.30f, 0.88f), Shader.TileMode.CLAMP
-            )
-            c.drawRect(0f, 0f, blur.width.toFloat(), blur.height.toFloat(), p4)
-            p4.xfermode = null; p4.shader = null
-            oriented.recycle()
-            val res = if (inv) vflip(blur) else blur
-            if (res !== blur) blur.recycle()
-            return res
-        } catch (t: Throwable) {
-            ErrorLog.err("VD", "玻璃帧构建失败", t)
-            return null
-        }
-    }
-
-    /** 玻璃帧喂给宿主（后台构建，主线程直显） */
-    private fun feedVdGlass(frame: Bitmap, hwCopyNeeded: Boolean) {
-        val bh = blurHandler ?: return
-        bh.post {
-            try {
-                val soft = if (hwCopyNeeded) frame.copy(Bitmap.Config.ARGB_8888, false) else frame
-                val glass = buildVdGlass(soft, state != STATE_ENGAGED)
-                if (glass != null) {
-                    main.post { VDGuardActivity.instance?.vdGlass?.setGlassFrame(glass) }
-                }
-            } catch (t: Throwable) {
-                ErrorLog.err("VD", "玻璃帧管线失败", t)
-            }
-        }
-    }
-
     private fun buildGlassBackdrop(panel: Bitmap): Pair<Bitmap, Bitmap> {
         val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
         val amount = prefs.blurAmount.coerceIn(0f, 1f)
@@ -1329,8 +1243,8 @@ class GuardService : Service() {
                             }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setGlassFrame(hwBmp) } catch (_: Throwable) {}
                             }
-                            feedVdGlass(hwBmp, hwCopyNeeded = true)
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
                             if (vdFpsLast == 0L) vdFpsLast = t0
@@ -1365,8 +1279,8 @@ class GuardService : Service() {
                     }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setGlassFrame(bmp) } catch (_: Throwable) {}
                     }
-                    feedVdGlass(bmp, hwCopyNeeded = false)
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
                 }
