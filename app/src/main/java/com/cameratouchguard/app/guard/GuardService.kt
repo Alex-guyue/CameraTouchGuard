@@ -788,20 +788,29 @@ class GuardService : Service() {
     private var pullLp: WindowManager.LayoutParams? = null
     private var animIsland: DynamicIslandView? = null
 
+    /** 本次手势是否见过 DOWN（防止解除瞬间陈旧 MOVE 用旧 pillPullStartY 触发误下拉） */
+    private var pillTouchDownSeen = false
+    /** 解除后的触摸路由冷却（ms）：期间 ARMED 分支不路由胶囊手势 */
+    private var pillRouteBlockUntil = 0L
+    fun isPillRouteBlocked(): Boolean = android.os.SystemClock.elapsedRealtime() < pillRouteBlockUntil
+
     private val pillTouchListener = View.OnTouchListener { _, e ->
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                pillTouchDownSeen = true
                 pillPullStartY = e.rawY
                 pillPulling = false
                 true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (!pillTouchDownSeen) return@OnTouchListener true
                 val drag = (e.rawY - pillPullStartY) * if (prefs.inverted) -1f else 1f
                 if (!pillPulling && drag > 18f * density && state == STATE_ARMED) beginPull()
                 if (pillPulling) updatePull(drag)
                 true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                pillTouchDownSeen = false
                 if (pillPulling) finishPull()
                 true
             }
@@ -1656,6 +1665,9 @@ class GuardService : Service() {
         }
         streamActive = false
         prevScore = 0f
+        pillPulling = false
+        pillTouchDownSeen = false
+        pillRouteBlockUntil = android.os.SystemClock.elapsedRealtime() + 600L
         lockoutUntil = System.currentTimeMillis() + LOCKOUT_MS
         ErrorLog.log("Guard", "防误触解除（$reason）")
         updateNotification()

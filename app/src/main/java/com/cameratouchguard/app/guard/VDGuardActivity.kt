@@ -168,8 +168,8 @@ class VDGuardActivity : Activity() {
             if (svc.isArmed() && svc.isPulling()) {
                 return vdGlass.dispatchTouchEvent(ev)
             }
-            // ARMED：胶囊区触摸交玻璃控件（下拉展开手势）
-            if (svc.isArmed()) {
+            // ARMED：胶囊区触摸交玻璃控件（下拉展开手势）；解除后 600ms 冷却期不路由
+            if (svc.isArmed() && !svc.isPillRouteBlocked()) {
                 if (vdGlass.hitPill(ev.rawX, ev.rawY, 24f)) {
                     return vdGlass.dispatchTouchEvent(ev)
                 }

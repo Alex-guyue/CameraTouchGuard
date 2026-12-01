@@ -73,22 +73,19 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             val y0: Float
             val y1: Float
             if (this === glassHeavyWrap) {
-                // 重模糊：顶部 1.0 → 0.3h 处 0.55 → 0.55h 处归零（顶部主导）
-                colors = intArrayOf(Color.WHITE, 0x8CFFFFFF.toInt(), 0x00FFFFFF)
-                positions = floatArrayOf(0f, 0.3f, 0.55f)
+                colors = intArrayOf(Color.WHITE, Color.WHITE, 0x8CFFFFFF.toInt(), 0x00FFFFFF)
+                positions = floatArrayOf(0f, 0.26f, 0.38f, 0.5f)
             } else {
-                // 轻模糊：基线铺垫 0.55 → 0.42h 处保持 → 0.9h 处归零（向下渐清晰）
-                colors = intArrayOf(0x8CFFFFFF.toInt(), 0x8CFFFFFF.toInt(), 0x00FFFFFF)
-                positions = floatArrayOf(0f, 0.42f, 0.9f)
+                colors = intArrayOf(0x00FFFFFF, 0xB3FFFFFF.toInt(), 0xB3FFFFFF.toInt(), 0x00FFFFFF)
+                positions = floatArrayOf(0.22f, 0.42f, 0.62f, 0.88f)
             }
             if (!inverted) { y0 = 0f; y1 = h } else { y0 = h; y1 = 0f }
-            val sc = canvas.saveLayer(0f, 0f, w, h, null)
+            // 关键：直接在 HW 层 canvas 上 DST_IN——saveLayer 会创建空离屏层，DST_IN 擦空层完全无效
             maskPaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             maskPaint.shader = LinearGradient(0f, y0, 0f, y1, colors, positions, Shader.TileMode.CLAMP)
             canvas.drawRect(0f, 0f, w, h, maskPaint)
             maskPaint.xfermode = null
             maskPaint.shader = null
-            canvas.restoreToCount(sc)
         }
     }
 
@@ -209,7 +206,9 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         val cx = loc[0] + width / 2f
         val y0 = loc[1].toFloat()
         val half = pillW / 2f + pad
-        return x >= cx - half && x <= cx + half && y >= y0 - pad && y <= y0 + height + pad
+        // 面板模式下容器=halfH 全高，但胶囊形体只有 pillH 高——按形体判定，防止解除瞬间误命中
+        val bodyH = if (mode == MODE_PANEL) pillH.toFloat() else height.toFloat()
+        return x >= cx - half && x <= cx + half && y >= y0 - pad && y <= y0 + bodyH + pad
     }
 
     override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
