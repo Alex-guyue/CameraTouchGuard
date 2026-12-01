@@ -125,6 +125,14 @@ class VDGuardActivity : Activity() {
         hostIntercept = null
     }
 
+    /** 宿主面板动画收回后落胶囊（服务层 disengage 用；不做瞬时跳变） */
+    fun collapseHostPanel(pillW: Int, pillH: Int) {
+        try { vdGlass.collapseToPill(pillW, pillH) } catch (t: Throwable) {
+            ErrorLog.err("VD", "宿主面板收回失败", t)
+            try { vdGlass.showPill(pillW, pillH) } catch (_: Throwable) {}
+        }
+    }
+
     /** 宿主面板（VD 玻璃控件，展开动画） */
     fun showHostPanel(halfH: Int, inverted: Boolean) {
         try {

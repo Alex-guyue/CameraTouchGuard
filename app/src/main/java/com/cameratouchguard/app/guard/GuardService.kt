@@ -862,8 +862,8 @@ class GuardService : Service() {
                 if (vdActive) {
                     main.post {
                         val act = VDGuardActivity.instance
-                        act?.hideHostUi()
-                        if (state == STATE_ARMED) act?.showHostPill((230 * density).toInt(), (56 * density).toInt())
+                        if (state == STATE_ARMED) act?.collapseHostPanel((230 * density).toInt(), (56 * density).toInt())
+                        else act?.hideHostUi()
                     }
                 } else {
                     detachWindow(panel as? View)
@@ -996,6 +996,10 @@ class GuardService : Service() {
      * pulledPanel 非空时为"流体云下拉手势"路径——面板窗口已随拖动创建并跟手，直接接管。
      */
     private fun engage(reason: String, pulledPanel: com.cameratouchguard.app.guard.PullTarget? = null) {
+        if (System.currentTimeMillis() < lockoutUntil) {
+            ErrorLog.log("Guard", "防误触冷却中，忽略触发（$reason）")
+            return
+        }
         if (state != STATE_ARMED || interceptView != null) return
         state = STATE_ENGAGED
         GuardBus.guardState = GuardBus.STATE_ENGAGED
@@ -1622,7 +1626,7 @@ class GuardService : Service() {
             main.post {
                 val act = VDGuardActivity.instance
                 act?.removeHostIntercept()
-                act?.showHostPill((230 * density).toInt(), (56 * density).toInt())
+                act?.collapseHostPanel((230 * density).toInt(), (56 * density).toInt())
             }
         }
         compositorBlurOff()
@@ -2065,7 +2069,7 @@ class GuardService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "guard_channel"
         private const val NOTIF_ID = 1
-        private const val LOCKOUT_MS = 350L
+        private const val LOCKOUT_MS = 900L  // 收回后冷却：防止松手瞬间触摸分数仍高导致立即重触发
         private const val HYST_MS = 1800L
 
         const val STATE_IDLE = 0
