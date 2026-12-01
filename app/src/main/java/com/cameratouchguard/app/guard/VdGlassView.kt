@@ -10,12 +10,8 @@ import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
-import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -58,41 +54,8 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     }
 
     private val dp = context.resources.displayMetrics.density
-    private val screenH = context.resources.displayMetrics.heightPixels
 
-    private fun glassWrap(): FrameLayout = object : FrameLayout(context) {
-        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        override fun onDrawForeground(canvas: Canvas) {
-            super.onDrawForeground(canvas)
-            if (mode == MODE_HIDDEN || mode == MODE_PILL) return
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-            val colors: IntArray
-            val positions: FloatArray
-            val y0: Float
-            val y1: Float
-            if (this === glassHeavyWrap) {
-                colors = intArrayOf(Color.WHITE, Color.WHITE, 0x8CFFFFFF.toInt(), 0x00FFFFFF)
-                positions = floatArrayOf(0f, 0.26f, 0.38f, 0.5f)
-            } else {
-                colors = intArrayOf(0x00FFFFFF, 0xB3FFFFFF.toInt(), 0xB3FFFFFF.toInt(), 0x00FFFFFF)
-                positions = floatArrayOf(0.22f, 0.42f, 0.62f, 0.88f)
-            }
-            if (!inverted) { y0 = 0f; y1 = h } else { y0 = h; y1 = 0f }
-            // 关键：直接在 HW 层 canvas 上 DST_IN——saveLayer 会创建空离屏层，DST_IN 擦空层完全无效
-            maskPaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            maskPaint.shader = LinearGradient(0f, y0, 0f, y1, colors, positions, Shader.TileMode.CLAMP)
-            canvas.drawRect(0f, 0f, w, h, maskPaint)
-            maskPaint.xfermode = null
-            maskPaint.shader = null
-        }
-    }
-
-    private val glassLightWrap = glassWrap()
-    private val glassHeavyWrap = glassWrap()
-    private val paneLight = ImageView(context)
-    private val paneHeavy = ImageView(context)
+    private val pane = ImageView(context)
     private val textLayer = TextLayer(context)
 
     var mode = MODE_HIDDEN
@@ -103,8 +66,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     private var pillH = (56 * dp).toInt()
     private var inverted = false
     private var animator: ValueAnimator? = null
-    private var heavyBlurPx = 34f * dp
-    private var lightBlurPx = 8f * dp
 
     private var noiseShader: BitmapShader? = null
 
@@ -116,24 +77,17 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 if (p != null) outline.setPath(p) else outline.setRect(0, 0, view.width, view.height)
             }
         }
-        paneLight.scaleType = ImageView.ScaleType.FIT_CENTER
-        paneHeavy.scaleType = ImageView.ScaleType.FIT_CENTER
-        if (Build.VERSION.SDK_INT >= 31) {
-            paneLight.setRenderEffect(RenderEffect.createBlurEffect(lightBlurPx, lightBlurPx, Shader.TileMode.CLAMP))
-            paneHeavy.setRenderEffect(RenderEffect.createBlurEffect(heavyBlurPx, heavyBlurPx, Shader.TileMode.CLAMP))
-        }
-        glassLightWrap.addView(paneLight, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
-        glassHeavyWrap.addView(paneHeavy, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
-        addView(glassLightWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(glassHeavyWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        pane.scaleType = ImageView.ScaleType.FIT_CENTER
+        // 玻璃 = 定版渐变模糊管线（buildVdGlass）产出的位图：顶部重模糊不透明→向下渐清晰→底部全透明，
+        // alpha 全部烘焙在位图里，普通 ImageView 直显——不依赖设备合成器的 DST_IN/层行为
+        addView(pane, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = View.GONE
     }
 
-    /** 每帧实时帧直达（与镜像同源位图引用，零拷贝零节流） */
-    fun setLiveFrame(b: Bitmap) {
-        paneLight.setImageBitmap(b)
-        paneHeavy.setImageBitmap(b)
+    /** 玻璃帧直显（服务层每帧构建渐变模糊位图） */
+    fun setGlassFrame(b: Bitmap) {
+        pane.setImageBitmap(b)
     }
 
     fun showPill(pw: Int, ph: Int) {
@@ -144,7 +98,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         inverted = GuardService.instance?.isInverted() ?: false
         progress = 0f
         applyGeometry(ph)
-        setBlur(22f * dp, 7f * dp)
         visibility = View.VISIBLE
         alpha = 1f
         textLayer.progress = 0f
@@ -158,7 +111,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         inverted = inv
         progress = 0f
         applyGeometry(halfH)
-        setBlur(34f * dp, 8f * dp)
         visibility = View.VISIBLE
         alpha = 1f
         textLayer.progress = 0f
@@ -237,17 +189,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         a.start()
     }
 
-    private fun setBlur(heavyPx: Float, lightPx: Float) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (abs(heavyPx - heavyBlurPx) > 1f || abs(lightPx - lightBlurPx) > 1f) {
-                heavyBlurPx = heavyPx
-                lightBlurPx = lightPx
-                paneHeavy.setRenderEffect(RenderEffect.createBlurEffect(heavyPx, heavyPx, Shader.TileMode.CLAMP))
-                paneLight.setRenderEffect(RenderEffect.createBlurEffect(lightPx, lightPx, Shader.TileMode.CLAMP))
-            }
-        }
-    }
-
     private fun applyGeometry(h: Int) {
         (layoutParams as? LayoutParams)?.let {
             it.width = LayoutParams.MATCH_PARENT
@@ -255,16 +196,9 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             layoutParams = it
         }
-        alignPane(paneLight)
-        alignPane(paneHeavy)
     }
 
-    private fun alignPane(pane: ImageView) {
-        (pane.layoutParams as? LayoutParams)?.let {
-            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
-            pane.layoutParams = it
-        }
-    }
+
 
     /** 轮廓形变：胶囊（居中 pillW×pillH）↔ 面板（全宽×容器高） */
     private fun outlinePath(): Path? {
@@ -321,7 +255,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         private val title = context.getString(R.string.island_expanded_title)
         private val sub = context.getString(R.string.island_expanded_sub)
 
-        private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
         private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -358,25 +291,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f || mode == MODE_HIDDEN) return
 
-            // 1) 亚克力染色：顶部浓 → 向下淡 → 底部归零（胶囊：均匀轻染）
-            val tintColors: IntArray
-            val tintPos: FloatArray
-            if (mode == MODE_PILL) {
-                tintColors = intArrayOf(0x4018181C, 0x4018181C)
-                tintPos = floatArrayOf(0f, 1f)
-            } else {
-                tintColors = intArrayOf(0x6618181C, 0x2E18181C, 0x0018181C)
-                tintPos = floatArrayOf(0f, 0.5f, 0.85f)
-            }
-            tintPaint.shader = if (!inverted) {
-                LinearGradient(0f, 0f, 0f, h, tintColors, tintPos, Shader.TileMode.CLAMP)
-            } else {
-                LinearGradient(0f, h, 0f, 0f, tintColors, tintPos, Shader.TileMode.CLAMP)
-            }
-            canvas.drawRect(0f, 0f, w, h, tintPaint)
-            tintPaint.shader = null
-
-            // 2) 磨砂噪点（固定纹理，稳定颗粒感）
+            // 磨砂噪点（固定纹理，稳定颗粒感；染色已烘焙在玻璃位图里，不再叠加）
             noisePaint.shader = noise()
             canvas.drawRect(0f, 0f, w, h, noisePaint)
             noisePaint.shader = null
