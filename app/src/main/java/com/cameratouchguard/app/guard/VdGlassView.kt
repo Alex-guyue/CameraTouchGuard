@@ -65,7 +65,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             "    float k = (p.y - uOffsetPx) / max(uHeightPx, 1.0);\n" +
             "    k = clamp(k, 0.0, 1.0);\n" +
             "    if (uInverted > 0.5) { k = 1.0 - k; }\n" +
-            "    float a = smoothstep(0.22, 0.60, k);\n" +
+            "    float a = smoothstep(0.30, 0.85, k);\n" +
             "    return half4(c.rgb, c.a * a);\n" +
             "}"
     }
@@ -73,6 +73,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     private val dp = context.resources.displayMetrics.density
     private val screenH = context.resources.displayMetrics.heightPixels
 
+    private val blurWrap = FrameLayout(context)
     private val paneBlur = ImageView(context)
     private val paneSharp = ImageView(context)
     private val textLayer = TextLayer(context)
@@ -118,7 +119,13 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 fadeShader = null
             }
         }
-        addView(paneBlur, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
+        // 关键：模糊 pane 必须在 LAYER_TYPE_HARDWARE 包裹层内——本机 RenderEffect 对直接子视图不生效（v22 教训）
+        blurWrap.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        blurWrap.clipChildren = false
+        blurWrap.clipToPadding = false
+        blurWrap.addView(paneBlur, LayoutParams(LayoutParams.MATCH_PARENT, screenH,
+            if (inverted) Gravity.BOTTOM else Gravity.TOP))
+        addView(blurWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(paneSharp, LayoutParams(LayoutParams.MATCH_PARENT, screenH))
         addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = View.GONE
@@ -258,6 +265,10 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         (pane.layoutParams as? LayoutParams)?.let {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             pane.layoutParams = it
+        }
+        (paneBlur.layoutParams as? LayoutParams)?.let {
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            paneBlur.layoutParams = it
         }
     }
 
