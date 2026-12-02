@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
@@ -29,15 +28,14 @@ interface PullTarget {
 }
 
 /**
- * VD 模式专用液态玻璃控件（v26：零技巧方案）。
+ * VD 模式专用液态玻璃控件（v27：清晰层零成本直显 + 帽区小图合成）。
  *
- * 面板上只有两个普通控件：
- *   pane      —— ImageView 显示"合成好的玻璃位图"（GuardService 每帧在后台线程用软件画布合成：
- *                清晰画面打底 + 重模糊帽 + 中段过渡带 + 黑幕布渐隐，全部烘进位图）。
- *                显示位图的控件与镜像同路径（从未失效过）；软件画布合成与悬浮窗定版管线同源。
- *   textLayer —— 文字/退出条/噪点/轮廓光/染色（不参与模糊）。
- *
- * 不再使用：RenderEffect 模糊、AGSL 着色器、硬件层、DST_IN 硬件擦除——全部退役。
+ * 三个普通控件，无任何滤镜/着色器/离屏层依赖：
+ *   paneBase  —— ImageView 直接显示整帧实时画面（与镜像同一位图引用、同显示路径，从未失效）。
+ *                底部"完全透明"由此天然达成：帽区以下根本没有玻璃，就是画面本身。
+ *   paneCap   —— ImageView 显示"玻璃帽"位图（服务层后台小图合成：模糊+黑幕布+向下渐隐全烘焙，
+ *                半分辨率输出，显示端放大）。覆盖面板顶部 90%（胶囊模式=胶囊矩形）。
+ *   textLayer —— 文字/退出条/噪点/轮廓光（不参与模糊）。
  */
 class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
 
@@ -48,8 +46,10 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
     }
 
     private val dp = context.resources.displayMetrics.density
+    private val screenH = context.resources.displayMetrics.heightPixels
 
-    private val pane = ImageView(context)
+    private val paneBase = ImageView(context)
+    private val paneCap = ImageView(context)
     private val textLayer = TextLayer(context)
 
     var mode = MODE_HIDDEN
@@ -69,15 +69,24 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
                 if (p != null) outline.setPath(p) else outline.setRect(0, 0, view.width, view.height)
             }
         }
-        pane.scaleType = ImageView.ScaleType.FIT_CENTER
-        addView(pane, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        paneBase.scaleType = ImageView.ScaleType.FIT_CENTER
+        paneCap.scaleType = ImageView.ScaleType.FIT_XY
+        addView(paneBase, LayoutParams(LayoutParams.MATCH_PARENT, screenH,
+            if (inverted) Gravity.BOTTOM else Gravity.TOP))
+        addView(paneCap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            if (inverted) Gravity.BOTTOM else Gravity.TOP))
         addView(textLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         visibility = View.GONE
     }
 
-    /** 玻璃帧直显（服务层每帧后台合成位图） */
-    fun setGlassFrame(b: Bitmap) {
-        pane.setImageBitmap(b)
+    /** 整帧直显（与镜像同一位图引用，零拷贝零节流） */
+    fun setBaseFrame(b: Bitmap) {
+        paneBase.setImageBitmap(b)
+    }
+
+    /** 玻璃帽位图直显（服务层后台小图合成） */
+    fun setCapFrame(b: Bitmap) {
+        paneCap.setImageBitmap(b)
     }
 
     fun showPill(pw: Int, ph: Int) {
@@ -186,6 +195,24 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             layoutParams = it
         }
+        (paneBase.layoutParams as? LayoutParams)?.let {
+            it.width = LayoutParams.MATCH_PARENT
+            it.height = screenH
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            paneBase.layoutParams = it
+        }
+        (paneCap.layoutParams as? LayoutParams)?.let {
+            if (mode == MODE_PILL) {
+                it.width = LayoutParams.MATCH_PARENT
+                it.height = LayoutParams.MATCH_PARENT
+            } else {
+                // 帽区覆盖面板顶部 90%（胶囊模式由上面分支处理）
+                it.width = LayoutParams.MATCH_PARENT
+                it.height = (h * 0.90f).toInt()
+            }
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            paneCap.layoutParams = it
+        }
     }
 
     /** 轮廓形变：胶囊（居中 pillW×pillH）↔ 面板（全宽×容器高） */
@@ -229,7 +256,7 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         return android.graphics.BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
 
-    /** 文字层：亚克力染色 + 噪点 + 轮廓光 + 文字/退出条（全部不参与模糊） */
+    /** 文字层：噪点 + 轮廓光 + 文字/退出条（不参与模糊；染色已烘焙在帽位图里） */
     private inner class TextLayer(ctx: Context) : View(ctx) {
         var progress = 0f
             set(v) { field = v; invalidate() }
@@ -238,7 +265,6 @@ class VdGlassView(context: Context) : FrameLayout(context), PullTarget {
         private val title = context.getString(R.string.island_expanded_title)
         private val sub = context.getString(R.string.island_expanded_sub)
 
-        private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
         private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE

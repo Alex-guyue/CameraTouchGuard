@@ -365,117 +365,116 @@ class GuardService : Service() {
         }
     }
 
-    /** 喂帧：后台线程合成玻璃位图 → 主线程直显。frame 为软件位图（硬件路径先 copy）。 */
-    private fun feedVdGlass(frame: Bitmap, recycleAfter: Boolean) {
+    /** 喂帧：后台线程合成玻璃帽小图 → 主线程直显（限流 30fps；状态切换强制合成一帧）。
+     *  frame 可能是硬件位图（包装）或软件位图，归帧管线所有，此处不回收。 */
+    private var vdGlassLastMs = 0L
+    private var vdGlassLastPill = false
+    private fun feedVdGlass(frame: Bitmap) {
         val h = ensureVdGlassHandler()
         h.post {
-            var owned = frame
             try {
                 val pill = state != STATE_ENGAGED
-                val glass = buildVdGlassComposite(owned, pill)
-                if (glass == null) return@post
-                vdGlassFrames++
-                if (vdGlassFrames == 1 || vdGlassFrames % 150 == 0) {
-                    ErrorLog.log("VD", "玻璃合成: 第" + vdGlassFrames + "帧 " + glass.width + "x" + glass.height + " pill=" + pill)
-                }
-                main.post { VDGuardActivity.instance?.vdGlass?.setGlassFrame(glass) }
-                owned = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) // 防 finally 双回收
+                val now = android.os.SystemClock.elapsedRealtime()
+                val force = pill != vdGlassLastPill
+                if (!force && now - vdGlassLastMs < 33) return@post
+                vdGlassLastMs = now
+                vdGlassLastPill = pill
+                val cap = buildVdGlassCap(frame, pill) ?: return@post
+                main.post { VDGuardActivity.instance?.vdGlass?.setCapFrame(cap) }
             } catch (t: Throwable) {
                 ErrorLog.err("VD", "玻璃合成失败", t)
-            } finally {
-                if (recycleAfter) try { owned.recycle() } catch (_: Throwable) {}
             }
         }
     }
 
-    /** 全软件合成玻璃位图（零视图技巧：清晰底 + 中段过渡带 + 重模糊帽 + 黑幕布，全部烘进一张位图）。
-     *  所有绘制跑在软件画布（DST_IN/渐变 100% 可靠，与悬浮窗定版管线同源）。黑帧返回 null（保留上一帧）。 */
-    private fun buildVdGlassComposite(frame: Bitmap, pill: Boolean): Bitmap? {
+    private fun cropBitmap(frame: Bitmap, x: Int, y: Int, w: Int, h: Int): Bitmap? = try {
+        Bitmap.createBitmap(frame, x, y, w, h)
+    } catch (t: Throwable) {
+        null
+    }
+
+    /** 只合成"玻璃帽"小图（半分辨率输出，显示端放大；成本约为整面板合成的 1/8）：
+     *  重模糊铺满 + DST_IN 向下渐隐（帽底=面板 90% 处归零=模糊结束位置）+ 黑幕布（0~1/3 实心→帽底归零）。
+     *  底部清晰由 paneBase 直显原始帧达成（零成本），此处不管。黑帧返回 null（保留上一帧）。 */
+    private fun buildVdGlassCap(frame: Bitmap, pill: Boolean): Bitmap? {
         try {
             val inv = prefs.inverted
             val dw = resources.displayMetrics.widthPixels
             val dh = resources.displayMetrics.heightPixels
-            // 1) 裁剪：胶囊区 / 面板半屏
-            val src: Bitmap = if (pill) {
-                val pd = resources.displayMetrics.density
+            val pd = resources.displayMetrics.density
+            if (pill) {
                 val pw = (230 * pd).toInt()
                 val ph = (56 * pd).toInt()
                 val px = ((dw - pw) / 2f).toInt()
                 val py = if (inv) dh - (10 * pd).toInt() - ph else (10 * pd).toInt()
-                Bitmap.createBitmap(frame, px, py, pw, ph)
-            } else {
-                val hh = if (halfHeightPx > 0) halfHeightPx else dh / 2
-                Bitmap.createBitmap(frame, 0, if (inv) dh - hh else 0, dw, hh)
+                val crop = cropBitmap(frame, px, py, pw, ph) ?: return null
+                val small = Bitmap.createScaledBitmap(crop, (pw / 8).coerceAtLeast(8), (ph / 8).coerceAtLeast(6), true)
+                if (small !== crop) crop.recycle()
+                val out = Bitmap.createScaledBitmap(small, pw, ph, true)
+                small.recycle()
+                val c = Canvas(out)
+                val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                p.color = Color.argb(70, 20, 20, 24)
+                c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), p)
+                return out
+            }
+            val halfH = if (halfHeightPx > 0) halfHeightPx else dh / 2
+            val capH = (halfH * 0.90f).toInt()
+            val y0 = if (inv) dh - capH else 0
+            var crop = cropBitmap(frame, 0, y0, dw, capH)
+            if (crop == null) {
+                val soft = frame.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+                crop = Bitmap.createBitmap(soft, 0, y0, dw, capH)
+                if (crop !== soft) soft.recycle()
             }
             // 黑帧检测（相机未出画）
-            val probe = Bitmap.createScaledBitmap(src, 24, 24, true)
+            val probe = Bitmap.createScaledBitmap(crop, 16, 16, true)
             var bright = 0
-            for (pt in intArrayOf(6, 12, 18)) {
+            for (pt in intArrayOf(5, 11, 15)) {
                 val p2 = probe.getPixel(pt, pt)
                 bright = maxOf(bright, maxOf((p2 shr 16) and 0xFF, (p2 shr 8) and 0xFF, p2 and 0xFF))
             }
             probe.recycle()
-            if (bright < 16) { src.recycle(); return null }
-            if (pill) {
-                val small = Bitmap.createScaledBitmap(src, (src.width / 8).coerceAtLeast(8), (src.height / 8).coerceAtLeast(8), true)
-                val out = Bitmap.createScaledBitmap(small, src.width, src.height, true)
-                small.recycle(); src.recycle()
-                val c = Canvas(out)
-                val pd = Paint(Paint.ANTI_ALIAS_FLAG)
-                pd.color = Color.argb(64, 20, 20, 24)
-                c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), pd)
-                return out
-            }
-            // 2) 统一正立坐标系构建（inverted 先翻转）
-            val oriented = if (inv) vflip(src) else src
-            if (oriented !== src) src.recycle()
-            val w = oriented.width
-            val h = oriented.height
-            // 3) 工作图两级模糊（降采样-升采样，小图极快）
-            val ww = (w / 4).coerceAtLeast(48)
-            val wh = (h * ww / w).coerceAtLeast(16)
+            if (bright < 16) { crop.recycle(); return null }
+            // 正立化（inverted 翻转构建）
+            val oriented = if (inv) vflip(crop) else crop
+            if (oriented !== crop) crop.recycle()
+            // 工作图（1/3 屏宽，定版管线同规格）
+            val ww = (dw / 3).coerceAtLeast(64)
+            val wh = (oriented.height * ww / oriented.width).coerceAtLeast(24)
             val work = Bitmap.createScaledBitmap(oriented, ww, wh, true)
-            fun blur(f: Float): Bitmap {
-                val sw = (ww * f).toInt().coerceAtLeast(4)
-                val sh = (wh * f).toInt().coerceAtLeast(4)
+            oriented.recycle()
+            fun blur(fc: Float): Bitmap {
+                val sw = (ww * fc).toInt().coerceAtLeast(4)
+                val sh = (wh * fc).toInt().coerceAtLeast(4)
                 return Bitmap.createScaledBitmap(Bitmap.createScaledBitmap(work, sw, sh, true), ww, wh, true)
             }
-            val heavyFull = Bitmap.createScaledBitmap(blur(0.16f), w, h, true)
-            val midFull = Bitmap.createScaledBitmap(blur(0.42f), w, h, true)
+            val heavy = blur(0.15f)
+            val outW = (dw / 2).coerceAtLeast(64)
+            val outH = (capH / 2).coerceAtLeast(32)
+            val heavyFull = Bitmap.createScaledBitmap(heavy, outW, outH, true)
+            heavy.recycle()
             work.recycle()
-            // 4) 全分辨率合成（软件画布）
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             val c = Canvas(out)
             val p = Paint(Paint.ANTI_ALIAS_FLAG)
-            c.drawBitmap(oriented, 0f, 0f, p)                       // 底：清晰画面
-            var sl = c.saveLayer(null, null)                         // 中段过渡带（medium 模糊）
-            c.drawBitmap(midFull, 0f, 0f, p)
-            p.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
-                intArrayOf(Color.TRANSPARENT, 0xD9FFFFFF.toInt(), Color.TRANSPARENT),
-                floatArrayOf(0.22f, 0.45f, 0.75f), Shader.TileMode.CLAMP)
-            p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
-            p.xfermode = null; p.shader = null
-            c.restoreToCount(sl)
-            sl = c.saveLayer(null, null)                             // 顶部重模糊帽
-            c.drawBitmap(heavyFull, 0f, 0f, p)
-            p.shader = LinearGradient(0f, 0f, 0f, h * 0.52f,
+            c.drawBitmap(heavyFull, 0f, 0f, p)                          // 重模糊铺满帽区
+            val sl = c.saveLayer(null, null)                             // 模糊向下渐隐（帽底=面板90% 处归零）
+            p.shader = LinearGradient(0f, 0f, 0f, out.height.toFloat(),
                 intArrayOf(Color.WHITE, Color.WHITE, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+                floatArrayOf(0f, 0.40f, 1f), Shader.TileMode.CLAMP)
             p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-            c.drawRect(0f, 0f, w.toFloat(), h * 0.52f, p)
+            c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), p)
             p.xfermode = null; p.shader = null
             c.restoreToCount(sl)
-            // 黑幕布（用户规格：0~0.30h 实心黑 → 0.90h 全透明）
-            p.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
+            // 黑幕布（0~1/3 帽区实心黑=面板 0~0.30h → 帽底归零=面板 0.90h）
+            p.shader = LinearGradient(0f, 0f, 0f, out.height.toFloat(),
                 intArrayOf(Color.BLACK, Color.BLACK, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.30f, 0.90f), Shader.TileMode.CLAMP)
-            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+                floatArrayOf(0f, 0.333f, 1f), Shader.TileMode.CLAMP)
+            c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), p)
             p.shader = null
-            heavyFull.recycle(); midFull.recycle(); oriented.recycle()
-            val res = if (inv) vflip(out) else out
-            if (res !== out) out.recycle()
-            return res
+            heavyFull.recycle()
+            return out
         } catch (t: Throwable) {
             ErrorLog.err("VD", "玻璃合成异常", t)
             return null
@@ -1384,11 +1383,9 @@ class GuardService : Service() {
                             }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                                try {
-                                    val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                    if (soft != null) feedVdGlass(soft, recycleAfter = true)
-                                } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setBaseFrame(hwBmp) } catch (_: Throwable) {}
                             }
+                            feedVdGlass(hwBmp)
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
                             if (vdFpsLast == 0L) vdFpsLast = t0
@@ -1423,8 +1420,9 @@ class GuardService : Service() {
                     }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setBaseFrame(bmp) } catch (_: Throwable) {}
                     }
-                    feedVdGlass(bmp, recycleAfter = false)
+                    feedVdGlass(bmp)
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
                 }
@@ -1584,6 +1582,8 @@ class GuardService : Service() {
         vdGlassThread = null
         vdGlassHandler = null
         vdGlassFrames = 0
+        vdGlassLastMs = 0
+        vdGlassLastPill = false
         vdLoggedFrames = false
         vdStrideLogged = false
         stopBarPoll()
