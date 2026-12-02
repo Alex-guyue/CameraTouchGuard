@@ -344,6 +344,144 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
+    private fun vflip(b: Bitmap): Bitmap {
+        val m = android.graphics.Matrix()
+        m.setScale(1f, -1f, b.width / 2f, b.height / 2f)
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+    }
+
+    /** VD 玻璃专用后台线程（惰性启动——v21 教训：blurHandler 在 VD 模式为 null 导致整条管线静默失效） */
+    private fun ensureVdGlassHandler(): android.os.Handler {
+        val cur = vdGlassHandler
+        if (cur != null) return cur
+        synchronized(this) {
+            val again = vdGlassHandler
+            if (again != null) return again
+            val th = android.os.HandlerThread("ctg_vd_glass").also { it.start() }
+            val h = android.os.Handler(th.looper)
+            vdGlassThread = th
+            vdGlassHandler = h
+            return h
+        }
+    }
+
+    /** 喂帧：后台线程合成玻璃位图 → 主线程直显。frame 为软件位图（硬件路径先 copy）。 */
+    private fun feedVdGlass(frame: Bitmap, recycleAfter: Boolean) {
+        val h = ensureVdGlassHandler()
+        h.post {
+            var owned = frame
+            try {
+                val pill = state != STATE_ENGAGED
+                val glass = buildVdGlassComposite(owned, pill)
+                if (glass == null) return@post
+                vdGlassFrames++
+                if (vdGlassFrames == 1 || vdGlassFrames % 150 == 0) {
+                    ErrorLog.log("VD", "玻璃合成: 第" + vdGlassFrames + "帧 " + glass.width + "x" + glass.height + " pill=" + pill)
+                }
+                main.post { VDGuardActivity.instance?.vdGlass?.setGlassFrame(glass) }
+                owned = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888) // 防 finally 双回收
+            } catch (t: Throwable) {
+                ErrorLog.err("VD", "玻璃合成失败", t)
+            } finally {
+                if (recycleAfter) try { owned.recycle() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    /** 全软件合成玻璃位图（零视图技巧：清晰底 + 中段过渡带 + 重模糊帽 + 黑幕布，全部烘进一张位图）。
+     *  所有绘制跑在软件画布（DST_IN/渐变 100% 可靠，与悬浮窗定版管线同源）。黑帧返回 null（保留上一帧）。 */
+    private fun buildVdGlassComposite(frame: Bitmap, pill: Boolean): Bitmap? {
+        try {
+            val inv = prefs.inverted
+            val dw = resources.displayMetrics.widthPixels
+            val dh = resources.displayMetrics.heightPixels
+            // 1) 裁剪：胶囊区 / 面板半屏
+            val src: Bitmap = if (pill) {
+                val pd = resources.displayMetrics.density
+                val pw = (230 * pd).toInt()
+                val ph = (56 * pd).toInt()
+                val px = ((dw - pw) / 2f).toInt()
+                val py = if (inv) dh - (10 * pd).toInt() - ph else (10 * pd).toInt()
+                Bitmap.createBitmap(frame, px, py, pw, ph)
+            } else {
+                val hh = if (halfHeightPx > 0) halfHeightPx else dh / 2
+                Bitmap.createBitmap(frame, 0, if (inv) dh - hh else 0, dw, hh)
+            }
+            // 黑帧检测（相机未出画）
+            val probe = Bitmap.createScaledBitmap(src, 24, 24, true)
+            var bright = 0
+            for (pt in intArrayOf(6, 12, 18)) {
+                val p2 = probe.getPixel(pt, pt)
+                bright = maxOf(bright, maxOf((p2 shr 16) and 0xFF, (p2 shr 8) and 0xFF, p2 and 0xFF))
+            }
+            probe.recycle()
+            if (bright < 16) { src.recycle(); return null }
+            if (pill) {
+                val small = Bitmap.createScaledBitmap(src, (src.width / 8).coerceAtLeast(8), (src.height / 8).coerceAtLeast(8), true)
+                val out = Bitmap.createScaledBitmap(small, src.width, src.height, true)
+                small.recycle(); src.recycle()
+                val c = Canvas(out)
+                val pd = Paint(Paint.ANTI_ALIAS_FLAG)
+                pd.color = Color.argb(64, 20, 20, 24)
+                c.drawRect(0f, 0f, out.width.toFloat(), out.height.toFloat(), pd)
+                return out
+            }
+            // 2) 统一正立坐标系构建（inverted 先翻转）
+            val oriented = if (inv) vflip(src) else src
+            if (oriented !== src) src.recycle()
+            val w = oriented.width
+            val h = oriented.height
+            // 3) 工作图两级模糊（降采样-升采样，小图极快）
+            val ww = (w / 4).coerceAtLeast(48)
+            val wh = (h * ww / w).coerceAtLeast(16)
+            val work = Bitmap.createScaledBitmap(oriented, ww, wh, true)
+            fun blur(f: Float): Bitmap {
+                val sw = (ww * f).toInt().coerceAtLeast(4)
+                val sh = (wh * f).toInt().coerceAtLeast(4)
+                return Bitmap.createScaledBitmap(Bitmap.createScaledBitmap(work, sw, sh, true), ww, wh, true)
+            }
+            val heavyFull = Bitmap.createScaledBitmap(blur(0.16f), w, h, true)
+            val midFull = Bitmap.createScaledBitmap(blur(0.42f), w, h, true)
+            work.recycle()
+            // 4) 全分辨率合成（软件画布）
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(out)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            c.drawBitmap(oriented, 0f, 0f, p)                       // 底：清晰画面
+            var sl = c.saveLayer(null, null)                         // 中段过渡带（medium 模糊）
+            c.drawBitmap(midFull, 0f, 0f, p)
+            p.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
+                intArrayOf(Color.TRANSPARENT, 0xD9FFFFFF.toInt(), Color.TRANSPARENT),
+                floatArrayOf(0.22f, 0.45f, 0.75f), Shader.TileMode.CLAMP)
+            p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+            p.xfermode = null; p.shader = null
+            c.restoreToCount(sl)
+            sl = c.saveLayer(null, null)                             // 顶部重模糊帽
+            c.drawBitmap(heavyFull, 0f, 0f, p)
+            p.shader = LinearGradient(0f, 0f, 0f, h * 0.52f,
+                intArrayOf(Color.WHITE, Color.WHITE, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+            p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            c.drawRect(0f, 0f, w.toFloat(), h * 0.52f, p)
+            p.xfermode = null; p.shader = null
+            c.restoreToCount(sl)
+            // 黑幕布（用户规格：0~0.30h 实心黑 → 0.90h 全透明）
+            p.shader = LinearGradient(0f, 0f, 0f, h.toFloat(),
+                intArrayOf(Color.BLACK, Color.BLACK, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.30f, 0.90f), Shader.TileMode.CLAMP)
+            c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+            p.shader = null
+            heavyFull.recycle(); midFull.recycle(); oriented.recycle()
+            val res = if (inv) vflip(out) else out
+            if (res !== out) out.recycle()
+            return res
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "玻璃合成异常", t)
+            return null
+        }
+    }
+
     private fun buildGlassBackdrop(panel: Bitmap): Pair<Bitmap, Bitmap> {
         val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
         val amount = prefs.blurAmount.coerceIn(0f, 1f)
@@ -1095,6 +1233,9 @@ class GuardService : Service() {
     private var vdReader: android.media.ImageReader? = null
     @Volatile private var vdOwned: android.hardware.display.VirtualDisplay? = null
     private var vdThread: android.os.HandlerThread? = null
+    private var vdGlassThread: android.os.HandlerThread? = null
+    private var vdGlassHandler: android.os.Handler? = null
+    private var vdGlassFrames = 0
     private var vdHandler: android.os.Handler? = null
     private var vdLastDecode = 0L
     private var vdLoggedFrames = false
@@ -1243,7 +1384,10 @@ class GuardService : Service() {
                             }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                                try { VDGuardActivity.instance?.vdGlass?.setGlassFrame(hwBmp) } catch (_: Throwable) {}
+                                try {
+                                    val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    if (soft != null) feedVdGlass(soft, recycleAfter = true)
+                                } catch (_: Throwable) {}
                             }
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
@@ -1279,8 +1423,8 @@ class GuardService : Service() {
                     }
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setGlassFrame(bmp) } catch (_: Throwable) {}
                     }
+                    feedVdGlass(bmp, recycleAfter = false)
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
                 }
@@ -1435,6 +1579,11 @@ class GuardService : Service() {
         try { vdThread?.quitSafely() } catch (_: Throwable) {}
         vdThread = null
         vdHandler = null
+        try { vdGlassHandler?.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
+        try { vdGlassThread?.quitSafely() } catch (_: Throwable) {}
+        vdGlassThread = null
+        vdGlassHandler = null
+        vdGlassFrames = 0
         vdLoggedFrames = false
         vdStrideLogged = false
         stopBarPoll()
