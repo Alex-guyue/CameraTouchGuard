@@ -67,6 +67,69 @@ half4 main(float2 p) {
     float h = max(uSize.y, 1.0);
     float k = p.y / h;
     if (uInverted > 0.5) { k = 1.0 - k; }
+    // 1) 逐行半径高斯：20 采样恒执行（radius→0 时采样收敛到本点），eval 不进分支
+    float radius = uRadiusMax * (1.0 - smoothstep(uSolid, uBlurEnd, k));
+    half4 acc = half4(0.0);
+    for (int i = 0; i < 12; i++) {
+        float ang = 6.2831853 * float(i) / 12.0;
+        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius, float2(0.0), uSize);
+        acc += uContent.eval(q);
+    }
+    for (int i = 0; i < 8; i++) {
+        float ang = 6.2831853 * float(i) / 8.0 + 0.26;
+        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius * 0.55, float2(0.0), uSize);
+        acc += uContent.eval(q);
+    }
+    half4 c = acc * 0.05;
+    // 2) 边缘衍射带：折射提亮 + RGB 色散（权重混合，eval 不进分支）
+    float band = max(uEdgeBand, 1.0);
+    float dx = min(p.x, w - 1.0 - p.x) / band;
+    float dyF = (uInverted > 0.5 ? p.y : h - 1.0 - p.y) / band;
+    float s = 1.0 - smoothstep(0.0, 1.0, min(dx, dyF));
+    float2 dir = float2(0.0);
+    if (dyF < dx) { dir.y = uInverted > 0.5 ? -1.0 : 1.0; }
+    else { dir.x = p.x < w * 0.5 ? -1.0 : 1.0; }
+    float pull = s * 12.0;
+    float sh = s * uEdgeShift;
+    float2 qr = clamp(p + dir * (pull + sh), float2(0.0), uSize);
+    float2 qg = clamp(p + dir * pull, float2(0.0), uSize);
+    float2 qb = clamp(p + dir * (pull - sh), float2(0.0), uSize);
+    half3 col = half3(uContent.eval(qr).r, uContent.eval(qg).g, uContent.eval(qb).b);
+    col += half3(0.10 * s);
+    c = half4(mix(c.rgb, col, s), c.a);
+    // 3) 圆角蒙版（圆角外忽略；近端角直角、远端角 uCornerR）
+    float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
+    float rC = max(uCornerR, 1.0);
+    float d;
+    if (q2.y < h - rC) {
+        d = -min(min(q2.x, w - 1.0 - q2.x), q2.y);
+    } else {
+        float2 cc = float2(q2.x < w * 0.5 ? rC : w - 1.0 - rC, h - rC);
+        d = length(q2 - cc) - rC;
+    }
+    float corner = 1.0 - smoothstep(-1.5, 1.5, d);
+    // 4) 透明剖面
+    float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
+    return half4(c.rgb, c.a * alpha);
+}
+"""
+uniform shader uContent;
+uniform float2 uSize;
+uniform float uInverted;
+uniform float uRadiusMax;
+uniform float uSolid;
+uniform float uBlurEnd;
+uniform float uHold;
+uniform float uAlphaEnd;
+uniform float uEdgeBand;
+uniform float uEdgeShift;
+uniform float uCornerR;
+
+half4 main(float2 p) {
+    float w = max(uSize.x, 1.0);
+    float h = max(uSize.y, 1.0);
+    float k = p.y / h;
+    if (uInverted > 0.5) { k = 1.0 - k; }
     // 1) 逐行半径高斯（v28 剖面）
     float radius = uRadiusMax * (1.0 - smoothstep(uSolid, uBlurEnd, k));
     half4 c = uContent.eval(p);
@@ -408,25 +471,34 @@ half4 main(float2 p) {
         return hitPill(e.rawX, e.rawY, 0f)
     }
 
-    /** 轮廓（容器裁切兜底 + 描边共用）：胶囊=全圆角；面板=顶部直角+远端圆角 */
-    private fun outlinePath(): Path? {
-        if (glassCurW <= 0 || glassCurH <= 0) return null
+    /** 轮廓路径构造（x0,y0 起点的胶囊/面板形，capsule=全圆角） */
+    private fun buildOutline(x0: Float, y0: Float, w: Float, h: Float, r: Float, capsule: Boolean): Path {
         val p = Path()
-        val r = glassCurR
-        val gx = ((screenW - glassCurW) / 2f)
-        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
-        val capsule = progress < 0.5f
         if (capsule) {
-            p.addRoundRect(RectF(gx, gy, gx + glassCurW, gy + glassCurH), r, r, Path.Direction.CW)
+            p.addRoundRect(RectF(x0, y0, x0 + w, y0 + h), r, r, Path.Direction.CW)
         } else {
             val radii = if (!inverted) {
                 floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r)
             } else {
                 floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
-            p.addRoundRect(RectF(gx, gy, gx + glassCurW, gy + glassCurH), radii, Path.Direction.CW)
+            p.addRoundRect(RectF(x0, y0, x0 + w, y0 + h), radii, Path.Direction.CW)
         }
         return p
+    }
+
+    /** 容器轮廓（裁切兜底；容器坐标=玻璃矩形居中偏移） */
+    private fun outlinePath(): Path? {
+        if (glassCurW <= 0 || glassCurH <= 0) return null
+        val gx = (screenW - glassCurW) / 2f
+        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
+        return buildOutline(gx, gy, glassCurW.toFloat(), glassCurH.toFloat(), glassCurR, progress < 0.5f)
+    }
+
+    /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层） */
+    private fun overlayOutline(): Path? {
+        if (glassCurW <= 0 || glassCurH <= 0) return null
+        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, progress < 0.5f)
     }
 
     /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */
@@ -462,7 +534,7 @@ half4 main(float2 p) {
             if (w <= 0f || h <= 0f || mode == 0) return
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
-            outlinePath()?.let { p ->
+            overlayOutline()?.let { p ->
                 canvas.save()
                 canvas.translate(0.75f * dp, 0.75f * dp)
                 canvas.drawPath(p, edgeDarkPaint)
