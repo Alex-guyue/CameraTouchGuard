@@ -344,6 +344,21 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
+    /** VD 玻璃喂帧专用后台线程（硬件位图→软件位图回读；v26 已验证方案） */
+    private fun ensureVdGlassHandler(): android.os.Handler {
+        val cur = vdGlassHandler
+        if (cur != null) return cur
+        synchronized(this) {
+            val again = vdGlassHandler
+            if (again != null) return again
+            val th = android.os.HandlerThread("ctg_vd_glass").also { it.start() }
+            val h = android.os.Handler(th.looper)
+            vdGlassThread = th
+            vdGlassHandler = h
+            return h
+        }
+    }
+
     /**
      * v28 渐变高斯玻璃底图（悬浮窗 Shizuku+实时模糊分支专用；其余路径保持原样式）。
      * 复用 GlassCore 同款算法（与虚拟屏 GlassPanelView/本地模拟器同源）：
@@ -1149,6 +1164,9 @@ class GuardService : Service() {
     private var vdReader: android.media.ImageReader? = null
     @Volatile private var vdOwned: android.hardware.display.VirtualDisplay? = null
     private var vdThread: android.os.HandlerThread? = null
+    private var vdGlassThread: android.os.HandlerThread? = null
+    private var vdGlassHandler: android.os.Handler? = null
+    private var vdGlassFrames = 0
     private var vdHandler: android.os.Handler? = null
     private var vdLastDecode = 0L
     private var vdLoggedFrames = false
@@ -1297,7 +1315,30 @@ class GuardService : Service() {
                             }
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                                try { VDGuardActivity.instance?.vdGlass?.setFrame(hwBmp) } catch (_: Throwable) {}
+                            }
+                            // v28.3：玻璃控件喂软件位图——本机硬件位图经 AGSL 特效离屏处理静默输出空内容
+                            // （白/透明根因），悬浮窗定版 AGSL 玻璃喂软件位图从未翻车。后台回读不占主线程。
+                            ensureVdGlassHandler().post {
+                                try {
+                                    val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    if (soft != null) {
+                                        vdGlassFrames++
+                                        if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                            val cx = soft.width / 2
+                                            val cy = soft.height / 2
+                                            val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
+                                            var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                                .append(' ').append(soft.width).append('x').append(soft.height)
+                                            for (pt in pts) {
+                                                sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                                            }
+                                            android.util.Log.i("GlassPanel", sb.toString())
+                                        }
+                                        main.post { VDGuardActivity.instance?.vdGlass?.setFrame(soft) }
+                                    }
+                                } catch (t: Throwable) {
+                                    android.util.Log.w("GlassPanel", "玻璃帧转软失败: " + t.message)
+                                }
                             }
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
@@ -1489,6 +1530,11 @@ class GuardService : Service() {
         try { vdThread?.quitSafely() } catch (_: Throwable) {}
         vdThread = null
         vdHandler = null
+        try { vdGlassHandler?.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
+        try { vdGlassThread?.quitSafely() } catch (_: Throwable) {}
+        vdGlassThread = null
+        vdGlassHandler = null
+        vdGlassFrames = 0
         vdLoggedFrames = false
         vdStrideLogged = false
         stopBarPoll()
