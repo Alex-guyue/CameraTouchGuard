@@ -212,8 +212,16 @@ half4 main(float2 p) {
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null))
     }
 
+    private var syncCount = 0
     private fun syncUniforms() {
         val s = shader ?: return
+        syncCount++
+        if (syncCount == 1 || syncCount % 120 == 0) {
+            Log.i(TAG, "uniform: size=" + glassView.width + "x" + glassView.height +
+                " R=" + blurRadiusPx + " solid=" + blurSolid + " end=" + blurEnd +
+                " hold=" + alphaHold + " aEnd=" + alphaEnd + " inv=" + inverted +
+                " frame=" + (frame != null))
+        }
         val gw = glassView.width.coerceAtLeast(1)
         val gh = glassView.height.coerceAtLeast(1)
         try {
@@ -232,11 +240,31 @@ half4 main(float2 p) {
         }
     }
 
-    /** 实时帧直通（引用赋值，零拷贝；60~120Hz 随源） */
+    /** 实时帧直通（引用赋值，零拷贝；60~120Hz 随源）。首帧探针：内容采样进日志，区分"内容白"与"着色器白" */
     fun setFrame(b: Bitmap) {
         frame = b
+        if (!frameProbed) {
+            frameProbed = true
+            try {
+                val cx = b.width / 2
+                val cy = b.height / 2
+                val sb = StringBuilder("首帧探针: ")
+                    .append(b.width).append("x").append(b.height)
+                    .append(" cfg=").append(b.config)
+                    .append(" hw=").append(b.config == Bitmap.Config.HARDWARE)
+                    .append(" recycled=").append(b.isRecycled)
+                for (pt in intArrayOf(0, b.width / 4, cx, b.width * 3 / 4)) {
+                    val px = b.getPixel(pt.coerceIn(0, b.width - 1), cy)
+                    sb.append(" [").append(pt).append("]=#").append(Integer.toHexString(px))
+                }
+                Log.i(TAG, sb.toString())
+            } catch (t: Throwable) {
+                Log.w(TAG, "首帧探针失败（硬件位图回读受限，不影响显示）: " + t.message)
+            }
+        }
         glassView.invalidate()
     }
+    private var frameProbed = false
 
     // ---- 模式 API（服务层调用，与旧控件同名） ----
 
@@ -348,11 +376,13 @@ half4 main(float2 p) {
             it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
             overlayView.layoutParams = it
         }
-        // 剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面）
-        blurSolid = 1f - (1f - GlassCore.BLUR_SOLID) * p
-        blurEnd = 1.0001f - (1.0001f - GlassCore.BLUR_END) * p
-        alphaHold = 1.0001f - (1.0001f - GlassCore.ALPHA_HOLD) * p
-        alphaEnd = 1.0001f - (1.0001f - GlassCore.ALPHA_END) * p
+        // 剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面）。
+        // p=0 时阈值取超界非退化值（1.0/2.0、1.5/2.0）——旧写法 p=0 时 hold==aEnd 触发
+        // AGSL smoothstep 除零 → NaN → GPU 渲染成纯白（v28 首测"一片白"根因）
+        blurSolid = 1f + (GlassCore.BLUR_SOLID - 1f) * p
+        blurEnd = 2f + (GlassCore.BLUR_END - 2f) * p
+        alphaHold = 1.5f + (GlassCore.ALPHA_HOLD - 1.5f) * p
+        alphaEnd = 2f + (GlassCore.ALPHA_END - 2f) * p
         syncUniforms()
         invalidate()
         overlayView.invalidate()
