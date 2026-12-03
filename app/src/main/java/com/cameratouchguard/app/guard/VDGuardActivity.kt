@@ -26,7 +26,7 @@ class VDGuardActivity : Activity() {
     }
 
     lateinit var island: DynamicIslandView   // 旧字段（保留兼容，VD 模式不再使用）
-    lateinit var vdGlass: VdGlassView             // VD 专用液态玻璃（原生模糊）
+    lateinit var vdGlass: GlassPanelView             // VD 专用液态玻璃（原生模糊）
         private set
     private lateinit var rootLayout: FrameLayout
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
@@ -65,8 +65,8 @@ class VDGuardActivity : Activity() {
         island.setRoundOutline((28 * resources.displayMetrics.density).toInt())
         root.addView(island, FrameLayout.LayoutParams(0, 0))
 
-        // ===== VD 专用液态玻璃（原生 GPU 模糊，与悬浮窗系统完全分离的第二套实现）=====
-        vdGlass = VdGlassView(this).also {
+        // ===== VD 专用玻璃面板 v28（AGSL 逐行高斯+色散+圆角蒙版，与悬浮窗系统完全分离的第二套实现）=====
+        vdGlass = GlassPanelView(this).also {
             it.visibility = View.GONE
             it.elevation = 8 * resources.displayMetrics.density
             root.addView(it, FrameLayout.LayoutParams(

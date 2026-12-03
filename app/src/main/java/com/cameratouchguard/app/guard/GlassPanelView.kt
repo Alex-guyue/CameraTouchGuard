@@ -1,0 +1,472 @@
+package com.cameratouchguard.app.guard
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
+import kotlin.random.Random
+
+/** 下拉跟手目标（玻璃面板控件与悬浮窗 DynamicIslandView 共用最小接口） */
+interface PullTarget {
+    fun setPullProgress(p: Float)
+    fun expand()
+    fun collapse(onEnd: (() -> Unit)? = null)
+}
+
+/**
+ * 玻璃面板控件 v28（虚拟屏展开面板全新重构，替代旧 VdGlassView 全部代码）。
+ *
+ * 结构：容器（轮廓裁切兜底）+ glassView（画实时帧 + AGSL 着色器）+ overlayView（描边/噪点/文字）。
+ * 着色器 = 逐行半径高斯（全分辨率采样）+ 透明剖面 + 边缘折射提亮 + RGB 色散 + 圆角蒙版（圆角外忽略）。
+ * 无黑幕布、无 CPU 逐行绘制——全部 GPU 单遍完成，60~120fps。
+ * 可调参数（实时生效，uniform 直通）：blurRadiusDp / blurSolid / blurEnd / alphaHold / alphaEnd /
+ * edgeBandPx / edgeShiftPx / cornerRadiusDp。
+ * 专用日志：adb logcat -s GlassPanel（编译结果/几何/模式/帧率/逐帧耗时）。
+ */
+class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
+
+    companion object {
+        /** 专用 adb 日志：logcat -s GlassPanel */
+        private const val TAG = "GlassPanel"
+        private const val SHOW_LOG = true
+
+        // AGSL：与模拟器 scripts/GlassPreview.java 同一算法
+        private const val SHADER_AGSL = """
+uniform shader uContent;
+uniform float2 uSize;
+uniform float uInverted;
+uniform float uRadiusMax;
+uniform float uSolid;
+uniform float uBlurEnd;
+uniform float uHold;
+uniform float uAlphaEnd;
+uniform float uEdgeBand;
+uniform float uEdgeShift;
+uniform float uCornerR;
+
+half4 main(float2 p) {
+    float w = max(uSize.x, 1.0);
+    float h = max(uSize.y, 1.0);
+    float k = p.y / h;
+    if (uInverted > 0.5) { k = 1.0 - k; }
+    // 1) 逐行半径高斯（v28 剖面）
+    float radius = uRadiusMax * (1.0 - smoothstep(uSolid, uBlurEnd, k));
+    half4 c = uContent.eval(p);
+    if (radius >= 0.75) {
+        half4 acc = half4(0.0);
+        for (int i = 0; i < 12; i++) {
+            float ang = 6.2831853 * float(i) / 12.0;
+            float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius, float2(0.0), uSize);
+            acc += uContent.eval(q);
+        }
+        for (int i = 0; i < 8; i++) {
+            float ang = 6.2831853 * float(i) / 8.0 + 0.26;
+            float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius * 0.55, float2(0.0), uSize);
+            acc += uContent.eval(q);
+        }
+        c = acc * 0.05;
+    }
+    // 2) 边缘衍射带：折射提亮 + RGB 色散（锚定边除外）
+    float band = max(uEdgeBand, 1.0);
+    float dx = min(p.x, w - 1.0 - p.x) / band;
+    float dyF = (uInverted > 0.5 ? p.y : h - 1.0 - p.y) / band;
+    float dE = min(dx, dyF);
+    if (dE < 1.0) {
+        float s = (1.0 - dE) * (1.0 - dE);
+        float2 dir = float2(0.0);
+        if (dyF < dx) { dir.y = uInverted > 0.5 ? -1.0 : 1.0; }
+        else { dir.x = p.x < w * 0.5 ? -1.0 : 1.0; }
+        float pull = s * 12.0;
+        float sh = s * uEdgeShift;
+        float2 qr = clamp(p + dir * (pull + sh), float2(0.0), uSize);
+        float2 qg = clamp(p + dir * pull, float2(0.0), uSize);
+        float2 qb = clamp(p + dir * (pull - sh), float2(0.0), uSize);
+        half3 col = half3(uContent.eval(qr).r, uContent.eval(qg).g, uContent.eval(qb).b);
+        col += half3(0.10 * s);
+        c = half4(col, c.a);
+    }
+    // 3) 圆角蒙版（圆角外忽略；近端角直角、远端角 uCornerR）
+    float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
+    float rC = max(uCornerR, 1.0);
+    float d;
+    if (q2.y < h - rC) {
+        d = -min(min(q2.x, w - 1.0 - q2.x), q2.y);
+    } else {
+        float2 cc = float2(q2.x < w * 0.5 ? rC : w - 1.0 - rC, h - rC);
+        d = length(q2 - cc) - rC;
+    }
+    float corner = 1.0 - smoothstep(-1.5, 1.5, d);
+    // 4) 透明剖面
+    float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
+    return half4(c.rgb, c.a * alpha);
+}
+"""
+    }
+
+    private val dp = context.resources.displayMetrics.density
+    private val screenW = context.resources.displayMetrics.widthPixels
+    private val screenH = context.resources.displayMetrics.heightPixels
+
+    // ---- 可调参数（实时生效，uniform 直通；默认=模拟器定版值） ----
+    var blurRadiusPx = 34f * dp
+    var edgeBandPx = GlassCore.EDGE_BAND
+    var edgeShiftPx = GlassCore.EDGE_SHIFT
+    var cornerRadiusPx = 34f * dp
+
+    // ---- 剖面（实时值，随动画 progress 插值；基准=GlassCore 常量） ----
+    private var blurSolid = GlassCore.BLUR_SOLID
+    private var blurEnd = GlassCore.BLUR_END
+    private var alphaHold = GlassCore.ALPHA_HOLD
+    private var alphaEnd = GlassCore.ALPHA_END
+
+    // ---- 状态 ----
+    var mode = 0; private set            // 0 隐藏 / 1 胶囊 / 2 面板
+    var progress = 0f; private set
+    private var pillW = (230 * dp).toInt()
+    private var pillH = (56 * dp).toInt()
+    private var halfH = 0
+    private var inverted = false
+    private var animator: ValueAnimator? = null
+    private var uniformsDirty = true
+
+    // ---- 实时帧 ----
+    private var frame: Bitmap? = null
+    private var frameCount = 0
+    private var fpsLast = 0L
+
+    private val shader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+        try {
+            val s = RuntimeShader(SHADER_AGSL.trimIndent())
+            Log.i(TAG, "AGSL 着色器编译成功（逐行高斯+色散+圆角蒙版）")
+            s
+        } catch (t: Throwable) {
+            Log.e(TAG, "AGSL 编译失败→回退无模糊直显", t)
+            null
+        }
+    } else {
+        Log.w(TAG, "API<33 无 AGSL，回退无模糊直显")
+        null
+    }
+
+    private val glassView = object : View(context) {
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val src = RectF()
+        private val dst = RectF()
+        override fun onDraw(canvas: Canvas) {
+            val b = frame ?: return
+            val gw = width; val gh = height
+            if (gw <= 0 || gh <= 0) return
+            val gx = (screenW - gw) / 2f
+            val gy = if (inverted) (screenH - gh).toFloat() else 0f
+            src.set(gx, gy, gx + gw, gy + gh)
+            dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
+            canvas.drawBitmap(b, src, dst, paint)
+            frameCount++
+            val now = SystemClock.elapsedRealtime()
+            if (fpsLast == 0L) fpsLast = now
+            else if (now - fpsLast >= 5000) {
+                Log.i(TAG, "帧率 " + (frameCount * 1000 / (now - fpsLast)) + "fps（5s，含实时帧+动画帧）")
+                fpsLast = now; frameCount = 0
+            }
+        }
+    }
+
+    private val overlayView = OverlayView(context)
+
+    init {
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val p = outlinePath() ?: return outline.setRect(0, 0, view.width, view.height)
+                outline.setPath(p)
+            }
+        }
+        if (shader != null && Build.VERSION.SDK_INT >= 33) {
+            glassView.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "uContent"))
+        }
+        addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+        addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+        visibility = View.GONE
+        Log.i(TAG, "GlassPanelView 初始化：R=" + (blurRadiusPx / dp) + "dp solid=" + blurSolid +
+            " end=" + blurEnd + " hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+            " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null))
+    }
+
+    private fun syncUniforms() {
+        val s = shader ?: return
+        val gw = glassView.width.coerceAtLeast(1)
+        val gh = glassView.height.coerceAtLeast(1)
+        try {
+            s.setFloatUniform("uSize", gw.toFloat(), gh.toFloat())
+            s.setFloatUniform("uInverted", if (inverted) 1f else 0f)
+            s.setFloatUniform("uRadiusMax", blurRadiusPx)
+            s.setFloatUniform("uSolid", blurSolid)
+            s.setFloatUniform("uBlurEnd", blurEnd)
+            s.setFloatUniform("uHold", alphaHold)
+            s.setFloatUniform("uAlphaEnd", alphaEnd)
+            s.setFloatUniform("uEdgeBand", edgeBandPx)
+            s.setFloatUniform("uEdgeShift", edgeShiftPx)
+            s.setFloatUniform("uCornerR", cornerRadiusPx)
+        } catch (t: Throwable) {
+            Log.e(TAG, "uniform 更新失败", t)
+        }
+    }
+
+    /** 实时帧直通（引用赋值，零拷贝；60~120Hz 随源） */
+    fun setFrame(b: Bitmap) {
+        frame = b
+        glassView.invalidate()
+    }
+
+    // ---- 模式 API（服务层调用，与旧控件同名） ----
+
+    fun showPill(pw: Int, ph: Int) {
+        animator?.cancel()
+        mode = 1
+        pillW = pw; pillH = ph
+        inverted = GuardService.instance?.isInverted() ?: false
+        progress = 0f
+        applyGeometry()
+        visibility = View.VISIBLE
+        alpha = 1f
+        Log.i(TAG, "胶囊模式 " + pw + "x" + ph + " inverted=" + inverted)
+    }
+
+    fun showPullPanel(halfHeight: Int, inv: Boolean) {
+        animator?.cancel()
+        mode = 2
+        halfH = halfHeight
+        inverted = inv
+        progress = 0f
+        applyGeometry()
+        visibility = View.VISIBLE
+        alpha = 1f
+        Log.i(TAG, "面板几何 halfH=" + halfHeight + " inverted=" + inv)
+    }
+
+    fun showPanel(halfHeight: Int, inv: Boolean) {
+        showPullPanel(halfHeight, inv)
+        expand()
+    }
+
+    fun hide() {
+        animator?.cancel()
+        mode = 0
+        visibility = View.GONE
+        Log.i(TAG, "隐藏")
+    }
+
+    override fun setPullProgress(p: Float) {
+        animator?.cancel()
+        setProgress(p.coerceIn(0f, 1f))
+    }
+
+    override fun expand() {
+        animateTo(1f, 320L)
+    }
+
+    override fun collapse(onEnd: (() -> Unit)?) {
+        animateTo(0f, 280L, onEnd)
+    }
+
+    fun collapseToPill(pw: Int, ph: Int) {
+        collapse {
+            if (mode != 0) showPill(pw, ph)
+        }
+    }
+
+    private fun animateTo(target: Float, duration: Long, onEnd: (() -> Unit)? = null) {
+        animator?.cancel()
+        val a = ValueAnimator.ofFloat(progress, target).apply {
+            this.duration = duration
+            addUpdateListener { setProgress(it.animatedValue as Float) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var fired = false
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!fired) { fired = true; onEnd?.invoke() }
+                }
+            })
+        }
+        animator = a
+        a.start()
+    }
+
+    /** 动画/跟手进度：几何 + 剖面 uniform 一起插值（零重建，60/120fps 直通） */
+    private fun setProgress(p: Float) {
+        progress = p
+        applyGeometry()
+        if (Math.abs(p - (lastLoggedProgress ?: -1f)) > 0.2f || p <= 0.01f || p >= 0.99f) {
+            lastLoggedProgress = p
+            Log.i(TAG, "progress=" + String.format("%.2f", p))
+        }
+    }
+    private var lastLoggedProgress: Float? = null
+
+    private fun applyGeometry() {
+        val p = progress
+        // 容器与玻璃矩形随 progress 插值（与模拟器 render(progress) 完全一致）
+        val gw = (pillW + (screenW - pillW) * p).toInt()
+        val gh = (pillH + (Math.max(halfH, pillH) - pillH) * p).toInt()
+        val contH = gh
+        val rEff = (pillH / 2f) + (cornerRadiusPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
+        glassCurW = gw; glassCurH = gh; glassCurR = rEff
+        (layoutParams as? LayoutParams)?.let {
+            it.width = LayoutParams.MATCH_PARENT
+            it.height = contH
+            it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
+            layoutParams = it
+        }
+        (glassView.layoutParams as? LayoutParams)?.let {
+            it.width = gw
+            it.height = gh
+            it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
+            glassView.layoutParams = it
+        }
+        (overlayView.layoutParams as? LayoutParams)?.let {
+            it.width = gw
+            it.height = gh
+            it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
+            overlayView.layoutParams = it
+        }
+        // 剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面）
+        blurSolid = 1f - (1f - GlassCore.BLUR_SOLID) * p
+        blurEnd = 1.0001f - (1.0001f - GlassCore.BLUR_END) * p
+        alphaHold = 1.0001f - (1.0001f - GlassCore.ALPHA_HOLD) * p
+        alphaEnd = 1.0001f - (1.0001f - GlassCore.ALPHA_END) * p
+        syncUniforms()
+        invalidate()
+        overlayView.invalidate()
+    }
+    private var glassCurW = 0
+    private var glassCurH = 0
+    private var glassCurR = 0f
+
+    /** 触点是否落在胶囊形体内（±padDp 容差） */
+    fun hitPill(x: Float, y: Float, padDp: Float): Boolean {
+        val pad = padDp * dp
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        val cx = loc[0] + width / 2f
+        val y0 = loc[1].toFloat()
+        val half = pillW / 2f + pad
+        val bodyH = if (mode == 2) pillH.toFloat() else height.toFloat()
+        return x >= cx - half && x <= cx + half && y >= y0 - pad && y <= y0 + bodyH + pad
+    }
+
+    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+        if (mode == 2) return true
+        return hitPill(e.rawX, e.rawY, 0f)
+    }
+
+    /** 轮廓（容器裁切兜底 + 描边共用）：胶囊=全圆角；面板=顶部直角+远端圆角 */
+    private fun outlinePath(): Path? {
+        if (glassCurW <= 0 || glassCurH <= 0) return null
+        val p = Path()
+        val r = glassCurR
+        val gx = ((screenW - glassCurW) / 2f)
+        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
+        val capsule = progress < 0.5f
+        if (capsule) {
+            p.addRoundRect(RectF(gx, gy, gx + glassCurW, gy + glassCurH), r, r, Path.Direction.CW)
+        } else {
+            val radii = if (!inverted) {
+                floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r)
+            } else {
+                floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+            p.addRoundRect(RectF(gx, gy, gx + glassCurW, gy + glassCurH), radii, Path.Direction.CW)
+        }
+        return p
+    }
+
+    /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */
+    private inner class OverlayView(ctx: Context) : View(ctx) {
+        private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
+        private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 2f * dp; color = 0x59FFFFFF
+        }
+        private val edgeGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 4f * dp; color = 0x1FFFFFFF
+        }
+        private val edgeDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 2.5f * dp; color = 0x1F000000
+        }
+        private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; typeface = Typeface.SANS_SERIF; textSize = 14f * dp
+            textAlign = Paint.Align.CENTER
+        }
+        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textSize = 20f * dp; textAlign = Paint.Align.CENTER
+        }
+        private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCCFFFFFF.toInt(); typeface = Typeface.SANS_SERIF
+            textSize = 12f * dp; textAlign = Paint.Align.CENTER
+        }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x48FFFFFF }
+        private var noiseReady = false
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f || mode == 0) return
+            if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
+            canvas.drawRect(0f, 0f, w, h, noisePaint)
+            outlinePath()?.let { p ->
+                canvas.save()
+                canvas.translate(0.75f * dp, 0.75f * dp)
+                canvas.drawPath(p, edgeDarkPaint)
+                canvas.restore()
+                canvas.drawPath(p, edgeGlowPaint)
+                canvas.drawPath(p, edgeLightPaint)
+            }
+            if (mode == 1) {
+                canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h / 2f - pillPaint.textSize / 3f, pillPaint)
+                return
+            }
+            val a = ((progress - 0.35f) / 0.4f).coerceIn(0f, 1f)
+            if (a > 0f) {
+                val plateau = pillH.toFloat()
+                val titleY: Float; val subY: Float
+                if (!inverted) { titleY = plateau * 0.40f; subY = plateau * 0.74f }
+                else { titleY = h - plateau * 0.40f; subY = h - plateau * 0.74f }
+                canvas.saveLayerAlpha(0f, 0f, w, h, (255f * a).toInt())
+                canvas.drawText(context.getString(R.string.island_expanded_title), w / 2f, titleY, titlePaint)
+                canvas.drawText(context.getString(R.string.island_expanded_sub), w / 2f, subY, subPaint)
+                canvas.restore()
+            }
+            val barW = 64f * dp; val barH = 4f * dp
+            val barY = if (!inverted) h - 7f * dp else 7f * dp
+            canvas.drawRoundRect(RectF(w / 2f - barW / 2f, barY - barH / 2f, w / 2f + barW / 2f, barY + barH / 2f),
+                barH / 2f, barH / 2f, barPaint)
+        }
+
+        private fun makeNoise(): Shader {
+            val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+            val rnd = Random(7)
+            for (y in 0 until 96) for (x in 0 until 96) {
+                val v = 128 + rnd.nextInt(64) - 32
+                bmp.setPixel(x, y, Color.argb(255, v, v, v))
+            }
+            return android.graphics.BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        }
+    }
+}
