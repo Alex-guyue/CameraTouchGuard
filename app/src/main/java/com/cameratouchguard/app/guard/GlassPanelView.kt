@@ -50,7 +50,6 @@ class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
 
         // AGSL：与模拟器 scripts/GlassPreview.java 同一算法
         private const val SHADER_AGSL = """
-
 uniform shader uContent;
 uniform float2 uSize;
 uniform float uInverted;
@@ -68,42 +67,36 @@ half4 main(float2 p) {
     float h = max(uSize.y, 1.0);
     float k = p.y / h;
     if (uInverted > 0.5) { k = 1.0 - k; }
-    // 1) 逐行半径高斯（v28 剖面）
+    // 1) 逐行半径高斯：20 采样恒执行（radius→0 时采样收敛到本点），eval 不进分支
     float radius = uRadiusMax * (1.0 - smoothstep(uSolid, uBlurEnd, k));
-    half4 c = uContent.eval(p);
-    if (radius >= 0.75) {
-        half4 acc = half4(0.0);
-        for (int i = 0; i < 12; i++) {
-            float ang = 6.2831853 * float(i) / 12.0;
-            float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius, float2(0.0), uSize);
-            acc += uContent.eval(q);
-        }
-        for (int i = 0; i < 8; i++) {
-            float ang = 6.2831853 * float(i) / 8.0 + 0.26;
-            float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius * 0.55, float2(0.0), uSize);
-            acc += uContent.eval(q);
-        }
-        c = acc * 0.05;
+    half4 acc = half4(0.0);
+    for (int i = 0; i < 12; i++) {
+        float ang = 6.2831853 * float(i) / 12.0;
+        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius, float2(0.0), uSize);
+        acc += uContent.eval(q);
     }
-    // 2) 边缘衍射带：折射提亮 + RGB 色散（锚定边除外）
+    for (int i = 0; i < 8; i++) {
+        float ang = 6.2831853 * float(i) / 8.0 + 0.26;
+        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius * 0.55, float2(0.0), uSize);
+        acc += uContent.eval(q);
+    }
+    half4 c = acc * 0.05;
+    // 2) 边缘衍射带：折射提亮 + RGB 色散（权重混合，eval 不进分支）
     float band = max(uEdgeBand, 1.0);
     float dx = min(p.x, w - 1.0 - p.x) / band;
     float dyF = (uInverted > 0.5 ? p.y : h - 1.0 - p.y) / band;
-    float dE = min(dx, dyF);
-    if (dE < 1.0) {
-        float s = (1.0 - dE) * (1.0 - dE);
-        float2 dir = float2(0.0);
-        if (dyF < dx) { dir.y = uInverted > 0.5 ? -1.0 : 1.0; }
-        else { dir.x = p.x < w * 0.5 ? -1.0 : 1.0; }
-        float pull = s * 12.0;
-        float sh = s * uEdgeShift;
-        float2 qr = clamp(p + dir * (pull + sh), float2(0.0), uSize);
-        float2 qg = clamp(p + dir * pull, float2(0.0), uSize);
-        float2 qb = clamp(p + dir * (pull - sh), float2(0.0), uSize);
-        half3 col = half3(uContent.eval(qr).r, uContent.eval(qg).g, uContent.eval(qb).b);
-        col += half3(0.10 * s);
-        c = half4(col, c.a);
-    }
+    float s = 1.0 - smoothstep(0.0, 1.0, min(dx, dyF));
+    float2 dir = float2(0.0);
+    if (dyF < dx) { dir.y = uInverted > 0.5 ? -1.0 : 1.0; }
+    else { dir.x = p.x < w * 0.5 ? -1.0 : 1.0; }
+    float pull = s * 12.0;
+    float sh = s * uEdgeShift;
+    float2 qr = clamp(p + dir * (pull + sh), float2(0.0), uSize);
+    float2 qg = clamp(p + dir * pull, float2(0.0), uSize);
+    float2 qb = clamp(p + dir * (pull - sh), float2(0.0), uSize);
+    half3 col = half3(uContent.eval(qr).r, uContent.eval(qg).g, uContent.eval(qb).b);
+    col += half3(0.10 * s);
+    c = half4(mix(c.rgb, col, s), c.a);
     // 3) 圆角蒙版（圆角外忽略；近端角直角、远端角 uCornerR）
     float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
     float rC = max(uCornerR, 1.0);
