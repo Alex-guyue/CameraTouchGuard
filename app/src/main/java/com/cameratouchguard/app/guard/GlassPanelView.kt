@@ -1,6 +1,7 @@
 package com.cameratouchguard.app.guard
 
 import android.animation.ValueAnimator
+import com.cameratouchguard.app.R
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
@@ -166,7 +168,7 @@ half4 main(float2 p) {
 
     private val glassView = object : View(context) {
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        private val src = RectF()
+        private val src = Rect()
         private val dst = RectF()
         override fun onDraw(canvas: Canvas) {
             val b = frame ?: return
@@ -174,7 +176,7 @@ half4 main(float2 p) {
             if (gw <= 0 || gh <= 0) return
             val gx = (screenW - gw) / 2f
             val gy = if (inverted) (screenH - gh).toFloat() else 0f
-            src.set(gx, gy, gx + gw, gy + gh)
+            src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
             canvas.drawBitmap(b, src, dst, paint)
             frameCount++

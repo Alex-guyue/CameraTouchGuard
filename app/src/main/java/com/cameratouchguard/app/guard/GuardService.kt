@@ -1298,6 +1298,7 @@ class GuardService : Service() {
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                                 try { VDGuardActivity.instance?.vdGlass?.setFrame(hwBmp) } catch (_: Throwable) {}
+                            }
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
                             if (vdFpsLast == 0L) vdFpsLast = t0
@@ -1333,6 +1334,7 @@ class GuardService : Service() {
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
+                    }
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
                 }
