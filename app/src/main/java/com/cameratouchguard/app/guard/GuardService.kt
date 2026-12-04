@@ -344,25 +344,11 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
-    private var vdGlassSoftA: Bitmap? = null
-    private var vdGlassSoftB: Bitmap? = null
-    private var vdGlassSoftFlip = false
-    private var vdGlassLastSoftMs = 0L
-
-    private fun newVdGlassSoft(): Bitmap =
-        Bitmap.createBitmap(
-            resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels,
-            Bitmap.Config.ARGB_8888
-        )
-
-    /** v28.4：1/2 分辨率渐变模糊底图（GlassCore CPU 烘焙；radiusAt 剖面与预览模拟器同源） */
-    private fun buildGraduatedBlurBitmap(soft: Bitmap): Bitmap? {
+    /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
+    private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         return try {
             val density = resources.displayMetrics.density
             val dw = resources.displayMetrics.widthPixels
-            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-            val cropH = halfH.coerceIn(8, soft.height)
-            val y0 = if (prefs.inverted) (soft.height - cropH).coerceAtLeast(0) else 0
             val w = (dw / 2).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(32)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -1364,9 +1350,10 @@ class GuardService : Service() {
                                     if (now - vdGlassLastSoftMs < 33) return@post
                                     vdGlassLastSoftMs = now
                                     val act = VDGuardActivity.instance ?: return@post
-                                    val dst = if (vdGlassSoftFlip) (vdGlassSoftA ?: newVdGlassSoft()) else (vdGlassSoftB ?: newVdGlassSoft())
-                                    vdGlassSoftFlip = !vdGlassSoftFlip
-                                    android.view.PixelCopy.request(hwBmp, dst,
+                                    val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+                                    val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
+                                    val dst = Bitmap.createBitmap((resources.displayMetrics.widthPixels / 2).coerceAtLeast(64), (halfH / 2).coerceAtLeast(32), Bitmap.Config.ARGB_8888)
+                                    android.view.PixelCopy.request(r.surface, android.graphics.Rect(0, y0, resources.displayMetrics.widthPixels, y0 + halfH), dst,
                                         object : android.view.PixelCopy.OnPixelCopyFinishedListener {
                                         override fun onPixelCopyFinished(copyResult: Int) {
                                             val res = copyResult
@@ -1383,11 +1370,12 @@ class GuardService : Service() {
                                                 }
                                                 android.util.Log.i("GlassPanel", sb.toString())
                                             }
-                                            main.post { act.vdGlass?.setFrame(dst) }
-                                            val blur = buildGraduatedBlurBitmap(dst)
-                                            if (blur != null) main.post {
-                                                act.vdGlass?.setBlurFrame(blur, if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2)
-                                            }
+                                            val px = IntArray(dst.width * dst.height)
+                                            dst.getPixels(px, 0, dst.width, 0, 0, dst.width, dst.height)
+                                            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * resources.displayMetrics.density * (dst.width.toFloat() / resources.displayMetrics.widthPixels)
+                                            GlassCore.progressiveGaussian(px, dst.width, dst.height, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
+                                            dst.setPixels(px, 0, dst.width, 0, 0, dst.width, dst.height)
+                                            main.post { act.vdGlass?.setBlurFrame(dst, halfH) }
                                             } else {
                                                 android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + copyResult)
                                             }
@@ -1438,9 +1426,11 @@ class GuardService : Service() {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
                             vdGlassLastSoftMs = now
-                            val blur = buildGraduatedBlurBitmap(bmp)
+                            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
                             if (blur != null) main.post {
-                                VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2)
+                                VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH)
                             }
                         } catch (_: Throwable) {}
                     }
