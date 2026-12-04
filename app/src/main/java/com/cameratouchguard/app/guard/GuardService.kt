@@ -1357,7 +1357,8 @@ class GuardService : Service() {
                             // （白/透明根因），悬浮窗定版 AGSL 玻璃喂软件位图从未翻车。后台回读不占主线程。
                             // v28.4：PixelCopy 等栅栏回读（Bitmap.copy 在本机读回黑帧）→ 探针 →
                             // 玻璃帧 + 1/2 分辨率渐变模糊底图（GlassCore CPU 烘焙，30fps 上限）
-                            ensureVdGlassHandler().post {
+                            val glassH = ensureVdGlassHandler()
+                            glassH.post {
                                 try {
                                     val now = android.os.SystemClock.elapsedRealtime()
                                     if (now - vdGlassLastSoftMs < 33) return@post
@@ -1391,7 +1392,7 @@ class GuardService : Service() {
                                                 android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + copyResult)
                                             }
                                         }
-                                    }, vdGlassHandler)
+                                    }, glassH)
                                 } catch (t: Throwable) {
                                     android.util.Log.w("GlassPanel", "玻璃帧回读失败: " + t.message)
                                 }
