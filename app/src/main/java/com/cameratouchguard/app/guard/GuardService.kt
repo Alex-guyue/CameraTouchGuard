@@ -1365,8 +1365,10 @@ class GuardService : Service() {
                                     val act = VDGuardActivity.instance ?: return@post
                                     val dst = if (vdGlassSoftFlip) (vdGlassSoftA ?: newVdGlassSoft()) else (vdGlassSoftB ?: newVdGlassSoft())
                                     vdGlassSoftFlip = !vdGlassSoftFlip
-                                    android.view.PixelCopy.request(hwBmp, dst, { res ->
-                                        if (res == android.view.PixelCopy.SUCCESS) {
+                                    android.view.PixelCopy.request(hwBmp, dst,
+                                        object : android.view.PixelCopy.OnPixelCopyFinishedListener {
+                                        override fun onPixelCopyFinished(copyResult: Int) {
+                                            val res = copyResult
                                             vdGlassFrames++
                                             if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
                                                 val cx = dst.width / 2
@@ -1384,8 +1386,9 @@ class GuardService : Service() {
                                             if (blur != null) main.post {
                                                 act.vdGlass?.setBlurFrame(blur, if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2)
                                             }
-                                        } else {
-                                            android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + res)
+                                            } else {
+                                                android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + copyResult)
+                                            }
                                         }
                                     }, vdGlassHandler)
                                 } catch (t: Throwable) {
