@@ -53,9 +53,6 @@ class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
 uniform shader uContent;
 uniform float2 uSize;
 uniform float uInverted;
-uniform float uRadiusMax;
-uniform float uSolid;
-uniform float uBlurEnd;
 uniform float uHold;
 uniform float uAlphaEnd;
 uniform float uEdgeBand;
@@ -67,20 +64,8 @@ half4 main(float2 p) {
     float h = max(uSize.y, 1.0);
     float k = p.y / h;
     if (uInverted > 0.5) { k = 1.0 - k; }
-    // 1) 逐行半径高斯：20 采样恒执行（radius→0 时采样收敛到本点），eval 不进分支
-    float radius = uRadiusMax * (1.0 - smoothstep(uSolid, uBlurEnd, k));
-    half4 acc = half4(0.0);
-    for (int i = 0; i < 12; i++) {
-        float ang = 6.2831853 * float(i) / 12.0;
-        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius, float2(0.0), uSize);
-        acc += uContent.eval(q);
-    }
-    for (int i = 0; i < 8; i++) {
-        float ang = 6.2831853 * float(i) / 8.0 + 0.26;
-        float2 q = clamp(p + float2(cos(ang), sin(ang)) * radius * 0.55, float2(0.0), uSize);
-        acc += uContent.eval(q);
-    }
-    half4 c = acc * 0.05;
+    // 1) 内容采样（模糊已由 CPU 烘焙进底图；恒执行无循环无分支采样——本机验证形态）
+    half4 c = uContent.eval(p);
     // 2) 边缘衍射带：折射提亮 + RGB 色散（权重混合，eval 不进分支）
     float band = max(uEdgeBand, 1.0);
     float dx = min(p.x, w - 1.0 - p.x) / band;
@@ -108,7 +93,7 @@ half4 main(float2 p) {
         d = length(q2 - cc) - rC;
     }
     float corner = 1.0 - smoothstep(-1.5, 1.5, d);
-    // 4) 透明剖面
+    // 4) 透明剖面（下部清晰区由镜像透过 alpha 渐变提供）
     float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
     return half4(c.rgb, c.a * alpha);
 }
@@ -125,11 +110,11 @@ half4 main(float2 p) {
     var edgeShiftPx = GlassCore.EDGE_SHIFT
     var cornerRadiusPx = 34f * dp
 
-    // ---- 剖面（实时值，随动画 progress 插值；基准=GlassCore 常量） ----
-    private var blurSolid = GlassCore.BLUR_SOLID
-    private var blurEnd = GlassCore.BLUR_END
+    // ---- 剖面（实时值，随动画 progress 插值；模糊本身由 CPU 烘焙底图提供） ----
     private var alphaHold = GlassCore.ALPHA_HOLD
     private var alphaEnd = GlassCore.ALPHA_END
+    private var blurBmp: Bitmap? = null
+    private var blurBaseH = 0
 
     // ---- 状态 ----
     var mode = 0; private set            // 0 隐藏 / 1 胶囊 / 2 面板
@@ -165,12 +150,25 @@ half4 main(float2 p) {
         private val src = Rect()
         private val dst = RectF()
         override fun onDraw(canvas: Canvas) {
-            val b = frame ?: return
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
-            val gx = (screenW - gw) / 2f
-            val gy = if (inverted) (screenH - gh).toFloat() else 0f
-            src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
+            val blur = blurBmp
+            val b: Bitmap
+            if (blur != null && blurBaseH > 0) {
+                // 模糊底图（对应整块玻璃区域），srcRect 取当前玻璃矩形子区
+                val sx = blur.width / screenW.toFloat()
+                val sy = blur.height / blurBaseH.toFloat()
+                val gx = (screenW - gw) / 2f
+                val gy = if (inverted) (blurBaseH - gh).toFloat() else 0f
+                src.set(Math.round(gx * sx), Math.round(gy * sy), Math.round((gx + gw) * sx), Math.round((gy + gh) * sy))
+                b = blur
+            } else {
+                val f = frame ?: return
+                val gx = (screenW - gw) / 2f
+                val gy = if (inverted) (screenH - gh).toFloat() else 0f
+                src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
+                b = f
+            }
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
             canvas.drawBitmap(b, src, dst, paint)
             frameCount++
@@ -212,18 +210,14 @@ half4 main(float2 p) {
         syncCount++
         if (syncCount == 1 || syncCount % 120 == 0) {
             Log.i(TAG, "uniform: size=" + glassView.width + "x" + glassView.height +
-                " R=" + blurRadiusPx + " solid=" + blurSolid + " end=" + blurEnd +
                 " hold=" + alphaHold + " aEnd=" + alphaEnd + " inv=" + inverted +
-                " frame=" + (frame != null))
+                " frame=" + (frame != null) + " blur=" + (blurBmp != null))
         }
         val gw = glassView.width.coerceAtLeast(1)
         val gh = glassView.height.coerceAtLeast(1)
         try {
             s.setFloatUniform("uSize", gw.toFloat(), gh.toFloat())
             s.setFloatUniform("uInverted", if (inverted) 1f else 0f)
-            s.setFloatUniform("uRadiusMax", blurRadiusPx)
-            s.setFloatUniform("uSolid", blurSolid)
-            s.setFloatUniform("uBlurEnd", blurEnd)
             s.setFloatUniform("uHold", alphaHold)
             s.setFloatUniform("uAlphaEnd", alphaEnd)
             s.setFloatUniform("uEdgeBand", edgeBandPx)
@@ -259,6 +253,13 @@ half4 main(float2 p) {
         glassView.invalidate()
     }
     private var frameProbed = false
+
+    /** 模糊底图直通（CPU 烘焙，30fps 上限；控件只换引用+重绘） */
+    fun setBlurFrame(b: Bitmap, baseH: Int) {
+        blurBmp = b
+        blurBaseH = baseH
+        glassView.invalidate()
+    }
 
     // ---- 模式 API（服务层调用，与旧控件同名） ----
 
@@ -370,11 +371,8 @@ half4 main(float2 p) {
             it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
             overlayView.layoutParams = it
         }
-        // 剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面）。
-        // p=0 时阈值取超界非退化值（1.0/2.0、1.5/2.0）——旧写法 p=0 时 hold==aEnd 触发
-        // AGSL smoothstep 除零 → NaN → GPU 渲染成纯白（v28 首测"一片白"根因）
-        blurSolid = 1f + (GlassCore.BLUR_SOLID - 1f) * p
-        blurEnd = 2f + (GlassCore.BLUR_END - 2f) * p
+        // 透明剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面），
+        // p=0 取超界非退化值（1.5/2.0）避免 smoothstep 除零 NaN=白屏（v28.1 教训）
         alphaHold = 1.5f + (GlassCore.ALPHA_HOLD - 1.5f) * p
         alphaEnd = 2f + (GlassCore.ALPHA_END - 2f) * p
         syncUniforms()

@@ -315,7 +315,7 @@ class GuardService : Service() {
             } else {
                 Bitmap.createBitmap(raw, 0, 0, raw.width, panelH)
             }
-            val (blurBmp, rawBmp) = buildGraduatedGlassV28(panel)
+            val (blurBmp, rawBmp) = buildGlassBackdrop(panel)
             val screenBmp = raw.copy(Bitmap.Config.ARGB_8888, false)
             if (!liveLogged) {
                 liveLogged = true
@@ -344,6 +344,43 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
+    private var vdGlassSoftA: Bitmap? = null
+    private var vdGlassSoftB: Bitmap? = null
+    private var vdGlassSoftFlip = false
+    private var vdGlassLastSoftMs = 0L
+
+    private fun newVdGlassSoft(): Bitmap =
+        Bitmap.createBitmap(
+            resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels,
+            Bitmap.Config.ARGB_8888
+        )
+
+    /** v28.4：1/2 分辨率渐变模糊底图（GlassCore CPU 烘焙；radiusAt 剖面与预览模拟器同源） */
+    private fun buildGraduatedBlurBitmap(soft: Bitmap): Bitmap? {
+        return try {
+            val density = resources.displayMetrics.density
+            val dw = resources.displayMetrics.widthPixels
+            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+            val cropH = halfH.coerceIn(8, soft.height)
+            val y0 = if (prefs.inverted) (soft.height - cropH).coerceAtLeast(0) else 0
+            val w = (dw / 2).coerceAtLeast(64)
+            val h = (cropH * w / dw).coerceAtLeast(32)
+            val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(work)
+            val p = Paint(Paint.FILTER_BITMAP_FLAG)
+            c.drawBitmap(soft, android.graphics.Rect(0, y0, soft.width, y0 + cropH), android.graphics.Rect(0, 0, w, h), p)
+            val px = IntArray(w * h)
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
+            work.setPixels(px, 0, w, 0, 0, w, h)
+            work
+        } catch (t: Throwable) {
+            android.util.Log.w("GlassPanel", "模糊底图烘焙失败: " + t.message)
+            null
+        }
+    }
+
     /** VD 玻璃喂帧专用后台线程（硬件位图→软件位图回读；v26 已验证方案） */
     private fun ensureVdGlassHandler(): android.os.Handler {
         val cur = vdGlassHandler
@@ -1318,26 +1355,41 @@ class GuardService : Service() {
                             }
                             // v28.3：玻璃控件喂软件位图——本机硬件位图经 AGSL 特效离屏处理静默输出空内容
                             // （白/透明根因），悬浮窗定版 AGSL 玻璃喂软件位图从未翻车。后台回读不占主线程。
+                            // v28.4：PixelCopy 等栅栏回读（Bitmap.copy 在本机读回黑帧）→ 探针 →
+                            // 玻璃帧 + 1/2 分辨率渐变模糊底图（GlassCore CPU 烘焙，30fps 上限）
                             ensureVdGlassHandler().post {
                                 try {
-                                    val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                    if (soft != null) {
-                                        vdGlassFrames++
-                                        if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
-                                            val cx = soft.width / 2
-                                            val cy = soft.height / 2
-                                            val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
-                                            var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
-                                                .append(' ').append(soft.width).append('x').append(soft.height)
-                                            for (pt in pts) {
-                                                sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (now - vdGlassLastSoftMs < 33) return@post
+                                    vdGlassLastSoftMs = now
+                                    val act = VDGuardActivity.instance ?: return@post
+                                    val dst = if (vdGlassSoftFlip) (vdGlassSoftA ?: newVdGlassSoft()) else (vdGlassSoftB ?: newVdGlassSoft())
+                                    vdGlassSoftFlip = !vdGlassSoftFlip
+                                    android.view.PixelCopy.request(hwBmp, dst, { res ->
+                                        if (res == android.view.PixelCopy.SUCCESS) {
+                                            vdGlassFrames++
+                                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                                val cx = dst.width / 2
+                                                val cy = dst.height / 2
+                                                val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(dst.width - 4, dst.height - 4))
+                                                var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                                    .append(' ').append(dst.width).append('x').append(dst.height)
+                                                for (pt in pts) {
+                                                    sb.append(" [#").append(Integer.toHexString(dst.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                                                }
+                                                android.util.Log.i("GlassPanel", sb.toString())
                                             }
-                                            android.util.Log.i("GlassPanel", sb.toString())
+                                            main.post { act.vdGlass?.setFrame(dst) }
+                                            val blur = buildGraduatedBlurBitmap(dst)
+                                            if (blur != null) main.post {
+                                                act.vdGlass?.setBlurFrame(blur, if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2)
+                                            }
+                                        } else {
+                                            android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + res)
                                         }
-                                        main.post { VDGuardActivity.instance?.vdGlass?.setFrame(soft) }
-                                    }
+                                    }, vdGlassHandler)
                                 } catch (t: Throwable) {
-                                    android.util.Log.w("GlassPanel", "玻璃帧转软失败: " + t.message)
+                                    android.util.Log.w("GlassPanel", "玻璃帧回读失败: " + t.message)
                                 }
                             }
                             // 镜像帧率诊断
@@ -1375,6 +1427,17 @@ class GuardService : Service() {
                     main.post {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
+                    }
+                    ensureVdGlassHandler().post {
+                        try {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - vdGlassLastSoftMs < 33) return@post
+                            vdGlassLastSoftMs = now
+                            val blur = buildGraduatedBlurBitmap(bmp)
+                            if (blur != null) main.post {
+                                VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2)
+                            }
+                        } catch (_: Throwable) {}
                     }
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
@@ -1535,6 +1598,8 @@ class GuardService : Service() {
         vdGlassThread = null
         vdGlassHandler = null
         vdGlassFrames = 0
+        vdGlassSoftA = null
+        vdGlassSoftB = null
         vdLoggedFrames = false
         vdStrideLogged = false
         stopBarPoll()
