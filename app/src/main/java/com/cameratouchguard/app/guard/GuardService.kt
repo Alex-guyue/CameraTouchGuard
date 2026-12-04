@@ -1369,6 +1369,7 @@ class GuardService : Service() {
                                         object : android.view.PixelCopy.OnPixelCopyFinishedListener {
                                         override fun onPixelCopyFinished(copyResult: Int) {
                                             val res = copyResult
+                                            if (res == android.view.PixelCopy.SUCCESS) {
                                             vdGlassFrames++
                                             if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
                                                 val cx = dst.width / 2
