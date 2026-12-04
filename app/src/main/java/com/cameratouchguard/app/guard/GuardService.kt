@@ -1595,8 +1595,6 @@ class GuardService : Service() {
         vdGlassThread = null
         vdGlassHandler = null
         vdGlassFrames = 0
-        vdGlassSoftA = null
-        vdGlassSoftB = null
         vdLoggedFrames = false
         vdStrideLogged = false
         stopBarPoll()
