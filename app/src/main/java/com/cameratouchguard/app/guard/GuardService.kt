@@ -344,6 +344,8 @@ class GuardService : Service() {
      * 垂直透明渐变不烘进位图——shader 里按 uEdgeSideY/uPanelH 连续计算，保证整块玻璃无接缝。
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
+    private var vdGlassLastSoftMs = 0L
+
     /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         return try {
