@@ -1341,34 +1341,39 @@ class GuardService : Service() {
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                             }
-                            // v28.5：玻璃喂帧=CPU 软件解码 imageToBitmap（悬浮窗实时模糊同款内容源）。
-                            // 本机 GPU→CPU 回读全黑（hwBmp.copy/PixelCopy(surface) 均黑帧）——软解是唯一已验证通路。
-                            // 30fps 上限：~6ms 行级快解 + ~10ms GlassCore 烘焙，全在后台线程。
-                            ensureVdGlassHandler().post {
-                                try {
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    if (now - vdGlassLastSoftMs < 33) return@post
-                                    vdGlassLastSoftMs = now
-                                    val act = VDGuardActivity.instance ?: return@post
-                                    val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                                    val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
-                                    val soft = imageToBitmap(img) ?: return@post
-                                    vdGlassFrames++
-                                    if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
-                                        val cx = soft.width / 2
-                                        val cy = soft.height / 2
-                                        val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
-                                        var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
-                                            .append(' ').append(soft.width).append('x').append(soft.height)
-                                        for (pt in pts) {
-                                            sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                            // v28.6：软解必须在监听线程同步执行——img 在下一帧到达即被 close()，
+                            // 异步延迟解码读到的是已关闭缓冲=全黑（v28.5 探针全黑根因，算法本身无误）。
+                            // ~6ms 行级快解 × 33ms 节流 ≈ 30fps，监听线程可承受；烘焙留后台（操作独立拷贝）。
+                            val now0 = android.os.SystemClock.elapsedRealtime()
+                            if (now0 - vdGlassLastSoftMs >= 33) {
+                                vdGlassLastSoftMs = now0
+                                val soft = try { imageToBitmap(img) } catch (_: Throwable) { null }
+                                if (soft != null) {
+                                    ensureVdGlassHandler().post {
+                                        try {
+                                            val act = VDGuardActivity.instance
+                                            if (act != null) {
+                                                val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+                                                val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
+                                                vdGlassFrames++
+                                                if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                                    val cx = soft.width / 2
+                                                    val cy = soft.height / 2
+                                                    val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
+                                                    var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                                        .append(' ').append(soft.width).append('x').append(soft.height)
+                                                    for (pt in pts) {
+                                                        sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                                                    }
+                                                    android.util.Log.i("GlassPanel", sb.toString())
+                                                }
+                                                val blur = bakeGlassBlur(soft, halfH.coerceIn(8, soft.height), y0)
+                                                if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
+                                            }
+                                        } catch (t: Throwable) {
+                                            android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
                                         }
-                                        android.util.Log.i("GlassPanel", sb.toString())
                                     }
-                                    val blur = bakeGlassBlur(soft, halfH.coerceIn(8, soft.height), y0)
-                                    if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
-                                } catch (t: Throwable) {
-                                    android.util.Log.w("GlassPanel", "玻璃软解失败: " + t.message)
                                 }
                             }
                             // 镜像帧率诊断
