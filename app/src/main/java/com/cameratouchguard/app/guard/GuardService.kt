@@ -1322,17 +1322,10 @@ class GuardService : Service() {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
-                    // v28.7：玻璃软解必须在 getHardwareBuffer 之前读 planes——本机同一 Image
-                    // 先取硬件缓冲后 planes 读回全零（探针全黑真因：两种访问模式不能混用）。
-                    // ~6ms 行级快解 × 33ms 节流 ≈ 30fps，监听线程同步执行（v28.6 已验证形态）。
-                    val now0 = android.os.SystemClock.elapsedRealtime()
-                    var glassSoft: Bitmap? = null
-                    if (now0 - vdGlassLastSoftMs >= 33) {
-                        vdGlassLastSoftMs = now0
-                        glassSoft = try { imageToBitmap(img) } catch (_: Throwable) { null }
-                    }
                     // ===== 硬件缓冲路径（首选）：GPU 按缓冲区自带格式解读 → 零拷贝/零字节序假设（修概率性偏色）=====
-                    val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
+                    // v28.8：本机同一 Image 双访问模式互斥（先 GPU 后 planes=全零；先 planes 后 GPU=缓冲失效），
+                    // 硬件缓冲路径停用，全面 planes 软解（v24/v25 久经验证形态，含通道校色 swizzle）。
+                    val hb: android.hardware.HardwareBuffer? = null
                     if (hb != null) {
                         val hwBmp = try { android.graphics.Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null }
                         if (hwBmp != null) {
@@ -1419,13 +1412,27 @@ class GuardService : Service() {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
                             vdGlassLastSoftMs = now
+                            vdGlassFrames++
+                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                val cx = bmp.width / 2
+                                val cy = bmp.height / 2
+                                val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(bmp.width - 4, bmp.height - 4))
+                                var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                    .append(' ').append(bmp.width).append('x').append(bmp.height)
+                                for (pt in pts) {
+                                    sb.append(" [#").append(Integer.toHexString(bmp.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
+                                }
+                                android.util.Log.i("GlassPanel", sb.toString())
+                            }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
                             val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
                             val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
                             if (blur != null) main.post {
                                 VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH)
                             }
-                        } catch (_: Throwable) {}
+                        } catch (t: Throwable) {
+                            android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
+                        }
                     }
                 } finally {
                     if (!hwPath) try { img.close() } catch (_: Throwable) {}   // 硬件路径由下一帧延迟关闭
