@@ -1343,34 +1343,6 @@ class GuardService : Service() {
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                             }
-                            // v28.7：planes 已在上方同步读好（必须先于 getHardwareBuffer）——此处仅后台烘焙
-                            if (glassSoft != null) {
-                                ensureVdGlassHandler().post {
-                                    try {
-                                        val act = VDGuardActivity.instance
-                                        if (act != null) {
-                                            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                                            val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
-                                            vdGlassFrames++
-                                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
-                                                val cx = glassSoft.width / 2
-                                                val cy = glassSoft.height / 2
-                                                val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(glassSoft.width - 4, glassSoft.height - 4))
-                                                var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
-                                                    .append(' ').append(glassSoft.width).append('x').append(glassSoft.height)
-                                                for (pt in pts) {
-                                                    sb.append(" [#").append(Integer.toHexString(glassSoft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
-                                                }
-                                                android.util.Log.i("GlassPanel", sb.toString())
-                                            }
-                                            val blur = bakeGlassBlur(glassSoft, halfH.coerceIn(8, glassSoft.height), y0)
-                                            if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
-                                        }
-                                    } catch (t: Throwable) {
-                                        android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
-                                    }
-                                }
-                            }
                             // 镜像帧率诊断
                             val t0 = android.os.SystemClock.elapsedRealtime()
                             if (vdFpsLast == 0L) vdFpsLast = t0
