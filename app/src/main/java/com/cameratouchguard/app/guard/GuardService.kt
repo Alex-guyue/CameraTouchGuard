@@ -1359,8 +1359,15 @@ class GuardService : Service() {
                         vdStrideLogged = true
                         try {
                             val p0 = img.planes[0]
-                            ErrorLog.log("VD", "帧格式：format=" + img.format + " pixelStride=" + p0.pixelStride + " rowStride=" + p0.rowStride + " w*4=" + img.width * 4)
-                        } catch (_: Throwable) {}
+                            val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+                            val d = if (vdDisplayId > 0) dm.getDisplay(vdDisplayId) else null
+                            android.util.Log.i("GlassPanel", "VD诊断: displayId=" + vdDisplayId
+                                + " state=" + (d?.state ?: -1) + " flags=0x" + Integer.toHexString(d?.flags ?: 0)
+                                + " img.format=" + img.format + " pixelStride=" + p0.pixelStride
+                                + " rowStride=" + p0.rowStride + " w*4=" + img.width * 4)
+                        } catch (t: Throwable) {
+                            android.util.Log.w("GlassPanel", "VD诊断失败: " + t.message)
+                        }
                     }
                     if (vdCalibHold) {
                         // 校准期：保留一帧探针画面供对比，其余丢弃
@@ -1395,6 +1402,30 @@ class GuardService : Service() {
                                     sb.append(" [#").append(Integer.toHexString(bmp.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
                                 }
                                 android.util.Log.i("GlassPanel", sb.toString())
+                                // v28.9：5x5 网格 25 点采样——任何一点非黑即证明内容存在
+                                var grid = StringBuilder("网格探针#").append(vdGlassFrames).append(" 5x5:")
+                                for (gy in 0..4) {
+                                    grid.append(" |")
+                                    for (gx in 0..4) {
+                                        val x = (bmp.width - 1) * gx / 4
+                                        val y = (bmp.height - 1) * gy / 4
+                                        grid.append(' ').append(Integer.toHexString(bmp.getPixel(x, y) and 0xFFFFFF))
+                                    }
+                                }
+                                android.util.Log.i("GlassPanel", grid.toString())
+                                // 第3帧存 PNG（相机此时必已启动）——直接看采集内容是什么
+                                if (vdGlassFrames == 3) {
+                                    try {
+                                        val dir = getExternalFilesDir(null)
+                                        if (dir != null) {
+                                            val pf = java.io.File(dir, "vd_probe.png")
+                                            pf.outputStream().use { fos -> bmp.compress(Bitmap.CompressFormat.PNG, 100, fos) }
+                                            android.util.Log.i("GlassPanel", "探针帧已存: " + pf.absolutePath)
+                                        }
+                                    } catch (t: Throwable) {
+                                        android.util.Log.w("GlassPanel", "探针帧保存失败: " + t.message)
+                                    }
+                                }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
                             val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
