@@ -1341,12 +1341,10 @@ class GuardService : Service() {
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                             }
-                            // v28.3：玻璃控件喂软件位图——本机硬件位图经 AGSL 特效离屏处理静默输出空内容
-                            // （白/透明根因），悬浮窗定版 AGSL 玻璃喂软件位图从未翻车。后台回读不占主线程。
-                            // v28.4：PixelCopy 等栅栏回读（Bitmap.copy 在本机读回黑帧）→ 探针 →
-                            // 玻璃帧 + 1/2 分辨率渐变模糊底图（GlassCore CPU 烘焙，30fps 上限）
-                            val glassH = ensureVdGlassHandler()
-                            glassH.post {
+                            // v28.5：玻璃喂帧=CPU 软件解码 imageToBitmap（悬浮窗实时模糊同款内容源）。
+                            // 本机 GPU→CPU 回读全黑（hwBmp.copy/PixelCopy(surface) 均黑帧）——软解是唯一已验证通路。
+                            // 30fps 上限：~6ms 行级快解 + ~10ms GlassCore 烘焙，全在后台线程。
+                            ensureVdGlassHandler().post {
                                 try {
                                     val now = android.os.SystemClock.elapsedRealtime()
                                     if (now - vdGlassLastSoftMs < 33) return@post
@@ -1354,37 +1352,23 @@ class GuardService : Service() {
                                     val act = VDGuardActivity.instance ?: return@post
                                     val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
                                     val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
-                                    val dst = Bitmap.createBitmap((resources.displayMetrics.widthPixels / 2).coerceAtLeast(64), (halfH / 2).coerceAtLeast(32), Bitmap.Config.ARGB_8888)
-                                    android.view.PixelCopy.request(r.surface, android.graphics.Rect(0, y0, resources.displayMetrics.widthPixels, y0 + halfH), dst,
-                                        object : android.view.PixelCopy.OnPixelCopyFinishedListener {
-                                        override fun onPixelCopyFinished(copyResult: Int) {
-                                            val res = copyResult
-                                            if (res == android.view.PixelCopy.SUCCESS) {
-                                            vdGlassFrames++
-                                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
-                                                val cx = dst.width / 2
-                                                val cy = dst.height / 2
-                                                val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(dst.width - 4, dst.height - 4))
-                                                var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
-                                                    .append(' ').append(dst.width).append('x').append(dst.height)
-                                                for (pt in pts) {
-                                                    sb.append(" [#").append(Integer.toHexString(dst.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
-                                                }
-                                                android.util.Log.i("GlassPanel", sb.toString())
-                                            }
-                                            val px = IntArray(dst.width * dst.height)
-                                            dst.getPixels(px, 0, dst.width, 0, 0, dst.width, dst.height)
-                                            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * resources.displayMetrics.density * (dst.width.toFloat() / resources.displayMetrics.widthPixels)
-                                            GlassCore.progressiveGaussian(px, dst.width, dst.height, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
-                                            dst.setPixels(px, 0, dst.width, 0, 0, dst.width, dst.height)
-                                            main.post { act.vdGlass?.setBlurFrame(dst, halfH) }
-                                            } else {
-                                                android.util.Log.w("GlassPanel", "PixelCopy 失败 res=" + copyResult)
-                                            }
+                                    val soft = imageToBitmap(img) ?: return@post
+                                    vdGlassFrames++
+                                    if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                        val cx = soft.width / 2
+                                        val cy = soft.height / 2
+                                        val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
+                                        var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                            .append(' ').append(soft.width).append('x').append(soft.height)
+                                        for (pt in pts) {
+                                            sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
                                         }
-                                    }, glassH)
+                                        android.util.Log.i("GlassPanel", sb.toString())
+                                    }
+                                    val blur = bakeGlassBlur(soft, halfH.coerceIn(8, soft.height), y0)
+                                    if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
                                 } catch (t: Throwable) {
-                                    android.util.Log.w("GlassPanel", "玻璃帧回读失败: " + t.message)
+                                    android.util.Log.w("GlassPanel", "玻璃软解失败: " + t.message)
                                 }
                             }
                             // 镜像帧率诊断
