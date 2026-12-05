@@ -345,6 +345,7 @@ class GuardService : Service() {
      */
     private fun lerpF(a: Float, b: Float, t: Float) = a + (b - a) * t
     private var vdGlassLastSoftMs = 0L
+    private var vdFrameHb = 0
 
     /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
@@ -1317,6 +1318,8 @@ class GuardService : Service() {
             vdReader = reader
             reader.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                vdFrameHb++
+                if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) android.util.Log.i("GlassPanel", "VD监听心跳#" + vdFrameHb)
                 var hwPath = false
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -1392,7 +1395,7 @@ class GuardService : Service() {
                             if (now - vdGlassLastSoftMs < 33) return@post
                             vdGlassLastSoftMs = now
                             vdGlassFrames++
-                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                            if (vdGlassFrames <= 5 || vdGlassFrames % 300 == 0) {
                                 val cx = bmp.width / 2
                                 val cy = bmp.height / 2
                                 val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(bmp.width - 4, bmp.height - 4))
@@ -1415,16 +1418,24 @@ class GuardService : Service() {
                                 android.util.Log.i("GlassPanel", grid.toString())
                                 // 第3帧存 PNG（相机此时必已启动）——直接看采集内容是什么
                                 if (vdGlassFrames == 3) {
+                                    val targets = ArrayList<java.io.File>()
                                     try {
-                                        val dir = getExternalFilesDir(null)
-                                        if (dir != null) {
-                                            val pf = java.io.File(dir, "vd_probe.png")
+                                        targets.add(java.io.File(
+                                            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                                            "vd_probe.png"))
+                                    } catch (_: Throwable) {}
+                                    getExternalFilesDir(null)?.let { targets.add(java.io.File(it, "vd_probe.png")) }
+                                    var savedPath: String? = null
+                                    for (pf in targets) {
+                                        try {
+                                            pf.parentFile?.mkdirs()
                                             pf.outputStream().use { fos -> bmp.compress(Bitmap.CompressFormat.PNG, 100, fos) }
-                                            android.util.Log.i("GlassPanel", "探针帧已存: " + pf.absolutePath)
-                                        }
-                                    } catch (t: Throwable) {
-                                        android.util.Log.w("GlassPanel", "探针帧保存失败: " + t.message)
+                                            savedPath = pf.absolutePath
+                                            break
+                                        } catch (_: Throwable) {}
                                     }
+                                    if (savedPath != null) android.util.Log.i("GlassPanel", "探针帧已存: " + savedPath)
+                                    else android.util.Log.w("GlassPanel", "探针帧保存失败（两处均不可写）")
                                 }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
