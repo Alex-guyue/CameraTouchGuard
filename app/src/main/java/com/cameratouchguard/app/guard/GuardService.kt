@@ -1322,6 +1322,15 @@ class GuardService : Service() {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
+                    // v28.7：玻璃软解必须在 getHardwareBuffer 之前读 planes——本机同一 Image
+                    // 先取硬件缓冲后 planes 读回全零（探针全黑真因：两种访问模式不能混用）。
+                    // ~6ms 行级快解 × 33ms 节流 ≈ 30fps，监听线程同步执行（v28.6 已验证形态）。
+                    val now0 = android.os.SystemClock.elapsedRealtime()
+                    var glassSoft: Bitmap? = null
+                    if (now0 - vdGlassLastSoftMs >= 33) {
+                        vdGlassLastSoftMs = now0
+                        glassSoft = try { imageToBitmap(img) } catch (_: Throwable) { null }
+                    }
                     // ===== 硬件缓冲路径（首选）：GPU 按缓冲区自带格式解读 → 零拷贝/零字节序假设（修概率性偏色）=====
                     val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
                     if (hb != null) {
@@ -1341,38 +1350,31 @@ class GuardService : Service() {
                             main.post {
                                 try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
                             }
-                            // v28.6：软解必须在监听线程同步执行——img 在下一帧到达即被 close()，
-                            // 异步延迟解码读到的是已关闭缓冲=全黑（v28.5 探针全黑根因，算法本身无误）。
-                            // ~6ms 行级快解 × 33ms 节流 ≈ 30fps，监听线程可承受；烘焙留后台（操作独立拷贝）。
-                            val now0 = android.os.SystemClock.elapsedRealtime()
-                            if (now0 - vdGlassLastSoftMs >= 33) {
-                                vdGlassLastSoftMs = now0
-                                val soft = try { imageToBitmap(img) } catch (_: Throwable) { null }
-                                if (soft != null) {
-                                    ensureVdGlassHandler().post {
-                                        try {
-                                            val act = VDGuardActivity.instance
-                                            if (act != null) {
-                                                val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                                                val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
-                                                vdGlassFrames++
-                                                if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
-                                                    val cx = soft.width / 2
-                                                    val cy = soft.height / 2
-                                                    val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(soft.width - 4, soft.height - 4))
-                                                    var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
-                                                        .append(' ').append(soft.width).append('x').append(soft.height)
-                                                    for (pt in pts) {
-                                                        sb.append(" [#").append(Integer.toHexString(soft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
-                                                    }
-                                                    android.util.Log.i("GlassPanel", sb.toString())
+                            // v28.7：planes 已在上方同步读好（必须先于 getHardwareBuffer）——此处仅后台烘焙
+                            if (glassSoft != null) {
+                                ensureVdGlassHandler().post {
+                                    try {
+                                        val act = VDGuardActivity.instance
+                                        if (act != null) {
+                                            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+                                            val y0 = if (prefs.inverted) (resources.displayMetrics.heightPixels - halfH).coerceAtLeast(0) else 0
+                                            vdGlassFrames++
+                                            if (vdGlassFrames == 1 || vdGlassFrames % 300 == 0) {
+                                                val cx = glassSoft.width / 2
+                                                val cy = glassSoft.height / 2
+                                                val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(glassSoft.width - 4, glassSoft.height - 4))
+                                                var sb = StringBuilder("采集流探针#").append(vdGlassFrames)
+                                                    .append(' ').append(glassSoft.width).append('x').append(glassSoft.height)
+                                                for (pt in pts) {
+                                                    sb.append(" [#").append(Integer.toHexString(glassSoft.getPixel(pt[0], pt[1]) and 0xFFFFFF)).append(']')
                                                 }
-                                                val blur = bakeGlassBlur(soft, halfH.coerceIn(8, soft.height), y0)
-                                                if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
+                                                android.util.Log.i("GlassPanel", sb.toString())
                                             }
-                                        } catch (t: Throwable) {
-                                            android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
+                                            val blur = bakeGlassBlur(glassSoft, halfH.coerceIn(8, glassSoft.height), y0)
+                                            if (blur != null) main.post { act.vdGlass?.setBlurFrame(blur, halfH) }
                                         }
+                                    } catch (t: Throwable) {
+                                        android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
                                     }
                                 }
                             }
