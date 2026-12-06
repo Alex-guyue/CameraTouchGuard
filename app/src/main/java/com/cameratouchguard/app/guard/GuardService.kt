@@ -1552,7 +1552,7 @@ class GuardService : Service() {
             vdActive = true
             vdLaunching = false
             try {
-                val dump = ShellRunner.exec("dumpsys activity activities")
+                val dump = ShellRunner.exec("dumpsys activity activities") ?: ""
                 val marks = dump.lineSequence()
                     .filter { it.contains("Display #") || (vdAppPkg.isNotEmpty() && it.contains(vdAppPkg)) }
                     .take(30).joinToString("\n")
