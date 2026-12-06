@@ -253,6 +253,12 @@ class GuardService : Service() {
 
     private fun imageToBitmap(image: Image): Bitmap? = try {
         val plane = image.planes[0]
+        if (!vdStrideLogged) {
+            vdStrideLogged = true
+            android.util.Log.i("GlassPanel", "帧格式: format=" + image.format
+                + " pixelStride=" + plane.pixelStride + " rowStride=" + plane.rowStride
+                + " w*4=" + image.width * 4)
+        }
         val buf = plane.buffer
         buf.rewind()
         val w = image.width
@@ -1358,20 +1364,6 @@ class GuardService : Service() {
                     }
                     // ===== CPU 回退路径（自检决定 swap）=====
                     val rawBmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
-                    if (!vdStrideLogged) {
-                        vdStrideLogged = true
-                        try {
-                            val p0 = img.planes[0]
-                            val dm = getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-                            val d = if (vdDisplayId > 0) dm.getDisplay(vdDisplayId) else null
-                            android.util.Log.i("GlassPanel", "VD诊断: displayId=" + vdDisplayId
-                                + " state=" + (d?.state ?: -1) + " flags=0x" + Integer.toHexString(d?.flags ?: 0)
-                                + " img.format=" + img.format + " pixelStride=" + p0.pixelStride
-                                + " rowStride=" + p0.rowStride + " w*4=" + img.width * 4)
-                        } catch (t: Throwable) {
-                            android.util.Log.w("GlassPanel", "VD诊断失败: " + t.message)
-                        }
-                    }
                     if (vdCalibHold) {
                         // 校准期：保留一帧探针画面供对比，其余丢弃
                         if (vdCalibFrame == null) vdCalibFrame = rawBmp else try { rawBmp.recycle() } catch (_: Throwable) {}
@@ -1395,7 +1387,7 @@ class GuardService : Service() {
                             if (now - vdGlassLastSoftMs < 33) return@post
                             vdGlassLastSoftMs = now
                             vdGlassFrames++
-                            if (vdGlassFrames <= 5 || vdGlassFrames % 300 == 0) {
+                            if (vdGlassFrames <= 5 || (vdGlassFrames <= 120 && vdGlassFrames % 10 == 0) || vdGlassFrames % 300 == 0) {
                                 val cx = bmp.width / 2
                                 val cy = bmp.height / 2
                                 val pts = arrayOf(intArrayOf(4, 4), intArrayOf(cx, cy), intArrayOf(bmp.width - 4, bmp.height - 4))
@@ -1417,14 +1409,14 @@ class GuardService : Service() {
                                 }
                                 android.util.Log.i("GlassPanel", grid.toString())
                                 // 第3帧存 PNG（相机此时必已启动）——直接看采集内容是什么
-                                if (vdGlassFrames == 3) {
+                                if (vdGlassFrames == 60 || vdGlassFrames == 300) {
                                     val targets = ArrayList<java.io.File>()
                                     try {
                                         targets.add(java.io.File(
                                             android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
                                             "vd_probe.png"))
                                     } catch (_: Throwable) {}
-                                    getExternalFilesDir(null)?.let { targets.add(java.io.File(it, "vd_probe.png")) }
+                                    getExternalFilesDir(null)?.let { targets.add(java.io.File(it, "vd_probe_" + vdGlassFrames + ".png")) }
                                     var savedPath: String? = null
                                     for (pf in targets) {
                                         try {
@@ -1526,6 +1518,12 @@ class GuardService : Service() {
                 return
             }
             vdDisplayId = displayId
+            try {
+                val d = (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager).getDisplay(displayId)
+                android.util.Log.i("GlassPanel", "VD建屏: displayId=" + displayId
+                    + " flags=0x" + Integer.toHexString(d?.flags ?: 0)
+                    + " state=" + (d?.state ?: -1) + " isValid=" + (d?.isValid ?: false))
+            } catch (_: Throwable) {}
             // 虚拟屏模式：全屏透传 Activity 宿主（无悬浮窗）
             main.post { launchVdGuard() }
             Thread.sleep(500)
@@ -1553,6 +1551,16 @@ class GuardService : Service() {
             }
             vdActive = true
             vdLaunching = false
+            try {
+                val dump = ShellRunner.exec("dumpsys activity activities")
+                val marks = dump.lineSequence()
+                    .filter { it.contains("Display #") || (vdAppPkg.isNotEmpty() && it.contains(vdAppPkg)) }
+                    .take(30).joinToString("\n")
+                android.util.Log.i("GlassPanel", "VD任务归属: vdAppPkg=" + vdAppPkg
+                    + " vdTaskId=" + vdTaskId + "\n" + marks)
+            } catch (t: Throwable) {
+                android.util.Log.w("GlassPanel", "任务归属查询失败: " + t.message)
+            }
             main.post { startBarPoll() }
             ErrorLog.log("VD", "虚拟屏就绪 displayId=$displayId")
         } catch (t: Throwable) {
