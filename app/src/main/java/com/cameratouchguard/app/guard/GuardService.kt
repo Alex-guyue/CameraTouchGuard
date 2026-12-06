@@ -373,9 +373,16 @@ class GuardService : Service() {
             work
         } catch (t: Throwable) {
             android.util.Log.w("GlassPanel", "模糊底图烘焙失败: " + t.message)
+            if (!bakeDialogShown) {
+                bakeDialogShown = true
+                ErrorDebugActivity.show("模糊底图烘焙异常\n\n" + t.javaClass.simpleName + ": " + (t.message ?: "?") +
+                    "\n输入: " + soft.width + "x" + soft.height + " cropH=" + cropH + " y0=" + y0 +
+                    "\n\n---- 应用日志 ----\n" + ErrorLog.dump())
+            }
             null
         }
     }
+    private var bakeDialogShown = false
 
     /** VD 玻璃喂帧专用后台线程（硬件位图→软件位图回读；v26 已验证方案） */
     private fun ensureVdGlassHandler(): android.os.Handler {
@@ -1435,7 +1442,16 @@ class GuardService : Service() {
                             val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
                             val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
                             if (blur != null) main.post {
-                                VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH)
+                                val act = VDGuardActivity.instance
+                                val gp = act?.vdGlass
+                                if (gp == null && vdGlassFrames % 120 == 0) {
+                                    android.util.Log.w("GlassPanel", "已喂帧" + vdGlassFrames + "但控件不可达 instance=" + (act != null))
+                                    if (!feedNoCtlShown) {
+                                        feedNoCtlShown = true
+                                        ErrorDebugActivity.show("玻璃喂帧不可达\n\n已喂 " + vdGlassFrames + " 帧但 VDGuardActivity/vdGlass 不可达\ninstance=" + (act != null))
+                                    }
+                                }
+                                gp?.setBlurFrame(blur, halfH)
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)

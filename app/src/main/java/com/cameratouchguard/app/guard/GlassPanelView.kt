@@ -163,11 +163,8 @@ half4 main(float2 p) {
                 src.set(Math.round(gx * sx), Math.round(gy * sy), Math.round((gx + gw) * sx), Math.round((gy + gh) * sy))
                 b = blur
             } else {
-                val f = frame ?: return
-                val gx = (screenW - gw) / 2f
-                val gy = if (inverted) (screenH - gh).toFloat() else 0f
-                src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
-                b = f
+                // v28.13：模糊底图缺失时不画锐利帧（锐利透出=伪装玻璃在工作），留空仅 overlay 呈现
+                return
             }
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
             canvas.drawBitmap(b, src, dst, paint)
@@ -192,6 +189,8 @@ half4 main(float2 p) {
             }
         }
         if (shader != null && Build.VERSION.SDK_INT >= 33) {
+            // v28.13：本机 RenderEffect 直接子视图静默失效（v22 实测结论）——必须包硬件层
+            glassView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             glassView.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "uContent"))
         }
         addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
@@ -199,7 +198,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.12]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.13]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
             "（模糊由 CPU 烘焙底图提供，剖面/圆角/色散由着色器执行）")
     }
@@ -255,9 +254,16 @@ half4 main(float2 p) {
     private var frameProbed = false
 
     /** 模糊底图直通（CPU 烘焙，30fps 上限；控件只换引用+重绘） */
+    private var blurArrive = 0
     fun setBlurFrame(b: Bitmap, baseH: Int) {
         blurBmp = b
         blurBaseH = baseH
+        blurArrive++
+        if (blurArrive == 1 || blurArrive % 300 == 0) {
+            Log.i(TAG, "模糊底图到达#" + blurArrive + " " + b.width + "x" + b.height + " baseH=" + baseH)
+            uniformsDirty = true
+            syncUniforms()
+        }
         glassView.invalidate()
     }
 
