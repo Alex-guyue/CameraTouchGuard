@@ -1553,8 +1553,9 @@ class GuardService : Service() {
             vdLaunching = false
             try {
                 val dump = ShellRunner.exec("dumpsys activity activities") ?: ""
+                val pkgNow = vdAppPkg
                 val marks = dump.lineSequence()
-                    .filter { it.contains("Display #") || (vdAppPkg.isNotEmpty() && it.contains(vdAppPkg)) }
+                    .filter { it.contains("Display #") || (!pkgNow.isNullOrEmpty() && it.contains(pkgNow)) }
                     .take(30).joinToString("\n")
                 android.util.Log.i("GlassPanel", "VD任务归属: vdAppPkg=" + vdAppPkg
                     + " vdTaskId=" + vdTaskId + "\n" + marks)
