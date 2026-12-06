@@ -265,6 +265,7 @@ class GuardService : Service() {
         val h = image.height
         val rowBytes = w * 4
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setHasAlpha(false)  // v28.12：VD 采集帧 alpha 通道为 0，按不透明处理（否则绘制全透明="没模糊"真凶）
         if (plane.rowStride == rowBytes) {
             out.copyPixelsFromBuffer(buf)
         } else {
@@ -1404,7 +1405,7 @@ class GuardService : Service() {
                                     for (gx in 0..4) {
                                         val x = (bmp.width - 1) * gx / 4
                                         val y = (bmp.height - 1) * gy / 4
-                                        grid.append(' ').append(Integer.toHexString(bmp.getPixel(x, y) and 0xFFFFFF))
+                                        grid.append(' ').append("%08x".format(bmp.getPixel(x, y)))
                                     }
                                 }
                                 android.util.Log.i("GlassPanel", grid.toString())
