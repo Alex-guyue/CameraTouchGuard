@@ -383,6 +383,7 @@ class GuardService : Service() {
         }
     }
     private var bakeDialogShown = false
+    private var feedNoCtlShown = false
 
     /** VD 玻璃喂帧专用后台线程（硬件位图→软件位图回读；v26 已验证方案） */
     private fun ensureVdGlassHandler(): android.os.Handler {
