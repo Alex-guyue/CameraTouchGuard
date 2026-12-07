@@ -147,6 +147,9 @@ half4 main(float2 p) {
 
     private val glassView = object : View(context) {
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val profilePaint = Paint().also {
+            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
         private val src = Rect()
         private val dst = RectF()
         override fun onDraw(canvas: Canvas) {
@@ -167,7 +170,26 @@ half4 main(float2 p) {
                 return
             }
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
+            // v28.14：透明剖面=软件 DST_IN 渐变（替代 AGSL smoothstep(hold,end,k)）
+            val top = if (inverted) gh.toFloat() else 0f
+            val bot = if (inverted) 0f else gh.toFloat()
+            val hold = alphaHold; val end = alphaEnd
+            val stops = 14
+            val cols = IntArray(stops + 2); val poss = FloatArray(stops + 2)
+            cols[0] = 0xFF000000.toInt(); poss[0] = 0f
+            cols[stops + 1] = 0x00000000; poss[stops + 1] = 1f
+            for (i in 0 until stops) {
+                val t = i.toFloat() / (stops - 1)
+                val kk = hold + (end - hold) * t
+                val sm = kk * kk * (3f - 2f * kk)
+                poss[i + 1] = kk
+                cols[i + 1] = ((255f * (1f - sm)).toInt() shl 24)
+            }
+            profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
+            val sl = canvas.saveLayer(dst, null)
             canvas.drawBitmap(b, src, dst, paint)
+            canvas.drawRect(dst, profilePaint)
+            canvas.restoreToCount(sl)
             frameCount++
             val now = SystemClock.elapsedRealtime()
             if (fpsLast == 0L) fpsLast = now
@@ -188,17 +210,14 @@ half4 main(float2 p) {
                 outline.setPath(p)
             }
         }
-        if (shader != null && Build.VERSION.SDK_INT >= 33) {
-            // v28.13：本机 RenderEffect 直接子视图静默失效（v22 实测结论）——必须包硬件层
-            glassView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            glassView.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "uContent"))
-        }
+        // v28.14：着色器链路全面停用（本机 RenderEffect 两种形态均不可靠）——
+        // 透明剖面改软件渐变（DST_IN），圆角由容器 clipToOutline 承担，色散暂缺。
         addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.13]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.14]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
             "（模糊由 CPU 烘焙底图提供，剖面/圆角/色散由着色器执行）")
     }

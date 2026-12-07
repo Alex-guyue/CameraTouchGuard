@@ -1580,7 +1580,7 @@ class GuardService : Service() {
             } catch (t: Throwable) {
                 android.util.Log.w("GlassPanel", "任务归属查询失败: " + t.message)
             }
-            main.post { startBarPoll() }
+            main.post { startBarPoll(); startVdAppWatch() }
             ErrorLog.log("VD", "虚拟屏就绪 displayId=$displayId")
         } catch (t: Throwable) {
             ErrorLog.err("VD", "虚拟屏建立异常", t)
@@ -1597,6 +1597,8 @@ class GuardService : Service() {
     }
 
     private fun teardownVirtualDisplay() {
+        android.util.Log.i("GlassPanel", "拆解虚拟屏开始 state=" + state + " vdTaskId=" + vdTaskId + " vdAppPkg=" + vdAppPkg)
+        stopVdAppWatch()
         try {
             if (vdTaskId > 0 && vdDisplayId > 0) {
                 val back = ShellRunner.exec("am move-task ${vdTaskId} 0")
@@ -1714,6 +1716,49 @@ class GuardService : Service() {
         vdBarHandler.postDelayed(r, 1500)
     }
     private fun stopBarPoll() { vdBarHandler.removeCallbacksAndMessages(null) }
+
+    // ===== v28.14：虚拟屏内应用退出监测（固定时间弹回主屏问题取证+弹窗） =====
+    private val vdWatchHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var vdAppEverOnVd = false
+    private var vdExitReported = false
+
+    private fun startVdAppWatch() {
+        vdAppEverOnVd = false
+        vdExitReported = false
+        val r = object : Runnable {
+            override fun run() {
+                if (!vdActive || vdDisplayId <= 0) return
+                Thread {
+                    try {
+                        val dump = ShellRunner.exec("dumpsys activity activities") ?: ""
+                        val sec = Regex("Display #" + vdDisplayId + " .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL)
+                            .find(dump)?.value ?: ""
+                        val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
+                        if (hasTask) {
+                            if (!vdAppEverOnVd) android.util.Log.i("GlassPanel", "VD应用在位: " + vdAppPkg)
+                            vdAppEverOnVd = true
+                            vdExitReported = false
+                        } else if (vdAppEverOnVd && !vdExitReported) {
+                            vdExitReported = true
+                            android.util.Log.i("GlassPanel", "VD应用已退出虚拟屏 state=" + state)
+                            val dbg = "虚拟屏内应用已退出\n\n" +
+                                "虚拟屏 displayId=" + vdDisplayId + " app=" + vdAppPkg + " taskId=" + vdTaskId + "\n" +
+                                "guard state=" + state + "\n" +
+                                "（若此刻并无『拆解虚拟屏开始』日志，说明不是 guard 主动搬回，而是应用自行离开）\n\n" +
+                                "---- 该屏 dumpsys 节选 ----\n" + sec.take(1200) +
+                                "\n\n---- 应用日志 ----\n" + ErrorLog.dump()
+                            main.post { ErrorDebugActivity.show(dbg) }
+                        }
+                    } catch (_: Throwable) {}
+                }.start()
+                vdWatchHandler.postDelayed(this, 3000)
+            }
+        }
+        vdWatchHandler.postDelayed(r, 3000)
+        android.util.Log.i("GlassPanel", "VD应用监测启动 displayId=" + vdDisplayId)
+    }
+
+    private fun stopVdAppWatch() { vdWatchHandler.removeCallbacksAndMessages(null) }
 
     /** 解析焦点窗口的状态栏请求：返回 null=信号不可用保持现状。现代信号 "Requested visible types"，老信号 mSystemUiVisibility */
     private fun parseImmersive(dump: String): Boolean? {
