@@ -158,6 +158,12 @@ class GuardService : Service() {
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
     /** VD 帧通道对调决策：null=未校准（默认不对调）；由四色探针 screencap 实测决定，进程内缓存 */
     @Volatile private var vdSwapDecided: Boolean? = null
+    // v28.15：最新帧优先（任一时刻最多一个排队烘焙任务，延迟=单次烘焙耗时）+ 解码缓冲池复用
+    @Volatile private var vdPendingBmp: Bitmap? = null
+    @Volatile private var vdBakeQueued = false
+    private val vdBufPool = arrayOfNulls<Bitmap>(4)
+    private var vdBufIdx = 0
+    private var bakeCount = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
     private var vdCalibRunning = false
     @Volatile private var vdCalibFrame: Bitmap? = null  // 校准期间保留的原始帧（含探针画面）
@@ -251,7 +257,7 @@ class GuardService : Service() {
     private var vdFrameCount = 0L
     private var vdFpsLast = 0L
 
-    private fun imageToBitmap(image: Image): Bitmap? = try {
+    private fun imageToBitmap(image: Image, reuse: Bitmap? = null): Bitmap? = try {
         val plane = image.planes[0]
         if (!vdStrideLogged) {
             vdStrideLogged = true
@@ -264,7 +270,8 @@ class GuardService : Service() {
         val w = image.width
         val h = image.height
         val rowBytes = w * 4
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val out = if (reuse != null && !reuse.isRecycled && reuse.width == w && reuse.height == h) reuse
+            else Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setHasAlpha(false)  // v28.12：VD 采集帧 alpha 通道为 0，按不透明处理（否则绘制全透明="没模糊"真凶）
         if (plane.rowStride == rowBytes) {
             out.copyPixelsFromBuffer(buf)
@@ -357,9 +364,10 @@ class GuardService : Service() {
     /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         return try {
+            val t0 = SystemClock.elapsedRealtime()
             val density = resources.displayMetrics.density
             val dw = resources.displayMetrics.widthPixels
-            val w = (dw / 2).coerceAtLeast(64)
+            val w = (dw / 4).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(32)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val c = Canvas(work)
@@ -370,6 +378,9 @@ class GuardService : Service() {
             val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
             GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
             work.setPixels(px, 0, w, 0, 0, w, h)
+            bakeCount++
+            if (bakeCount <= 3 || bakeCount % 150 == 0)
+                android.util.Log.i("GlassPanel", "烘焙耗时 " + (SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
             work
         } catch (t: Throwable) {
             android.util.Log.w("GlassPanel", "模糊底图烘焙失败: " + t.message)
@@ -1372,7 +1383,10 @@ class GuardService : Service() {
                         }
                     }
                     // ===== CPU 回退路径（自检决定 swap）=====
-                    val rawBmp = imageToBitmap(img) ?: return@setOnImageAvailableListener
+                    val poolBuf = vdBufPool[vdBufIdx]
+                    val rawBmp = imageToBitmap(img, poolBuf) ?: return@setOnImageAvailableListener
+                    vdBufPool[vdBufIdx] = rawBmp
+                    vdBufIdx = (vdBufIdx + 1) % vdBufPool.size
                     if (vdCalibHold) {
                         // 校准期：保留一帧探针画面供对比，其余丢弃
                         if (vdCalibFrame == null) vdCalibFrame = rawBmp else try { rawBmp.recycle() } catch (_: Throwable) {}
@@ -1390,7 +1404,14 @@ class GuardService : Service() {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
                     }
-                    ensureVdGlassHandler().post {
+                    vdPendingBmp = bmp
+                    if (!vdBakeQueued) {
+                        vdBakeQueued = true
+                        ensureVdGlassHandler().post {
+                            vdBakeQueued = false
+                            val bmp = vdPendingBmp
+                            vdPendingBmp = null
+                            if (bmp == null) return@post
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
@@ -1456,6 +1477,7 @@ class GuardService : Service() {
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
+                        }
                         }
                     }
                 } finally {
@@ -1744,6 +1766,7 @@ class GuardService : Service() {
                             val dbg = "虚拟屏内应用已退出\n\n" +
                                 "虚拟屏 displayId=" + vdDisplayId + " app=" + vdAppPkg + " taskId=" + vdTaskId + "\n" +
                                 "guard state=" + state + "\n" +
+                                                                "全文 dumpsys 仍存在该屏: " + dump.contains("Display #" + vdDisplayId) + "\n" +
                                 "（若此刻并无『拆解虚拟屏开始』日志，说明不是 guard 主动搬回，而是应用自行离开）\n\n" +
                                 "---- 该屏 dumpsys 节选 ----\n" + sec.take(1200) +
                                 "\n\n---- 应用日志 ----\n" + ErrorLog.dump()
