@@ -178,7 +178,8 @@ half4 main(float2 p) {
         if (Build.VERSION.SDK_INT < 33 || shader == null) return
         try {
             glassView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            val blurFx = RenderEffect.createBlurEffect(blurRadiusPx.coerceAtLeast(0.5f))
+            val r = blurRadiusPx.coerceAtLeast(0.5f)
+            val blurFx = RenderEffect.createBlurEffect(r, r, android.graphics.Shader.TileMode.CLAMP)
             val shaderFx = RenderEffect.createRuntimeShaderEffect(shader!!, "uContent")
             glassView.setRenderEffect(RenderEffect.createChainEffect(shaderFx, blurFx))
             fxRadius = blurRadiusPx
