@@ -145,48 +145,53 @@ half4 main(float2 p) {
 
     private val glassView = object : View(context) {
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val profilePaint = Paint().also {
+            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
         private val src = Rect()
         private val dst = RectF()
-        private val probePaint = Paint()
         private var syncedW = -1
         private var syncedH = -1
-        private var probeLogged = false
         override fun onDraw(canvas: Canvas) {
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
-            // v28.16 根治 uniform 陈旧：尺寸变化即重同步（v28.13 透明之谜的真因）
-            if (gw != syncedW || gh != syncedH) {
-                syncedW = gw; syncedH = gh
-                syncUniforms()
-                Log.i(TAG, "onDraw尺寸同步: " + gw + "x" + gh)
+            // v28.20：微图级联软件绘制——模糊底图（272px 级联输出）+ DST_IN 渐变透明剖面（GPU 合成放大）。
+            // RenderEffect 三种层形态在本机均输出 alpha=0（v28.13-19 红块探针实证），层管线弃用。
+            val blur = blurBmp
+            val b: Bitmap
+            if (blur != null && blurBaseH > 0) {
+                // 模糊底图（对应整块玻璃区域），srcRect 取当前玻璃矩形子区
+                val sx = blur.width / screenW.toFloat()
+                val sy = blur.height / blurBaseH.toFloat()
+                val gx = (screenW - gw) / 2f
+                val gy = if (inverted) (blurBaseH - gh).toFloat() else 0f
+                src.set(Math.round(gx * sx), Math.round(gy * sy), Math.round((gx + gw) * sx), Math.round((gy + gh) * sy))
+                b = blur
+            } else {
+                // 模糊底图缺失时不画锐利帧（锐利透出=伪装玻璃在工作），留空仅 overlay 呈现
+                return
             }
-            if (blurRadiusPx != fxRadius) rebuildEffect()
-            val f = frame ?: return
-            val gx = (screenW - gw) / 2f
-            val gy = if (inverted) (screenH - gh).toFloat() else 0f
-            src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
-            canvas.drawBitmap(f, src, dst, paint)
-            // v28.19 双探针（画在 glassView 自身画布=与相机内容同一条显示/模糊路径，必经 RenderEffect 链）：
-            //  红块=玻璃绘制与alpha是否存活（连红块都没有→输出被alpha归零）；
-            //  条纹=模糊是否生效（红块可见而条纹锐利→GPU模糊环失效）。
-            run {
-                val cy = gh / 2f
-                probePaint.style = Paint.Style.FILL
-                probePaint.color = 0xFFFF0000.toInt()
-                canvas.drawRect(gw / 2f - 210f, cy - 40f, gw / 2f - 10f, cy + 40f, probePaint)
-                var px = gw / 2f + 10f
-                var k = 0
-                while (px < gw / 2f + 210f) {
-                    probePaint.color = if (k % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-                    canvas.drawRect(px, cy - 40f, (px + 20f).coerceAtMost(gw / 2f + 210f), cy + 40f, probePaint)
-                    px += 20f; k++
-                }
-                if (!probeLogged) {
-                    probeLogged = true
-                    Log.i(TAG, "双探针已绘: 红块(左)+黑白条纹(右) 居中——红块缺失=alpha归零；条纹锐利=GPU模糊失效")
-                }
+            // 透明剖面=软件 DST_IN 渐变（14 站点 smoothstep 采样，与 AGSL 剖面一致）
+            val top = if (inverted) gh.toFloat() else 0f
+            val bot = if (inverted) 0f else gh.toFloat()
+            val hold = alphaHold; val end = alphaEnd
+            val stops = 14
+            val cols = IntArray(stops + 2); val poss = FloatArray(stops + 2)
+            cols[0] = 0xFF000000.toInt(); poss[0] = 0f
+            cols[stops + 1] = 0x00000000; poss[stops + 1] = 1f
+            for (i in 0 until stops) {
+                val t = i.toFloat() / (stops - 1)
+                val kk = hold + (end - hold) * t
+                val sm = kk * kk * (3f - 2f * kk)
+                poss[i + 1] = kk
+                cols[i + 1] = ((255f * (1f - sm)).toInt() shl 24)
             }
+            profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
+            val sl = canvas.saveLayer(dst, null)
+            canvas.drawBitmap(b, src, dst, paint)
+            canvas.drawRect(dst, profilePaint)
+            canvas.restoreToCount(sl)
             frameCount++
             val now = SystemClock.elapsedRealtime()
             if (fpsLast == 0L) fpsLast = now
@@ -197,26 +202,21 @@ half4 main(float2 p) {
         }
     }
 
-    // v28.17：v23 验证形态="包 HW 层"——父容器承担 LAYER_TYPE_HARDWARE，effect 挂子视图
-    private val glassLayer = object : FrameLayout(context) {}
+    // v28.20：微图级联模糊底图（服务端 bakeGlassBlur 产出，最新帧优先投递）
+    private var blurBmp: Bitmap? = null
+    private var blurBaseH = 0
+    private var blurArrive = 0
+    fun setBlurFrame(b: Bitmap, baseH: Int) {
+        blurBmp = b
+        blurBaseH = baseH
+        blurArrive++
+        if (blurArrive == 1 || blurArrive % 300 == 0) {
+            Log.i(TAG, "模糊底图到达#" + blurArrive + " " + b.width + "x" + b.height + " baseH=" + baseH)
+        }
+        glassView.invalidate()
+    }
 
     private val overlayView = OverlayView(context)
-
-    private var fxRadius = -1f
-    private fun rebuildEffect() {
-        if (Build.VERSION.SDK_INT < 33 || shader == null) return
-        try {
-            val r = blurRadiusPx.coerceAtLeast(0.5f)
-            val blurFx = RenderEffect.createBlurEffect(r, r, android.graphics.Shader.TileMode.CLAMP)
-            val shaderFx = RenderEffect.createRuntimeShaderEffect(shader!!, "uContent")
-            glassView.setRenderEffect(RenderEffect.createChainEffect(shaderFx, blurFx))
-            fxRadius = blurRadiusPx
-            Log.i(TAG, "GPU链式: r=" + r + "px（effect挂glassView，HW层=父glassLayer）")
-        } catch (t: Throwable) {
-            Log.e(TAG, "GPU 链式效果构建失败→回退直显", t)
-            glassView.setRenderEffect(null)
-        }
-    }
 
     init {
         clipToOutline = true
@@ -226,21 +226,15 @@ half4 main(float2 p) {
                 outline.setPath(p)
             }
         }
-        // v28.17：GPU 链式效果（GPU模糊→AGSL剖面/圆角/色散），uniform 随尺寸变化在 onDraw 重同步
-        if (shader != null && Build.VERSION.SDK_INT >= 33) {
-            glassLayer.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            rebuildEffect()
-        }
-        glassLayer.addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
-            Gravity.CENTER_HORIZONTAL or Gravity.TOP))
-        addView(glassLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+        // v28.20：glassView 直挂容器（GPU 层管线已弃用——RenderEffect 三形态均 alpha=0）
+        addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.19 双探针]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
-            " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
-            "（模糊/剖面/圆角/色散全部 GPU：createBlurEffect→链式AGSL；CPU烘焙退役）")
+        Log.i(TAG, "GlassPanelView 初始化[v28.20 微图级联]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+            " band=" + edgeBandPx + " shift=" + edgeShiftPx +
+            "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
 
     private var syncCount = 0

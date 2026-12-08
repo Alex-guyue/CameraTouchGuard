@@ -160,7 +160,10 @@ class GuardService : Service() {
     @Volatile private var vdSwapDecided: Boolean? = null
     // v28.15 解码缓冲池复用（v28.16 起无烘焙，仅解码与探针使用）
     private val vdBufPool = arrayOfNulls<Bitmap>(4)
-    private var vdPatternLogged = false
+    // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
+    @Volatile private var vdPendingBmp: Bitmap? = null
+    @Volatile private var vdBakeQueued = false
+    private var bakeCount = 0
     private var vdBufIdx = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
     private var vdCalibRunning = false
@@ -1354,26 +1357,6 @@ class GuardService : Service() {
                     val rawBmp = imageToBitmap(img, poolBuf) ?: return@setOnImageAvailableListener
                     vdBufPool[vdBufIdx] = rawBmp
                     vdBufIdx = (vdBufIdx + 1) % vdBufPool.size
-                    // v28.18：模糊判别测试图样——顶部 300px 黑白竖条纹（周期24px）。
-                    // GPU 模糊生效→玻璃内条纹糊成灰；失效→条纹锐利可见。与虚拟屏实际内容解耦。
-                    run {
-                        val tc = Canvas(rawBmp)
-                        val tp = Paint()
-                        tp.style = Paint.Style.FILL
-                        val period = 24
-                        var x = 0
-                        var i = 0
-                        while (x < rawBmp.width) {
-                            tp.color = if (i % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-                            tc.drawRect(x.toFloat(), 0f, (x + period).coerceAtMost(rawBmp.width).toFloat(),
-                                300f.coerceAtMost(rawBmp.height.toFloat()), tp)
-                            x += period; i++
-                        }
-                        if (!vdPatternLogged) {
-                            vdPatternLogged = true
-                            android.util.Log.i("GlassPanel", "模糊判别图样: 顶部300px 条纹24px（玻璃内糊成灰=GPU模糊生效；条纹锐利=GPU链失效）")
-                        }
-                    }
                     if (vdCalibHold) {
                         // 校准期：保留一帧探针画面供对比，其余丢弃
                         if (vdCalibFrame == null) vdCalibFrame = rawBmp else try { rawBmp.recycle() } catch (_: Throwable) {}
@@ -1391,7 +1374,14 @@ class GuardService : Service() {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
                     }
-                    ensureVdGlassHandler().post {
+                    vdPendingBmp = bmp
+                    if (!vdBakeQueued) {
+                        vdBakeQueued = true
+                        ensureVdGlassHandler().post {
+                            vdBakeQueued = false
+                            val bmp = vdPendingBmp
+                            vdPendingBmp = null
+                            if (bmp == null) return@post
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
@@ -1440,9 +1430,15 @@ class GuardService : Service() {
                                     else android.util.Log.w("GlassPanel", "探针帧保存失败（两处均不可写）")
                                 }
                             }
-                            // v28.16：CPU 烘焙退役——玻璃由 GPU 链式效果实时模糊，帧经 setFrame 直送控件
+                            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
+                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
+                            if (blur != null) main.post {
+                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH) } catch (_: Throwable) {}
+                            }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
+                        }
                         }
                     }
                 } finally {
@@ -1747,6 +1743,37 @@ class GuardService : Service() {
     }
 
     private fun stopVdAppWatch() { vdWatchHandler.removeCallbacksAndMessages(null) }
+
+    // v28.20：微图级联烘焙——68px 工作图高斯（≈5K 像素，1-3ms）→ 272px 双线性上采样；放大到视图尺寸由 GPU 完成。
+    // v28.13-19 实证：本机 RenderEffect 三种层形态均输出 alpha=0（红块探针），GPU 层管线弃用。
+    private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
+    private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        return try {
+            val density = resources.displayMetrics.density
+            val dw = resources.displayMetrics.widthPixels
+            val w = 68.coerceAtLeast(16)
+            val h = (cropH * w / dw).coerceAtLeast(8)
+            val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),
+                RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
+            val px = IntArray(w * h)
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
+            work.setPixels(px, 0, w, 0, 0, w, h)
+            val out = Bitmap.createBitmap(w * 4, h * 4, Bitmap.Config.ARGB_8888)
+            Canvas(out).drawBitmap(work, null, RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
+            try { work.recycle() } catch (_: Throwable) {}
+            bakeCount++
+            if (bakeCount <= 3 || bakeCount % 150 == 0)
+                android.util.Log.i("GlassPanel", "微图烘焙 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + out.width + "x" + out.height)
+            out
+        } catch (t: Throwable) {
+            android.util.Log.w("GlassPanel", "微图烘焙异常: " + t.message)
+            null
+        }
+    }
 
     /** 解析焦点窗口的状态栏请求：返回 null=信号不可用保持现状。现代信号 "Requested visible types"，老信号 mSystemUiVisibility */
     private fun parseImmersive(dump: String): Boolean? {
