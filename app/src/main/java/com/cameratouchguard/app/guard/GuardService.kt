@@ -1744,15 +1744,16 @@ class GuardService : Service() {
 
     private fun stopVdAppWatch() { vdWatchHandler.removeCallbacksAndMessages(null) }
 
-    // v28.20：微图级联烘焙——68px 工作图高斯（≈5K 像素，1-3ms）→ 272px 双线性上采样；放大到视图尺寸由 GPU 完成。
+    // v28.21：级联烘焙——270px 工作图高斯（≈79K 像素，10-25ms，latest-wins 锁延迟）→ 540px 双线性上采样；放大到视图尺寸由 GPU 完成。
     // v28.13-19 实证：本机 RenderEffect 三种层形态均输出 alpha=0（红块探针），GPU 层管线弃用。
+    // v28.20 的 68px 被用户判质量不合格，升档至 1/4 屏宽。
     private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val density = resources.displayMetrics.density
             val dw = resources.displayMetrics.widthPixels
-            val w = 68.coerceAtLeast(16)
+            val w = (dw / 4).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(8)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),
@@ -1762,7 +1763,7 @@ class GuardService : Service() {
             val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
             GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
             work.setPixels(px, 0, w, 0, 0, w, h)
-            val out = Bitmap.createBitmap(w * 4, h * 4, Bitmap.Config.ARGB_8888)
+            val out = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
             Canvas(out).drawBitmap(work, null, android.graphics.RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
             try { work.recycle() } catch (_: Throwable) {}
             bakeCount++

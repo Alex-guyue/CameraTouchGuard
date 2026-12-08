@@ -51,53 +51,39 @@ class SettingsActivity : AppCompatActivity() {
         val sliderOpacity = findViewById<Slider>(R.id.sliderOpacity)
 
         sliderSensitivity.value = prefs.sensitivity
-        sliderOpacity.value = prefs.blurAmount
 
         sliderSensitivity.addOnChangeListener { _, v, fromUser ->
             prefs.sensitivity = v
             tvSensitivity.text = currentSensitivityText(v)
         }
-        sliderOpacity.addOnChangeListener { _, v, _ ->
-            prefs.blurAmount = v
-            tvOpacity.text = currentOpacityText(v)
-        }
-
         tvSensitivity.text = currentSensitivityText(prefs.sensitivity)
-        tvOpacity.text = currentOpacityText(prefs.blurAmount)
 
-        // 最大模糊半径输入框：IME 完成 / 失焦时校验并收敛（2~64dp，理论上限防崩溃）
-        val etBlurRadius = findViewById<TextInputEditText>(R.id.etBlurRadius)
-        val tvBlurRadius = findViewById<TextView>(R.id.tvBlurRadius)
-        fun trimNum(v: Float): String =
+        // v28.21：滑块语义按运行条件自适应（后续其他效果按同样模式接入）——
+        //  shell（Shizuku/Root UserService 绑定中）= 虚拟屏实时模糊强度（blurRadiusDp 2~64dp，实时生效）；
+        //  条件不满足（无障碍/普通模式或 guard 未运行）= 保持原不透明度语义（blurAmount，悬浮窗路径消费）。
+        val shellOk = try { com.cameratouchguard.app.guard.ShellRunner.remoteService() != null } catch (_: Throwable) { false }
+        fun trimNumS(v: Float): String =
             if (v == v.toInt().toFloat()) v.toInt().toString() else String.format("%.1f", v)
-        fun applyBlurRadiusInput() {
-            val v = etBlurRadius.text?.toString()?.toFloatOrNull()
-            if (v == null) {
-                etBlurRadius.setText(trimNum(prefs.blurRadiusDp))
-                return
-            }
-            val clamped = v.coerceIn(2f, 64f)
-            prefs.blurRadiusDp = clamped
-            etBlurRadius.setText(trimNum(clamped))
-            tvBlurRadius.text = getString(R.string.blur_radius_desc) +
-                "\n当前：" + trimNum(clamped) + " dp" +
-                (if (v != clamped) "（已从 " + trimNum(v) + " 收敛）" else "")
-            Toast.makeText(this, "最大模糊半径：${trimNum(clamped)} dp", Toast.LENGTH_SHORT).show()
+        fun blurStrengthText(): String =
+            "虚拟屏实时模糊强度\n当前：" + trimNumS(prefs.blurRadiusDp) + " dp（滑块范围 2~64）"
+        if (shellOk) {
+            sliderOpacity.value = Math.round(((prefs.blurRadiusDp - 2f) / 62f).coerceIn(0f, 1f) * 100f) / 100f
+            tvOpacity.text = blurStrengthText()
+        } else {
+            sliderOpacity.value = prefs.blurAmount
+            tvOpacity.text = currentOpacityText(prefs.blurAmount)
         }
-        etBlurRadius.setText(trimNum(prefs.blurRadiusDp))
-        tvBlurRadius.text = getString(R.string.blur_radius_desc) +
-            "\n当前：" + trimNum(prefs.blurRadiusDp) + " dp"
-        etBlurRadius.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                applyBlurRadiusInput()
-                true
+        sliderOpacity.addOnChangeListener { _, v, _ ->
+            if (shellOk) {
+                prefs.blurRadiusDp = 2f + 62f * v
+                tvOpacity.text = blurStrengthText()
             } else {
-                false
+                prefs.blurAmount = v
+                tvOpacity.text = currentOpacityText(v)
             }
         }
-        etBlurRadius.setOnFocusChangeListener { _, hasFocus ->
-            if (!hasFocus) applyBlurRadiusInput()
-        }
+
+        // v28.21：最大模糊半径输入框已移除——滑块（shell 模式）直接控制 blurRadiusDp
 
         val switchInvert = findViewById<MaterialSwitch>(R.id.switchInvert)
         switchInvert.isChecked = prefs.inverted

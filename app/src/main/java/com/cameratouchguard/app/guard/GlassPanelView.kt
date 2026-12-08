@@ -232,7 +232,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.20 微图级联]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.21 微图级联+轮廓外扩]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -445,12 +445,16 @@ half4 main(float2 p) {
         return p
     }
 
-    /** 容器轮廓（裁切兜底；容器坐标=玻璃矩形居中偏移） */
+    /** 容器轮廓（裁切兜底；容器坐标=玻璃矩形居中偏移）
+     *  v28.21：外扩 2dp——OverlayView 暗描边整体右移 0.75dp，原轮廓会把右侧移出裁切区（用户实测右侧描边消失）；
+     *  玻璃内容只画到自己边界，外扩区仅容纳描边层。基准宽用容器实测宽（窗口带 insets 时仍正确）。 */
     private fun outlinePath(): Path? {
         if (glassCurW <= 0 || glassCurH <= 0) return null
-        val gx = (screenW - glassCurW) / 2f
-        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
-        return buildOutline(gx, gy, glassCurW.toFloat(), glassCurH.toFloat(), glassCurR, progress < 0.5f)
+        val pad = 2f * dp
+        val baseW = if (width > 0) width else screenW
+        val gx = (baseW - glassCurW) / 2f - pad
+        val gy = (if (inverted) (height - glassCurH).toFloat() else 0f) - pad
+        return buildOutline(gx, gy, glassCurW + 2 * pad, glassCurH + 2 * pad, glassCurR + pad, progress < 0.5f)
     }
 
     /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层） */
