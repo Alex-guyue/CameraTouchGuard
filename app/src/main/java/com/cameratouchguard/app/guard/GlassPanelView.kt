@@ -244,7 +244,7 @@ half4 main(float2 p) {
         if (syncCount == 1 || syncCount % 120 == 0) {
             Log.i(TAG, "uniform: size=" + glassView.width + "x" + glassView.height +
                 " hold=" + alphaHold + " aEnd=" + alphaEnd + " inv=" + inverted +
-                " frame=" + (frame != null) + " fxR=" + fxRadius)
+                " frame=" + (frame != null))
         }
         val gw = glassView.width.coerceAtLeast(1)
         val gh = glassView.height.coerceAtLeast(1)

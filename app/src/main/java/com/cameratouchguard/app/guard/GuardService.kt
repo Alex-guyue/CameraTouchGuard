@@ -1756,14 +1756,14 @@ class GuardService : Service() {
             val h = (cropH * w / dw).coerceAtLeast(8)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),
-                RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
+                android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
             val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
             GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
             work.setPixels(px, 0, w, 0, 0, w, h)
             val out = Bitmap.createBitmap(w * 4, h * 4, Bitmap.Config.ARGB_8888)
-            Canvas(out).drawBitmap(work, null, RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
+            Canvas(out).drawBitmap(work, null, android.graphics.RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
             try { work.recycle() } catch (_: Throwable) {}
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)
