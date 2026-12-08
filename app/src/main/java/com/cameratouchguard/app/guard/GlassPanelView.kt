@@ -153,7 +153,11 @@ half4 main(float2 p) {
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
             // v28.16 根治 uniform 陈旧：尺寸变化即重同步（v28.13 透明之谜的真因）
-            if (gw != syncedW || gh != syncedH) { syncedW = gw; syncedH = gh; syncUniforms() }
+            if (gw != syncedW || gh != syncedH) {
+                syncedW = gw; syncedH = gh
+                syncUniforms()
+                Log.i(TAG, "onDraw尺寸同步: " + gw + "x" + gh)
+            }
             if (blurRadiusPx != fxRadius) rebuildEffect()
             val f = frame ?: return
             val gx = (screenW - gw) / 2f
@@ -212,7 +216,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.17 GPU链式包HW层]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.18 测试图样]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
             "（模糊/剖面/圆角/色散全部 GPU：createBlurEffect→链式AGSL；CPU烘焙退役）")
     }

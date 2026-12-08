@@ -160,6 +160,7 @@ class GuardService : Service() {
     @Volatile private var vdSwapDecided: Boolean? = null
     // v28.15 解码缓冲池复用（v28.16 起无烘焙，仅解码与探针使用）
     private val vdBufPool = arrayOfNulls<Bitmap>(4)
+    private var vdPatternLogged = false
     private var vdBufIdx = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
     private var vdCalibRunning = false
@@ -1353,6 +1354,26 @@ class GuardService : Service() {
                     val rawBmp = imageToBitmap(img, poolBuf) ?: return@setOnImageAvailableListener
                     vdBufPool[vdBufIdx] = rawBmp
                     vdBufIdx = (vdBufIdx + 1) % vdBufPool.size
+                    // v28.18：模糊判别测试图样——顶部 300px 黑白竖条纹（周期24px）。
+                    // GPU 模糊生效→玻璃内条纹糊成灰；失效→条纹锐利可见。与虚拟屏实际内容解耦。
+                    run {
+                        val tc = Canvas(rawBmp)
+                        val tp = Paint()
+                        tp.style = Paint.Style.FILL
+                        val period = 24
+                        var x = 0
+                        var i = 0
+                        while (x < rawBmp.width) {
+                            tp.color = if (i % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+                            tc.drawRect(x.toFloat(), 0f, (x + period).coerceAtMost(rawBmp.width).toFloat(),
+                                300f.coerceAtMost(rawBmp.height.toFloat()), tp)
+                            x += period; i++
+                        }
+                        if (!vdPatternLogged) {
+                            vdPatternLogged = true
+                            android.util.Log.i("GlassPanel", "模糊判别图样: 顶部300px 条纹24px（玻璃内糊成灰=GPU模糊生效；条纹锐利=GPU链失效）")
+                        }
+                    }
                     if (vdCalibHold) {
                         // 校准期：保留一帧探针画面供对比，其余丢弃
                         if (vdCalibFrame == null) vdCalibFrame = rawBmp else try { rawBmp.recycle() } catch (_: Throwable) {}
