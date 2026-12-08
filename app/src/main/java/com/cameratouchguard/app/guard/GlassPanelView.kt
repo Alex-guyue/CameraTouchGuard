@@ -113,8 +113,6 @@ half4 main(float2 p) {
     // ---- 剖面（实时值，随动画 progress 插值；模糊本身由 CPU 烘焙底图提供） ----
     private var alphaHold = GlassCore.ALPHA_HOLD
     private var alphaEnd = GlassCore.ALPHA_END
-    private var blurBmp: Bitmap? = null
-    private var blurBaseH = 0
 
     // ---- 状态 ----
     var mode = 0; private set            // 0 隐藏 / 1 胶囊 / 2 面板
@@ -219,7 +217,7 @@ half4 main(float2 p) {
         if (syncCount == 1 || syncCount % 120 == 0) {
             Log.i(TAG, "uniform: size=" + glassView.width + "x" + glassView.height +
                 " hold=" + alphaHold + " aEnd=" + alphaEnd + " inv=" + inverted +
-                " frame=" + (frame != null) + " blur=" + (blurBmp != null))
+                " frame=" + (frame != null) + " fxR=" + fxRadius)
         }
         val gw = glassView.width.coerceAtLeast(1)
         val gh = glassView.height.coerceAtLeast(1)
@@ -263,19 +261,7 @@ half4 main(float2 p) {
     private var frameProbed = false
 
     /** 模糊底图直通（CPU 烘焙，30fps 上限；控件只换引用+重绘） */
-    private var blurArrive = 0
-    /** v28.16 起退役：GPU 链式效果接管模糊/剖面/色散，CPU 烘焙底图不再参与显示 */
-    fun setBlurFrame(b: Bitmap, baseH: Int) {
-        blurBmp = b
-        blurBaseH = baseH
-        blurArrive++
-        if (blurArrive == 1 || blurArrive % 300 == 0) {
-            Log.i(TAG, "模糊底图到达#" + blurArrive + " " + b.width + "x" + b.height + " baseH=" + baseH)
-            uniformsDirty = true
-            syncUniforms()
-        }
-        glassView.invalidate()
-    }
+
 
     // ---- 模式 API（服务层调用，与旧控件同名） ----
 
