@@ -1460,21 +1460,7 @@ class GuardService : Service() {
                                     else android.util.Log.w("GlassPanel", "探针帧保存失败（两处均不可写）")
                                 }
                             }
-                            val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
-                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
-                            if (blur != null) main.post {
-                                val act = VDGuardActivity.instance
-                                val gp = act?.vdGlass
-                                if (gp == null && vdGlassFrames % 120 == 0) {
-                                    android.util.Log.w("GlassPanel", "已喂帧" + vdGlassFrames + "但控件不可达 instance=" + (act != null))
-                                    if (!feedNoCtlShown) {
-                                        feedNoCtlShown = true
-                                        ErrorDebugActivity.show("玻璃喂帧不可达\n\n已喂 " + vdGlassFrames + " 帧但 VDGuardActivity/vdGlass 不可达\ninstance=" + (act != null))
-                                    }
-                                }
-                                gp?.setBlurFrame(blur, halfH)
-                            }
+                            // v28.16：CPU 烘焙退役——玻璃由 GPU 链式效果实时模糊，帧经 setFrame 直送控件
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
                         }
