@@ -147,8 +147,10 @@ half4 main(float2 p) {
         private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         private val src = Rect()
         private val dst = RectF()
+        private val probePaint = Paint()
         private var syncedW = -1
         private var syncedH = -1
+        private var probeLogged = false
         override fun onDraw(canvas: Canvas) {
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
@@ -165,6 +167,26 @@ half4 main(float2 p) {
             src.set(gx.toInt(), gy.toInt(), gx.toInt() + gw, gy.toInt() + gh)
             dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
             canvas.drawBitmap(f, src, dst, paint)
+            // v28.19 双探针（画在 glassView 自身画布=与相机内容同一条显示/模糊路径，必经 RenderEffect 链）：
+            //  红块=玻璃绘制与alpha是否存活（连红块都没有→输出被alpha归零）；
+            //  条纹=模糊是否生效（红块可见而条纹锐利→GPU模糊环失效）。
+            run {
+                val cy = gh / 2f
+                probePaint.style = Paint.Style.FILL
+                probePaint.color = 0xFFFF0000.toInt()
+                canvas.drawRect(gw / 2f - 210f, cy - 40f, gw / 2f - 10f, cy + 40f, probePaint)
+                var px = gw / 2f + 10f
+                var k = 0
+                while (px < gw / 2f + 210f) {
+                    probePaint.color = if (k % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+                    canvas.drawRect(px, cy - 40f, (px + 20f).coerceAtMost(gw / 2f + 210f), cy + 40f, probePaint)
+                    px += 20f; k++
+                }
+                if (!probeLogged) {
+                    probeLogged = true
+                    Log.i(TAG, "双探针已绘: 红块(左)+黑白条纹(右) 居中——红块缺失=alpha归零；条纹锐利=GPU模糊失效")
+                }
+            }
             frameCount++
             val now = SystemClock.elapsedRealtime()
             if (fpsLast == 0L) fpsLast = now
@@ -216,7 +238,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.18 测试图样]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.19 双探针]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
             "（模糊/剖面/圆角/色散全部 GPU：createBlurEffect→链式AGSL；CPU烘焙退役）")
     }
