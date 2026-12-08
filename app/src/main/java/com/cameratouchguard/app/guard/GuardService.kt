@@ -364,7 +364,7 @@ class GuardService : Service() {
     /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         return try {
-            val t0 = SystemClock.elapsedRealtime()
+            val t0 = android.os.SystemClock.elapsedRealtime()
             val density = resources.displayMetrics.density
             val dw = resources.displayMetrics.widthPixels
             val w = (dw / 4).coerceAtLeast(64)
@@ -380,7 +380,7 @@ class GuardService : Service() {
             work.setPixels(px, 0, w, 0, 0, w, h)
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)
-                android.util.Log.i("GlassPanel", "烘焙耗时 " + (SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
+                android.util.Log.i("GlassPanel", "烘焙耗时 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
             work
         } catch (t: Throwable) {
             android.util.Log.w("GlassPanel", "模糊底图烘焙失败: " + t.message)
