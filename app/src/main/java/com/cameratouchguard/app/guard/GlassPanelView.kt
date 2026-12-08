@@ -171,18 +171,21 @@ half4 main(float2 p) {
         }
     }
 
+    // v28.17：v23 验证形态="包 HW 层"——父容器承担 LAYER_TYPE_HARDWARE，effect 挂子视图
+    private val glassLayer = object : FrameLayout(context) {}
+
     private val overlayView = OverlayView(context)
 
     private var fxRadius = -1f
     private fun rebuildEffect() {
         if (Build.VERSION.SDK_INT < 33 || shader == null) return
         try {
-            glassView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             val r = blurRadiusPx.coerceAtLeast(0.5f)
             val blurFx = RenderEffect.createBlurEffect(r, r, android.graphics.Shader.TileMode.CLAMP)
             val shaderFx = RenderEffect.createRuntimeShaderEffect(shader!!, "uContent")
             glassView.setRenderEffect(RenderEffect.createChainEffect(shaderFx, blurFx))
             fxRadius = blurRadiusPx
+            Log.i(TAG, "GPU链式: r=" + r + "px（effect挂glassView，HW层=父glassLayer）")
         } catch (t: Throwable) {
             Log.e(TAG, "GPU 链式效果构建失败→回退直显", t)
             glassView.setRenderEffect(null)
@@ -197,16 +200,19 @@ half4 main(float2 p) {
                 outline.setPath(p)
             }
         }
-        // v28.16：全 GPU 渲染——链式效果 GPU模糊→AGSL(剖面/圆角/色散)。
-        // v28.13"AGSL失效"实为 uniform 陈旧 bug（size=0x0 时同步→alpha=0 永久透明），本版根治：
-        // onDraw 检测尺寸变化即重同步 uniform。
-        rebuildEffect()
-        addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+        // v28.17：GPU 链式效果（GPU模糊→AGSL剖面/圆角/色散），uniform 随尺寸变化在 onDraw 重同步
+        if (shader != null && Build.VERSION.SDK_INT >= 33) {
+            glassLayer.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            rebuildEffect()
+        }
+        glassLayer.addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+        addView(glassLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.16 GPU链式]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.17 GPU链式包HW层]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx + " shader=" + (shader != null) +
             "（模糊/剖面/圆角/色散全部 GPU：createBlurEffect→链式AGSL；CPU烘焙退役）")
     }
