@@ -158,12 +158,9 @@ class GuardService : Service() {
     /** Image(RGBA_8888) -> Bitmap（兼容行Stride填充），用完即 close */
     /** VD 帧通道对调决策：null=未校准（默认不对调）；由四色探针 screencap 实测决定，进程内缓存 */
     @Volatile private var vdSwapDecided: Boolean? = null
-    // v28.15：最新帧优先（任一时刻最多一个排队烘焙任务，延迟=单次烘焙耗时）+ 解码缓冲池复用
-    @Volatile private var vdPendingBmp: Bitmap? = null
-    @Volatile private var vdBakeQueued = false
+    // v28.15 解码缓冲池复用（v28.16 起无烘焙，仅解码与探针使用）
     private val vdBufPool = arrayOfNulls<Bitmap>(4)
     private var vdBufIdx = 0
-    private var bakeCount = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
     private var vdCalibRunning = false
     @Volatile private var vdCalibFrame: Bitmap? = null  // 校准期间保留的原始帧（含探针画面）
@@ -362,39 +359,8 @@ class GuardService : Service() {
     private var vdFrameHb = 0
 
     /** v28.4：玻璃模糊底图烘焙（1/2 分辨率；GlassCore 渐变高斯，radiusAt 与模拟器同源） */
-    private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
-        return try {
-            val t0 = android.os.SystemClock.elapsedRealtime()
-            val density = resources.displayMetrics.density
-            val dw = resources.displayMetrics.widthPixels
-            val w = (dw / 4).coerceAtLeast(64)
-            val h = (cropH * w / dw).coerceAtLeast(32)
-            val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val c = Canvas(work)
-            val p = Paint(Paint.FILTER_BITMAP_FLAG)
-            c.drawBitmap(soft, android.graphics.Rect(0, y0, soft.width, y0 + cropH), android.graphics.Rect(0, 0, w, h), p)
-            val px = IntArray(w * h)
-            work.getPixels(px, 0, w, 0, 0, w, h)
-            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
-            work.setPixels(px, 0, w, 0, 0, w, h)
-            bakeCount++
-            if (bakeCount <= 3 || bakeCount % 150 == 0)
-                android.util.Log.i("GlassPanel", "烘焙耗时 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
-            work
-        } catch (t: Throwable) {
-            android.util.Log.w("GlassPanel", "模糊底图烘焙失败: " + t.message)
-            if (!bakeDialogShown) {
-                bakeDialogShown = true
-                ErrorDebugActivity.show("模糊底图烘焙异常\n\n" + t.javaClass.simpleName + ": " + (t.message ?: "?") +
-                    "\n输入: " + soft.width + "x" + soft.height + " cropH=" + cropH + " y0=" + y0 +
-                    "\n\n---- 应用日志 ----\n" + ErrorLog.dump())
-            }
-            null
-        }
-    }
+    // v28.16：CPU 烘焙已退役（GPU 链式效果接管）
     private var bakeDialogShown = false
-    private var feedNoCtlShown = false
 
     /** VD 玻璃喂帧专用后台线程（硬件位图→软件位图回读；v26 已验证方案） */
     private fun ensureVdGlassHandler(): android.os.Handler {
@@ -1404,14 +1370,7 @@ class GuardService : Service() {
                         try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
                     }
-                    vdPendingBmp = bmp
-                    if (!vdBakeQueued) {
-                        vdBakeQueued = true
-                        ensureVdGlassHandler().post {
-                            vdBakeQueued = false
-                            val bmp = vdPendingBmp
-                            vdPendingBmp = null
-                            if (bmp == null) return@post
+                    ensureVdGlassHandler().post {
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
@@ -1462,8 +1421,7 @@ class GuardService : Service() {
                             }
                             // v28.16：CPU 烘焙退役——玻璃由 GPU 链式效果实时模糊，帧经 setFrame 直送控件
                         } catch (t: Throwable) {
-                            android.util.Log.w("GlassPanel", "玻璃烘焙失败: " + t.message)
-                        }
+                            android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
                         }
                     }
                 } finally {
