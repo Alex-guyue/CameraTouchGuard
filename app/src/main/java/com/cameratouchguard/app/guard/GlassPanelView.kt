@@ -153,16 +153,19 @@ half4 main(float2 p) {
         private val profilePaint = Paint().also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
         }
-        // v28.22：软件色散（AGSL 色散在本机层管线上不可用）——R/B 通道分离偏移，ADD 叠加，GPU 合成
-        private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG).also {
-            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
-            it.alpha = 80
+        // v28.25：软件色散（真 RGB 分离）——CLEAR 清环 + R/G/B 三通道 SRC_OVER 重采样
+        private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val dispClearPaint = Paint().also {
+            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
         }
         private val dispCF_R = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
             1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
+        private val dispCF_G = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
+            0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
         private val dispCF_B = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
             0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
         private val dispDst = RectF()
+        private val locBuf = IntArray(2)
         private val src = Rect()
         private val dst = RectF()
         private var syncedW = -1
@@ -175,12 +178,14 @@ half4 main(float2 p) {
             val blur = blurBmp
             val b: Bitmap
             if (blur != null && blurBaseH > 0) {
-                // 模糊底图（对应整块玻璃区域），srcRect 取当前玻璃矩形子区
+                // v28.25：srcRect 用 view 实测屏幕坐标映射（v28.20-24 假设窗口=整屏居中——
+                // 若窗口被系统 insets/兼容缩放改变，内容相对玻璃整体偏移，边缘观感"裁切/对不上"）。
                 val sx = blur.width / screenW.toFloat()
                 val sy = blur.height / blurBaseH.toFloat()
-                val gx = (screenW - gw) / 2f
-                val gy = if (inverted) (blurBaseH - gh).toFloat() else 0f
-                src.set(Math.round(gx * sx), Math.round(gy * sy), Math.round((gx + gw) * sx), Math.round((gy + gh) * sy))
+                val loc = locBuf
+                getLocationOnScreen(loc)
+                src.set(Math.round(loc[0] * sx), Math.round(loc[1] * sy),
+                    Math.round((loc[0] + gw) * sx), Math.round((loc[1] + gh) * sy))
                 b = blur
             } else {
                 // 模糊底图缺失时不画锐利帧（锐利透出=伪装玻璃在工作），留空仅 overlay 呈现
@@ -208,36 +213,55 @@ half4 main(float2 p) {
             profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
             val sl = canvas.saveLayer(dst, null)
             canvas.drawBitmap(b, src, dst, paint)
-            // v28.23：iOS 风格发丝色散——仅贴边 2dp 细环内 R/B 通道 ±1dp 微偏移（低透明度 ADD）。
-            // v28.22 的 90px 带宽 + 45% 透明度产生品红光晕（用户判"红通道硬边缘滤镜"），废弃。
+            // v28.25：真·RGB 分离色散——环内先清空底图，再以 R/G/B 三通道沿边缘法线偏移重采样（SRC_OVER）。
+            // v28.22-24 的 ADD 通道叠加在亮区饱和发白/品红（用户连续三版不满意）；本方案是标准 RGB-split：
+            // 通道重叠处复合回原色，边缘处 R 外/B 内分离成彩色条纹，亮区不发白。
+            // 环宽 3dp，偏移 ±1.5dp≈4.5px（用户指定 4~5px 观感）。
             if (edgeShiftPx > 0.5f) {
-                // v28.24：色散加宽（用户指定 4~5px 观感）：细环 3dp、偏移 ±1.5dp≈4.5px
                 val band = 3f * dp
                 val sh = 1.5f * dp
-                // 左带 +sh / 右带 -sh（水平）
+                // 左带：R 向外(-sh) / B 向内(+sh)
                 canvas.save(); canvas.clipRect(0f, 0f, band, gh.toFloat())
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(-sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                canvas.restore()
-                canvas.save(); canvas.clipRect(gw - band, 0f, gw.toFloat(), gh.toFloat())
+                canvas.drawRect(0f, 0f, band, gh.toFloat(), dispClearPaint)
+                dispPaint.xfermode = null; dispPaint.alpha = 205
                 dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(-sh, 0f)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
                 dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(sh, 0f)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
                 canvas.restore()
-                // 上带 +sh / 下带 -sh（垂直）
-                canvas.save(); canvas.clipRect(band, 0f, gw - band, band)
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, sh)
+                // 右带：R 向外(+sh) / B 向内(-sh)
+                canvas.save(); canvas.clipRect(gw - band, 0f, gw.toFloat(), gh.toFloat())
+                canvas.drawRect(gw - band, 0f, gw.toFloat(), gh.toFloat(), dispClearPaint)
+                dispPaint.xfermode = null; dispPaint.alpha = 205
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, -sh)
+                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(-sh, 0f)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
                 canvas.restore()
-                canvas.save(); canvas.clipRect(band, gh - band, gw - band, gh.toFloat())
+                // 上带（非反转顶边）：R 外 / B 内（垂直法线）
+                canvas.save(); canvas.clipRect(band, 0f, gw - band, band)
+                canvas.drawRect(band, 0f, gw - band, band, dispClearPaint)
+                dispPaint.xfermode = null; dispPaint.alpha = 205
                 dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, -sh)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
                 dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                canvas.restore()
+                // 下带：R 内 / B 外
+                canvas.save(); canvas.clipRect(band, gh - band, gw - band, gh.toFloat())
+                canvas.drawRect(band, gh - band, gw - band, gh.toFloat(), dispClearPaint)
+                dispPaint.xfermode = null; dispPaint.alpha = 205
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, -sh)
                 canvas.drawBitmap(b, src, dispDst, dispPaint)
                 canvas.restore()
             }
@@ -282,13 +306,15 @@ half4 main(float2 p) {
                     glassCurR, progress < 0.5f))
             }
         }
+        // v28.25：容器不再裁切子视图边界（描边外溢 1~2dp 形成 iOS 外辉光；内容裁切已由 glassView 自身轮廓承担）
+        clipChildren = false
         // v28.20：glassView 直挂容器（GPU 层管线已弃用——RenderEffect 三形态均 alpha=0）
         addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.24 内容自裁切+描边解耦+色散4.5px]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.25 RGB分离色散+实测采样映射+几何审计]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -429,6 +455,7 @@ half4 main(float2 p) {
         }
     }
     private var lastLoggedProgress: Float? = null
+    private var lastGeoKey: String? = null
 
     private fun applyGeometry() {
         val p = progress
@@ -439,6 +466,22 @@ half4 main(float2 p) {
         val rEff = (pillH / 2f) + (cornerRadiusPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
         glassCurW = gw; glassCurH = gh; glassCurR = rEff
         glassView.invalidateOutline()
+        // v28.25：几何实测审计——右缘裁切久治不愈，以布局后真实坐标一次定位
+        //（验证：窗口宽 vs screenW、glass/overlay 实际位置、模糊位图尺寸与采样比例、镜像位图 vs 窗口）
+        val gk = "$mode/$gw/$gh"
+        if (gk != lastGeoKey) {
+            lastGeoKey = gk
+            glassView.post {
+                val rl = IntArray(2); this@GlassPanelView.getLocationOnScreen(rl)
+                val gl = IntArray(2); glassView.getLocationOnScreen(gl)
+                val ol = IntArray(2); overlayView.getLocationOnScreen(ol)
+                Log.i(TAG, "GEO screenW=$screenW root=[" + rl[0] + "," + rl[1] + " " + width + "x" + height + "]" +
+                    " glass=[" + gl[0] + "," + gl[1] + " " + glassView.width + "x" + glassView.height + "]" +
+                    " overlay=[" + ol[0] + "," + ol[1] + " " + overlayView.width + "x" + overlayView.height + "]" +
+                    " cur=" + gw + "x" + gh + " r=" + String.format("%.1f", glassCurR) +
+                    " blur=" + (blurBmp?.width ?: -1) + "x" + (blurBmp?.height ?: -1) + " baseH=" + blurBaseH)
+            }
+        }
         (layoutParams as? LayoutParams)?.let {
             it.width = LayoutParams.MATCH_PARENT
             it.height = contH

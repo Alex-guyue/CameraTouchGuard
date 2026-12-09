@@ -77,8 +77,18 @@ class VDGuardActivity : Activity() {
         instance = this
     }
 
+    private var mirrorLogged = false
+
     /** 镜像渲染（实时帧直达 ImageView） */
     fun render(bmp: Bitmap) {
+        if (!mirrorLogged) {
+            mirrorLogged = true
+            try {
+                // v28.25：镜像位图 vs 视图尺寸——FIT_CENTER 信箱化会破坏玻璃采样与可见内容的对齐
+                android.util.Log.i("GlassPanel", "MIRROR bmp=" + bmp.width + "x" + bmp.height +
+                    " view=" + mirror.width + "x" + mirror.height)
+            } catch (_: Throwable) {}
+        }
         mirror.setImageBitmap(bmp)
     }
 
