@@ -110,6 +110,17 @@ half4 main(float2 p) {
     var edgeShiftPx = GlassCore.EDGE_SHIFT
     var cornerRadiusPx = 34f * dp
 
+    /** v28.26：手机物理屏幕圆角（px）。三级来源：系统 RoundedCorner insets > dumpsys display(shell) > 7mm 物理估算。
+     *  魅族21=6.55" 直屏 393ppi（7mm≈108px）；拿到真实值后以 setScreenCornerPx 注入。 */
+    var screenCornerPx = 7.0f / 25.4f * context.resources.displayMetrics.xdpi
+        private set
+    fun setScreenCornerPx(px: Float) {
+        if (px <= 0) return
+        screenCornerPx = px
+        Log.i(TAG, "屏幕圆角注入=" + px + "px")
+        applyGeometry()
+    }
+
     // ---- 剖面（实时值，随动画 progress 插值；模糊本身由 CPU 烘焙底图提供） ----
     private var alphaHold = GlassCore.ALPHA_HOLD
     private var alphaEnd = GlassCore.ALPHA_END
@@ -303,7 +314,7 @@ half4 main(float2 p) {
                     return outline.setRect(0, 0, view.width, view.height)
                 }
                 outline.setPath(buildOutline(0f, 0f, glassCurW.toFloat(), glassCurH.toFloat(),
-                    glassCurR, progress < 0.5f))
+                    glassCurR, glassCurTopR, progress < 0.5f))
             }
         }
         // v28.25：容器不再裁切子视图边界（描边外溢 1~2dp 形成 iOS 外辉光；内容裁切已由 glassView 自身轮廓承担）
@@ -314,7 +325,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.25 RGB分离色散+实测采样映射+几何审计]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.26 屏幕圆角适配+RGB分离色散+几何审计]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -464,7 +475,9 @@ half4 main(float2 p) {
         val gh = (pillH + (Math.max(halfH, pillH) - pillH) * p).toInt()
         val contH = gh
         val rEff = (pillH / 2f) + (cornerRadiusPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
-        glassCurW = gw; glassCurH = gh; glassCurR = rEff
+        // v28.26：近屏端角=胶囊半径→屏幕物理圆角 同形 morph
+        val rTop = (pillH / 2f) + (screenCornerPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
+        glassCurW = gw; glassCurH = gh; glassCurR = rEff; glassCurTopR = rTop
         glassView.invalidateOutline()
         // v28.25：几何实测审计——右缘裁切久治不愈，以布局后真实坐标一次定位
         //（验证：窗口宽 vs screenW、glass/overlay 实际位置、模糊位图尺寸与采样比例、镜像位图 vs 窗口）
@@ -511,6 +524,7 @@ half4 main(float2 p) {
     private var glassCurW = 0
     private var glassCurH = 0
     private var glassCurR = 0f
+    private var glassCurTopR = 0f
 
     /** 触点是否落在胶囊形体内（±padDp 容差） */
     fun hitPill(x: Float, y: Float, padDp: Float): Boolean {
@@ -530,17 +544,24 @@ half4 main(float2 p) {
     }
 
     /** 轮廓路径构造（x0,y0 起点的胶囊/面板形，capsule=全圆角） */
-    private fun buildOutline(x0: Float, y0: Float, w: Float, h: Float, r: Float, capsule: Boolean): Path {
+    /** v28.26：近屏端两角跟随手机物理屏幕圆角（修复用户指出的"顶部直角"），
+     *  远端两角为玻璃圆角 rBottom；动画中近端角从胶囊半径 morph 到屏幕圆角。 */
+    private fun buildOutline(x0: Float, y0: Float, w: Float, h: Float, rBottom: Float, rTop: Float, capsule: Boolean): Path {
         val p = Path()
+        val rect = RectF(x0, y0, x0 + w, y0 + h)
         if (capsule) {
-            p.addRoundRect(RectF(x0, y0, x0 + w, y0 + h), r, r, Path.Direction.CW)
+            p.addRoundRect(rect, rBottom, rBottom, Path.Direction.CW)
         } else {
+            val halfMin = Math.min(w, h) / 2f
+            val rt = rTop.coerceIn(0f, halfMin)
+            val rb = rBottom.coerceIn(0f, halfMin)
             val radii = if (!inverted) {
-                floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r)
+                // 正立：面板贴屏幕顶 → 近端=顶部两角=屏幕圆角，远端=底部两角=玻璃圆角
+                floatArrayOf(rt, rt, rt, rt, rb, rb, rb, rb)
             } else {
-                floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                floatArrayOf(rb, rb, rb, rb, rt, rt, rt, rt)
             }
-            p.addRoundRect(RectF(x0, y0, x0 + w, y0 + h), radii, Path.Direction.CW)
+            p.addRoundRect(rect, radii, Path.Direction.CW)
         }
         return p
     }
@@ -550,7 +571,7 @@ half4 main(float2 p) {
      *  （用户截图：左右圆角观感不一致）。暗描边改为不再偏移（同心叠加），裁切对称无损。 */
     private fun overlayOutline(): Path? {
         if (glassCurW <= 0 || glassCurH <= 0) return null
-        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, progress < 0.5f)
+        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, glassCurTopR, progress < 0.5f)
     }
 
     /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */

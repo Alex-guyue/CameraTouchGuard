@@ -75,6 +75,31 @@ class VDGuardActivity : Activity() {
         }
         setContentView(root)
         instance = this
+        probeScreenCorner()
+    }
+
+    /** v28.26：屏幕物理圆角三级探测——系统 RoundedCorner insets > dumpsys display(shell) > 7mm 估算（GlassPanelView 默认） */
+    private fun probeScreenCorner() {
+        Thread {
+            var r = -1f
+            var src = "none"
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    val rc = window.decorView.rootWindowInsets
+                        .getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
+                    if (rc != null && rc.radius > 0) { r = rc.radius.toFloat(); src = "insets" }
+                }
+            } catch (_: Throwable) {}
+            if (r <= 0) try {
+                // VD 窗口的 insets 可能不含物理屏圆角——shell 直接问显示服务（Shizuku/Root 可用时）
+                val out = ShellRunner.exec("dumpsys display | grep -i corner")
+                val m = Regex("cornerRadiusTopLeft\\D*(\\d+)").find(out ?: "")
+                    ?: Regex("roundedCornerRadius\\D*(\\d+)").find(out ?: "")
+                if (m != null && m.groupValues[1].toFloat() > 0) { r = m.groupValues[1].toFloat(); src = "dumpsys" }
+            } catch (_: Throwable) {}
+            android.util.Log.i("GlassPanel", "屏幕圆角来源=$src r=" + if (r > 0) "${r}px" else "未获取→用估算值")
+            if (r > 0) runOnUiThread { try { vdGlass.setScreenCornerPx(r) } catch (_: Throwable) {} }
+        }.start()
     }
 
     private var mirrorLogged = false
