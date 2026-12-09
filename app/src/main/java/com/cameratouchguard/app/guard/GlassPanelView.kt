@@ -144,14 +144,19 @@ half4 main(float2 p) {
     }
 
     private val glassView = object : View(context) {
-        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG).also {
+            // v28.23：iOS 液态玻璃质感——玻璃内容轻微提饱和（+20%），GPU ColorMatrix
+            val cm = android.graphics.ColorMatrix()
+            cm.setSaturation(1.2f)
+            it.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+        }
         private val profilePaint = Paint().also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
         }
         // v28.22：软件色散（AGSL 色散在本机层管线上不可用）——R/B 通道分离偏移，ADD 叠加，GPU 合成
         private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG).also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
-            it.alpha = 115
+            it.alpha = 70
         }
         private val dispCF_R = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
             1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
@@ -203,11 +208,11 @@ half4 main(float2 p) {
             profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
             val sl = canvas.saveLayer(dst, null)
             canvas.drawBitmap(b, src, dst, paint)
-            // v28.22：软件色散——边缘带（edgeBandPx）内 R/B 通道偏移 ±edgeShiftPx 叠加（ADD），
-            // 左右带水平偏移、上下带垂直偏移；随后 DST_IN 剖面对色散同样生效。
-            if (edgeBandPx > 2f && edgeShiftPx > 0.5f) {
-                val band = edgeBandPx.coerceAtMost(Math.min(gw, gh) / 2f)
-                val sh = edgeShiftPx
+            // v28.23：iOS 风格发丝色散——仅贴边 2dp 细环内 R/B 通道 ±1dp 微偏移（低透明度 ADD）。
+            // v28.22 的 90px 带宽 + 45% 透明度产生品红光晕（用户判"红通道硬边缘滤镜"），废弃。
+            if (edgeShiftPx > 0.5f) {
+                val band = 2f * dp
+                val sh = 1f * dp
                 // 左带 +sh / 右带 -sh（水平）
                 canvas.save(); canvas.clipRect(0f, 0f, band, gh.toFloat())
                 dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
@@ -277,7 +282,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.22 微图级联+软件色散+描边内收]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.23 同心rim+发丝色散+提饱和]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -502,13 +507,11 @@ half4 main(float2 p) {
     }
 
     /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层）
-     *  v28.22：描边整体内收 2.5dp——描边/辉光/暗影全部落在裁切轮廓内（含右移 0.75dp 的暗描边），
-     *  右缘不再被裁且左右对称；圆角随内收同心缩小，与内容圆角观感一致。 */
+     *  v28.23：恢复与内容完全同心的精确几何——v28.22 内收 2.5dp 使描边圆角与内容圆角不同心
+     *  （用户截图：左右圆角观感不一致）。暗描边改为不再偏移（同心叠加），裁切对称无损。 */
     private fun overlayOutline(): Path? {
         if (glassCurW <= 0 || glassCurH <= 0) return null
-        val inset = 2.5f * dp
-        return buildOutline(inset, inset, width - 2 * inset, height - 2 * inset,
-            (glassCurR - inset).coerceAtLeast(4f), progress < 0.5f)
+        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, progress < 0.5f)
     }
 
     /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */
@@ -544,16 +547,15 @@ half4 main(float2 p) {
             if (w <= 0f || h <= 0f || mode == 0) return
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
+            // v28.23：三重描边全部同心叠加（辉光→暗→亮），iOS 风格干净 rim；不再对角偏移
             overlayOutline()?.let { p ->
-                canvas.save()
-                canvas.translate(0.75f * dp, 0.75f * dp)
-                canvas.drawPath(p, edgeDarkPaint)
-                canvas.restore()
                 canvas.drawPath(p, edgeGlowPaint)
+                canvas.drawPath(p, edgeDarkPaint)
                 canvas.drawPath(p, edgeLightPaint)
             }
             if (mode == 1) {
-                canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h / 2f - pillPaint.textSize / 3f, pillPaint)
+                // v28.23：胶囊文字底部对齐（顶部被挖孔摄像头遮挡，用户实测）
+                canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h - 7f * dp, pillPaint)
                 return
             }
             val a = ((progress - 0.35f) / 0.4f).coerceIn(0f, 1f)
