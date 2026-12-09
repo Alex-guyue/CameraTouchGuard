@@ -335,7 +335,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.27 尺寸守卫+布局强收敛]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.28 GEO2布局后实测]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -397,6 +397,7 @@ half4 main(float2 p) {
 
     fun showPill(pw: Int, ph: Int) {
         animator?.cancel()
+        geo2Done = false
         mode = 1
         pillW = pw; pillH = ph
         inverted = GuardService.instance?.isInverted() ?: false
@@ -409,6 +410,7 @@ half4 main(float2 p) {
 
     fun showPullPanel(halfHeight: Int, inv: Boolean) {
         animator?.cancel()
+        geo2Done = false
         mode = 2
         halfH = halfHeight
         inverted = inv
@@ -478,6 +480,7 @@ half4 main(float2 p) {
     private var lastLoggedProgress: Float? = null
     private var lastGeoKey: String? = null
     private var sizeGuardKey = -1
+    private var geo2Done = false
 
     private fun applyGeometry() {
         val p = progress
@@ -618,6 +621,21 @@ half4 main(float2 p) {
             if (width != glassCurW || height != glassCurH) {
                 post { requestLayout() }
                 return
+            }
+            // v28.28：GEO2——布局必然已生效时刻的实测坐标（v28.25 GEO 在 GONE 期打印全 0，时序作废）
+            if (!geo2Done) {
+                geo2Done = true
+                val rl = IntArray(2); this@GlassPanelView.getLocationOnScreen(rl)
+                val gl = IntArray(2); glassView.getLocationOnScreen(gl)
+                val ol = IntArray(2); overlayView.getLocationOnScreen(ol)
+                val expectL = (screenW - glassCurW) / 2
+                Log.i(TAG, "GEO2 screenW=$screenW 期望左=$expectL" +
+                    " root=[" + rl[0] + "," + rl[1] + " " + this@GlassPanelView.width + "x" + this@GlassPanelView.height + "]" +
+                    " glass=[" + gl[0] + "," + gl[1] + " " + glassView.width + "x" + glassView.height + "]" +
+                    " overlay=[" + ol[0] + "," + ol[1] + " " + width + "x" + height + "]" +
+                    " glass-overlay位移=[" + (gl[0] - ol[0]) + "," + (gl[1] - ol[1]) + "]" +
+                    " cur=" + glassCurW + "x" + glassCurH +
+                    " blur=" + (blurBmp?.width ?: -1) + "x" + (blurBmp?.height ?: -1) + " baseH=" + blurBaseH)
             }
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
