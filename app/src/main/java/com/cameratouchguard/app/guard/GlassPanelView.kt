@@ -156,7 +156,7 @@ half4 main(float2 p) {
         // v28.22：软件色散（AGSL 色散在本机层管线上不可用）——R/B 通道分离偏移，ADD 叠加，GPU 合成
         private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG).also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
-            it.alpha = 70
+            it.alpha = 80
         }
         private val dispCF_R = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
             1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
@@ -211,8 +211,9 @@ half4 main(float2 p) {
             // v28.23：iOS 风格发丝色散——仅贴边 2dp 细环内 R/B 通道 ±1dp 微偏移（低透明度 ADD）。
             // v28.22 的 90px 带宽 + 45% 透明度产生品红光晕（用户判"红通道硬边缘滤镜"），废弃。
             if (edgeShiftPx > 0.5f) {
-                val band = 2f * dp
-                val sh = 1f * dp
+                // v28.24：色散加宽（用户指定 4~5px 观感）：细环 3dp、偏移 ±1.5dp≈4.5px
+                val band = 3f * dp
+                val sh = 1.5f * dp
                 // 左带 +sh / 右带 -sh（水平）
                 canvas.save(); canvas.clipRect(0f, 0f, band, gh.toFloat())
                 dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
@@ -269,11 +270,16 @@ half4 main(float2 p) {
     private val overlayView = OverlayView(context)
 
     init {
-        clipToOutline = true
-        outlineProvider = object : ViewOutlineProvider() {
+        // v28.24：内容裁切下放到 glassView 自身（精确轮廓 0..gw × 0..gh，圆角=glassCurR）；
+        // overlay 完全不受裁切——描边对称外溢 1~2dp 即 iOS 外辉光，右缘永不缺失、圆角恒同心。
+        glassView.clipToOutline = true
+        glassView.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                val p = outlinePath() ?: return outline.setRect(0, 0, view.width, view.height)
-                outline.setPath(p)
+                if (glassCurW <= 0 || glassCurH <= 0) {
+                    return outline.setRect(0, 0, view.width, view.height)
+                }
+                outline.setPath(buildOutline(0f, 0f, glassCurW.toFloat(), glassCurH.toFloat(),
+                    glassCurR, progress < 0.5f))
             }
         }
         // v28.20：glassView 直挂容器（GPU 层管线已弃用——RenderEffect 三形态均 alpha=0）
@@ -282,7 +288,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.23 同心rim+发丝色散+提饱和]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.24 内容自裁切+描边解耦+色散4.5px]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -432,6 +438,7 @@ half4 main(float2 p) {
         val contH = gh
         val rEff = (pillH / 2f) + (cornerRadiusPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
         glassCurW = gw; glassCurH = gh; glassCurR = rEff
+        glassView.invalidateOutline()
         (layoutParams as? LayoutParams)?.let {
             it.width = LayoutParams.MATCH_PARENT
             it.height = contH
@@ -493,17 +500,6 @@ half4 main(float2 p) {
             p.addRoundRect(RectF(x0, y0, x0 + w, y0 + h), radii, Path.Direction.CW)
         }
         return p
-    }
-
-    /** 容器轮廓（裁切兜底；容器坐标=玻璃矩形居中偏移）
-     *  v28.22：恢复精确轮廓（v28.21 外扩 2dp 会让内容圆角与胶囊圆角对不上）；
-     *  右缘裁切问题改由"描边整体内收"解决——见 overlayOutline。基准宽用容器实测宽。 */
-    private fun outlinePath(): Path? {
-        if (glassCurW <= 0 || glassCurH <= 0) return null
-        val baseW = if (width > 0) width else screenW
-        val gx = (baseW - glassCurW) / 2f
-        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
-        return buildOutline(gx, gy, glassCurW.toFloat(), glassCurH.toFloat(), glassCurR, progress < 0.5f)
     }
 
     /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层）
