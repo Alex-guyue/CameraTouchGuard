@@ -148,6 +148,16 @@ half4 main(float2 p) {
         private val profilePaint = Paint().also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
         }
+        // v28.22：软件色散（AGSL 色散在本机层管线上不可用）——R/B 通道分离偏移，ADD 叠加，GPU 合成
+        private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG).also {
+            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
+            it.alpha = 115
+        }
+        private val dispCF_R = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
+            1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
+        private val dispCF_B = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
+            0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
+        private val dispDst = RectF()
         private val src = Rect()
         private val dst = RectF()
         private var syncedW = -1
@@ -183,13 +193,48 @@ half4 main(float2 p) {
             for (i in 0 until stops) {
                 val t = i.toFloat() / (stops - 1)
                 val kk = hold + (end - hold) * t
-                val sm = kk * kk * (3f - 2f * kk)
+                // v28.22 修复"顶部半透明"：smoothstep 必须作用在归一化 t（hold~end 段内），
+                // 原作用在未归一化 kk 上 → 顶部从 f=0 就开始衰减（f=hold 处仅剩 35% 不透明度）。
+                // 修正后：f<=hold 段恒为完全不透明（255），hold~end 平滑衰减到 0。
+                val sm = t * t * (3f - 2f * t)
                 poss[i + 1] = kk
                 cols[i + 1] = ((255f * (1f - sm)).toInt() shl 24)
             }
             profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
             val sl = canvas.saveLayer(dst, null)
             canvas.drawBitmap(b, src, dst, paint)
+            // v28.22：软件色散——边缘带（edgeBandPx）内 R/B 通道偏移 ±edgeShiftPx 叠加（ADD），
+            // 左右带水平偏移、上下带垂直偏移；随后 DST_IN 剖面对色散同样生效。
+            if (edgeBandPx > 2f && edgeShiftPx > 0.5f) {
+                val band = edgeBandPx.coerceAtMost(Math.min(gw, gh) / 2f)
+                val sh = edgeShiftPx
+                // 左带 +sh / 右带 -sh（水平）
+                canvas.save(); canvas.clipRect(0f, 0f, band, gh.toFloat())
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(-sh, 0f)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                canvas.restore()
+                canvas.save(); canvas.clipRect(gw - band, 0f, gw.toFloat(), gh.toFloat())
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(-sh, 0f)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(sh, 0f)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                canvas.restore()
+                // 上带 +sh / 下带 -sh（垂直）
+                canvas.save(); canvas.clipRect(band, 0f, gw - band, band)
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, -sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                canvas.restore()
+                canvas.save(); canvas.clipRect(band, gh - band, gw - band, gh.toFloat())
+                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, -sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, sh)
+                canvas.drawBitmap(b, src, dispDst, dispPaint)
+                canvas.restore()
+            }
             canvas.drawRect(dst, profilePaint)
             canvas.restoreToCount(sl)
             frameCount++
@@ -232,7 +277,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.21 微图级联+轮廓外扩]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.22 微图级联+软件色散+描边内收]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -446,21 +491,24 @@ half4 main(float2 p) {
     }
 
     /** 容器轮廓（裁切兜底；容器坐标=玻璃矩形居中偏移）
-     *  v28.21：外扩 2dp——OverlayView 暗描边整体右移 0.75dp，原轮廓会把右侧移出裁切区（用户实测右侧描边消失）；
-     *  玻璃内容只画到自己边界，外扩区仅容纳描边层。基准宽用容器实测宽（窗口带 insets 时仍正确）。 */
+     *  v28.22：恢复精确轮廓（v28.21 外扩 2dp 会让内容圆角与胶囊圆角对不上）；
+     *  右缘裁切问题改由"描边整体内收"解决——见 overlayOutline。基准宽用容器实测宽。 */
     private fun outlinePath(): Path? {
         if (glassCurW <= 0 || glassCurH <= 0) return null
-        val pad = 2f * dp
         val baseW = if (width > 0) width else screenW
-        val gx = (baseW - glassCurW) / 2f - pad
-        val gy = (if (inverted) (height - glassCurH).toFloat() else 0f) - pad
-        return buildOutline(gx, gy, glassCurW + 2 * pad, glassCurH + 2 * pad, glassCurR + pad, progress < 0.5f)
+        val gx = (baseW - glassCurW) / 2f
+        val gy = if (inverted) (height - glassCurH).toFloat() else 0f
+        return buildOutline(gx, gy, glassCurW.toFloat(), glassCurH.toFloat(), glassCurR, progress < 0.5f)
     }
 
-    /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层） */
+    /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层）
+     *  v28.22：描边整体内收 2.5dp——描边/辉光/暗影全部落在裁切轮廓内（含右移 0.75dp 的暗描边），
+     *  右缘不再被裁且左右对称；圆角随内收同心缩小，与内容圆角观感一致。 */
     private fun overlayOutline(): Path? {
         if (glassCurW <= 0 || glassCurH <= 0) return null
-        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, progress < 0.5f)
+        val inset = 2.5f * dp
+        return buildOutline(inset, inset, width - 2 * inset, height - 2 * inset,
+            (glassCurR - inset).coerceAtLeast(4f), progress < 0.5f)
     }
 
     /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */

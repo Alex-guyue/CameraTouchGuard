@@ -1621,6 +1621,10 @@ class GuardService : Service() {
         vdGlassFrames = 0
         vdLoggedFrames = false
         vdStrideLogged = false
+        // v28.22 修复"第二次进入虚拟屏模糊丢失"：排队的烘焙 post 被 removeCallbacks 丢弃后
+        // vdBakeQueued 永远卡 true，下一场 if(!vdBakeQueued) 永不发包。必须一并复位。
+        vdBakeQueued = false
+        vdPendingBmp = null
         stopBarPoll()
         main.post {
             try { VDGuardActivity.instance?.hideHostUi() } catch (_: Throwable) {}
