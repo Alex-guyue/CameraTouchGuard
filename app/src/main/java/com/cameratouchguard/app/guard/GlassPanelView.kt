@@ -184,6 +184,16 @@ half4 main(float2 p) {
         override fun onDraw(canvas: Canvas) {
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
+            // v28.27：尺寸守卫——视图实测尺寸≠几何权威(glassCurW/H)时布局未生效，禁止绘制
+            //（用户破案：v28.24/25 摘掉容器裁切后，错误宽度的内容/描边首次裸露——此前一直被裁切遮蔽）
+            if (gw != glassCurW || gh != glassCurH) {
+                if (sizeGuardKey != glassCurW) {
+                    sizeGuardKey = glassCurW
+                    Log.w(TAG, "尺寸未生效 view=" + gw + "x" + gh + " 权威=" + glassCurW + "x" + glassCurH + " → requestLayout")
+                }
+                post { requestLayout() }
+                return
+            }
             // v28.20：微图级联软件绘制——模糊底图（272px 级联输出）+ DST_IN 渐变透明剖面（GPU 合成放大）。
             // RenderEffect 三种层形态在本机均输出 alpha=0（v28.13-19 红块探针实证），层管线弃用。
             val blur = blurBmp
@@ -325,7 +335,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.26 屏幕圆角适配+RGB分离色散+几何审计]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.27 尺寸守卫+布局强收敛]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -467,6 +477,7 @@ half4 main(float2 p) {
     }
     private var lastLoggedProgress: Float? = null
     private var lastGeoKey: String? = null
+    private var sizeGuardKey = -1
 
     private fun applyGeometry() {
         val p = progress
@@ -501,17 +512,15 @@ half4 main(float2 p) {
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             layoutParams = it
         }
-        (glassView.layoutParams as? LayoutParams)?.let {
-            it.width = gw
-            it.height = gh
-            it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
-            glassView.layoutParams = it
+        // v28.27：布局参数强收敛——实测宽高≠权威值时直接新建 LayoutParams（杜绝 MATCH_PARENT 残留）
+        val gGravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
+        val glp = glassView.layoutParams
+        if (glp == null || glp.width != gw || glp.height != gh) {
+            glassView.layoutParams = LayoutParams(gw, gh, gGravity)
         }
-        (overlayView.layoutParams as? LayoutParams)?.let {
-            it.width = gw
-            it.height = gh
-            it.gravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
-            overlayView.layoutParams = it
+        val olp = overlayView.layoutParams
+        if (olp == null || olp.width != gw || olp.height != gh) {
+            overlayView.layoutParams = LayoutParams(gw, gh, gGravity)
         }
         // 透明剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面），
         // p=0 取超界非退化值（1.5/2.0）避免 smoothstep 除零 NaN=白屏（v28.1 教训）
@@ -605,6 +614,11 @@ half4 main(float2 p) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f || mode == 0) return
+            // v28.27：同 glassView——描边绝不以错误宽度绘制
+            if (width != glassCurW || height != glassCurH) {
+                post { requestLayout() }
+                return
+            }
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
             // v28.23：三重描边全部同心叠加（辉光→暗→亮），iOS 风格干净 rim；不再对角偏移
