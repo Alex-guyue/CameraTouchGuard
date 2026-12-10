@@ -2,9 +2,6 @@
 <!-- v0.2.0：设置面板内容（被 SettingsActivity 与 MainActivity 设置分页共用） -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res-android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent">
-    <ScrollView
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
