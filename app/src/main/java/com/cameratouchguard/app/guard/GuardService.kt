@@ -117,7 +117,7 @@ class GuardService : Service() {
         blurHandler = android.os.Handler(th.looper)
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            if (!USE_LIVE_PROJECTION || state != STATE_ENGAGED) {
+            if (state != STATE_ENGAGED) {
                 try { img.close() } catch (_: Throwable) {}
                 return@setOnImageAvailableListener
             }
@@ -760,8 +760,8 @@ class GuardService : Service() {
         }
         screenHPx = screenH
         halfHeightPx = screenH / 2
-        // 投屏管线已停用：残留连接主动释放，保证静态截图路径不被跳过
-        if (!USE_LIVE_PROJECTION && projection != null) {
+        // v0.2.0 策略门控：实验室实时模糊关闭时释放残留投影，静态截图路径不被跳过
+        if (!prefs.realtimeBlur && projection != null) {
             try { releaseProjection() } catch (_: Throwable) {}
         }
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
@@ -770,7 +770,8 @@ class GuardService : Service() {
         // Shizuku 模式：无论实验室开关，实时模糊常开（逐帧 ~60fps 采样）。
         // 先用 shell appops 静默授权 PROJECT_MEDIA（多数 ROM 跳过系统弹窗），
         // 再拉起透明桥 Activity 完成 MediaProjection 令牌获取（令牌失效后下次武装自动重试）。
-        if (USE_LIVE_PROJECTION && ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
+        // v0.2.0：Shizuku + 实时模糊开关开启 → appops 静默授权 + 投影桥自动拉起
+        if (prefs.realtimeBlur && ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
             projectionRequested = true
             try {
                 ShellRunner.exec("appops set $packageName PROJECT_MEDIA allow")
@@ -1833,8 +1834,8 @@ class GuardService : Service() {
             }
             return
         }
-        if (projection != null && (ShellRunner.channel == ShellRunner.Channel.SHIZUKU || prefs.realtimeBlur)) {
-            return  // 实时帧管线在跑（Shizuku 模式常开 / 实验室开关开启），静态快照让位
+        if (projection != null && prefs.realtimeBlur) {
+            return  // v0.2.0 策略A：实时帧管线在跑（开关开启+投影已授权），静态快照让位
         }
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
         Thread {
@@ -2350,7 +2351,6 @@ class GuardService : Service() {
         const val STATE_IDLE = 0
         const val STATE_ARMED = 1
         /** 实时投屏开关（停用：见 liveLogged 注释） */
-        private const val USE_LIVE_PROJECTION = false
 
         const val STATE_ENGAGED = 2
 

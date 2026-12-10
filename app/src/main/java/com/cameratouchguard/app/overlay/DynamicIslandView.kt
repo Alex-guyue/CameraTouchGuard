@@ -515,13 +515,15 @@ half4 main(float2 fragCoord) {
                         Shader.TileMode.CLAMP
                     )
                 } else {
-                    // 无任何模糊来源：淡染色+轮廓光示意玻璃形态
+                    // v0.2.0 策略C（无投屏授权且非 Shizuku）：简单半透明黑色渐变——
+                    // 模糊程度滑条此时语义=不透明程度（顶部 0.30~0.80 随滑条，向下渐隐）
+                    val op = 0.30f + 0.50f * blurAmount
                     paint.shader = LinearGradient(
                         0f, y0, 0f, y1,
                         intArrayOf(
-                            applyAlpha(dark, 0.34f * blurAmount.coerceAtLeast(0.30f)),
-                            applyAlpha(dark, 0.16f * blurAmount.coerceAtLeast(0.30f)),
-                            applyAlpha(dark, 0f)
+                            applyAlpha(Color.BLACK, op),
+                            applyAlpha(Color.BLACK, op * 0.55f),
+                            applyAlpha(Color.BLACK, 0f)
                         ),
                         floatArrayOf(0f, 0.5f, 0.85f),
                         Shader.TileMode.CLAMP

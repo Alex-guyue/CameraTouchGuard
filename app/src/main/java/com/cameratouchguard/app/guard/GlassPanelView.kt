@@ -294,7 +294,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.30 轮廓贴合衍射环+描边内收+分段半径]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v0.2.0 面板=轮廓裁切+回弹曲线+描边内收+贴合衍射环]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -398,11 +398,13 @@ half4 main(float2 p) {
     }
 
     override fun expand() {
-        animateTo(1f, 320L)
+        // v0.2.0：展开回弹（轻微过冲后落定，替代生硬的减速曲线）
+        animateTo(1f, 430L, null, android.view.animation.OvershootInterpolator(1.1f))
     }
 
     override fun collapse(onEnd: (() -> Unit)?) {
-        animateTo(0f, 280L, onEnd)
+        // v0.2.0：收起回弹（越过目标再弹回，胶囊压缩后弹回原尺寸）
+        animateTo(0f, 360L, onEnd, android.view.animation.OvershootInterpolator(1.35f))
     }
 
     fun collapseToPill(pw: Int, ph: Int) {
@@ -411,10 +413,12 @@ half4 main(float2 p) {
         }
     }
 
-    private fun animateTo(target: Float, duration: Long, onEnd: (() -> Unit)? = null) {
+    private fun animateTo(target: Float, duration: Long, onEnd: (() -> Unit)? = null,
+                          interp: android.animation.TimeInterpolator? = null) {
         animator?.cancel()
         val a = ValueAnimator.ofFloat(progress, target).apply {
             this.duration = duration
+            this.interpolator = interp ?: android.view.animation.AccelerateDecelerateInterpolator()
             addUpdateListener { setProgress(it.animatedValue as Float) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 private var fired = false
@@ -444,7 +448,7 @@ half4 main(float2 p) {
     private fun applyGeometry() {
         val p = progress
         // 容器与玻璃矩形随 progress 插值（与模拟器 render(progress) 完全一致）
-        val gw = (pillW + (screenW - pillW) * p).toInt()
+        val gw = ((pillW + (screenW - pillW) * p).toInt()).coerceAtMost(screenW)
         val gh = (pillH + (Math.max(halfH, pillH) - pillH) * p).toInt()
         val contH = gh
         // v28.29：分段半径——胶囊段(p<0.5)端帽恒=gh/2（半圆随高度生长，避免拉长后矩形化）；
@@ -603,6 +607,10 @@ half4 main(float2 p) {
                     " cur=" + glassCurW + "x" + glassCurH +
                     " blur=" + (blurBmp?.width ?: -1) + "x" + (blurBmp?.height ?: -1) + " baseH=" + blurBaseH)
             }
+            // v0.2.0：overlay 全部内容裁切到玻璃轮廓——噪点填充是矩形(0..w×0..h)，
+            // 圆角外四个直角区裸露（用户：展开动画中圆角外出现直角透明面板=v28.24 摘容器裁切的遗留）
+            canvas.save()
+            canvas.clipPath(buildOutline(0f, 0f, w, h, glassCurR, glassCurTopR, progress < 0.5f))
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
             // v28.23：三重描边全部同心叠加（辉光→暗→亮），iOS 风格干净 rim；不再对角偏移
@@ -624,6 +632,7 @@ half4 main(float2 p) {
             if (mode == 1) {
                 // v28.23：胶囊文字底部对齐（顶部被挖孔摄像头遮挡，用户实测）
                 canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h - 7f * dp, pillPaint)
+                canvas.restore()
                 return
             }
             val a = ((progress - 0.35f) / 0.4f).coerceIn(0f, 1f)
@@ -641,6 +650,7 @@ half4 main(float2 p) {
             val barY = if (!inverted) h - 7f * dp else 7f * dp
             canvas.drawRoundRect(RectF(w / 2f - barW / 2f, barY - barH / 2f, w / 2f + barW / 2f, barY + barH / 2f),
                 barH / 2f, barH / 2f, barPaint)
+            canvas.restore()
         }
 
         private fun makeNoise(): Shader {
