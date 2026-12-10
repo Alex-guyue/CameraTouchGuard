@@ -335,7 +335,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.28 GEO2布局后实测]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.29 描边内收+分段半径]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
@@ -488,9 +488,20 @@ half4 main(float2 p) {
         val gw = (pillW + (screenW - pillW) * p).toInt()
         val gh = (pillH + (Math.max(halfH, pillH) - pillH) * p).toInt()
         val contH = gh
-        val rEff = (pillH / 2f) + (cornerRadiusPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
-        // v28.26：近屏端角=胶囊半径→屏幕物理圆角 同形 morph
-        val rTop = (pillH / 2f) + (screenCornerPx - pillH / 2f) * Math.max(0f, (p - 0.5f) * 2f)
+        // v28.29：分段半径——胶囊段(p<0.5)端帽恒=gh/2（半圆随高度生长，避免拉长后矩形化）；
+        // 展开段从 p=0.5 处半径连续 morph 到玻璃圆角/屏幕物理圆角。
+        val gh05 = pillH + (Math.max(halfH, pillH) - pillH) * 0.5f
+        val rMid = gh05 / 2f
+        val rEff: Float
+        val rTop: Float
+        if (p < 0.5f) {
+            rEff = gh / 2f
+            rTop = rEff
+        } else {
+            val t = (p - 0.5f) * 2f
+            rEff = rMid + (cornerRadiusPx - rMid) * t
+            rTop = rMid + (screenCornerPx - rMid) * t
+        }
         glassCurW = gw; glassCurH = gh; glassCurR = rEff; glassCurTopR = rTop
         glassView.invalidateOutline()
         // v28.25：几何实测审计——右缘裁切久治不愈，以布局后真实坐标一次定位
@@ -562,7 +573,8 @@ half4 main(float2 p) {
         val p = Path()
         val rect = RectF(x0, y0, x0 + w, y0 + h)
         if (capsule) {
-            p.addRoundRect(rect, rBottom, rBottom, Path.Direction.CW)
+            val r = rBottom.coerceIn(0f, Math.min(w, h) / 2f)
+            p.addRoundRect(rect, r, r, Path.Direction.CW)
         } else {
             val halfMin = Math.min(w, h) / 2f
             val rt = rTop.coerceIn(0f, halfMin)
@@ -581,11 +593,6 @@ half4 main(float2 p) {
     /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层）
      *  v28.23：恢复与内容完全同心的精确几何——v28.22 内收 2.5dp 使描边圆角与内容圆角不同心
      *  （用户截图：左右圆角观感不一致）。暗描边改为不再偏移（同心叠加），裁切对称无损。 */
-    private fun overlayOutline(): Path? {
-        if (glassCurW <= 0 || glassCurH <= 0) return null
-        return buildOutline(0f, 0f, width.toFloat(), height.toFloat(), glassCurR, glassCurTopR, progress < 0.5f)
-    }
-
     /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */
     private inner class OverlayView(ctx: Context) : View(ctx) {
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
@@ -640,11 +647,21 @@ half4 main(float2 p) {
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
             // v28.23：三重描边全部同心叠加（辉光→暗→亮），iOS 风格干净 rim；不再对角偏移
-            overlayOutline()?.let { p ->
-                canvas.drawPath(p, edgeGlowPaint)
-                canvas.drawPath(p, edgeDarkPaint)
-                canvas.drawPath(p, edgeLightPaint)
-            }
+            // v28.29：描边整体收进玻璃（外沿贴齐玻璃边缘）——修复"胶囊边框尺寸大于玻璃"：
+            // 旧实现描边中心线=玻璃边线，宽度外溢一半（glow 2dp / dark 1.25dp / light 1dp），
+            // 胶囊四边外溢全可见→显大；全屏时外溢出屏→显对。字面执行用户"边框对齐裁剪尺寸"。
+            val caps = progress < 0.5f
+            val ow = width.toFloat()
+            val oh = height.toFloat()
+            val dG = edgeGlowPaint.strokeWidth * 0.5f
+            canvas.drawPath(buildOutline(dG, dG, ow - 2f * dG, oh - 2f * dG,
+                Math.max(0f, glassCurR - dG), Math.max(0f, glassCurTopR - dG), caps), edgeGlowPaint)
+            val dD = edgeDarkPaint.strokeWidth * 0.5f
+            canvas.drawPath(buildOutline(dD, dD, ow - 2f * dD, oh - 2f * dD,
+                Math.max(0f, glassCurR - dD), Math.max(0f, glassCurTopR - dD), caps), edgeDarkPaint)
+            val dL = edgeLightPaint.strokeWidth * 0.5f
+            canvas.drawPath(buildOutline(dL, dL, ow - 2f * dL, oh - 2f * dL,
+                Math.max(0f, glassCurR - dL), Math.max(0f, glassCurTopR - dL), caps), edgeLightPaint)
             if (mode == 1) {
                 // v28.23：胶囊文字底部对齐（顶部被挖孔摄像头遮挡，用户实测）
                 canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h - 7f * dp, pillPaint)
