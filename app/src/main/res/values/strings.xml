@@ -94,4 +94,6 @@
     <string name="logs_btn_clear">清空日志</string>
     <string name="logs_empty">暂无日志</string>
     <string name="logs_copied">日志已复制</string>
+    <string name="main_perms_hint">轻触任意权限项前往系统设置授权；✓ 表示已授予。</string>
+    <string name="main_fab_desc">在虚拟屏中启动相机</string>
 </resources>

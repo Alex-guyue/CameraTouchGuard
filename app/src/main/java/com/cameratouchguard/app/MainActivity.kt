@@ -8,32 +8,39 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
-import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.Chip
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.cameratouchguard.app.guard.GuardService
 import com.cameratouchguard.app.guard.ShellRunner
 import rikka.shizuku.Shizuku
 
 /**
- * 主界面：仅显示启动/关闭 + 状态 + 权限入口。
+ * v0.2.0 主界面：主页 / 权限 / 设置 三分页。
+ * 主页右下角：主 FAB=防误触启停（视觉=工作状态）；副 FAB=虚拟屏启动相机
+ * （仅在虚拟屏策略可用时出现，可见性随每次界面刷新实时评估）。
  */
 class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListener {
 
     private lateinit var prefs: Prefs
     private lateinit var swGuard: MaterialSwitch
     private lateinit var tvStatus: TextView
+    private lateinit var fabMain: FloatingActionButton
+    private lateinit var fabVd: FloatingActionButton
+    private lateinit var pageHome: View
+    private lateinit var pagePerms: View
+    private lateinit var pageSettings: View
+    private var settingsPanel: SettingsPanelController? = null
+    private var currentPage = 0
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { refreshUi() }
 
-    private val uiListener: () -> Unit = { runOnUiThread { refreshUi() } }
+    private val uiListener: () -> Unit = { runOnUiThread { refreshUi(); settingsPanel?.refreshMode() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,16 +49,23 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
         swGuard = findViewById(R.id.swGuard)
         tvStatus = findViewById(R.id.tvStatus)
-        val ivLogo = findViewById<ImageView>(R.id.ivLogo)
-        val btnVdLaunch = findViewById<MaterialButton>(R.id.btnVdLaunch)
-        val btnSettings = findViewById<MaterialButton>(R.id.btnSettings)
-        val btnPerms = findViewById<MaterialButton>(R.id.btnPerms)
-        val chipOverlay = findViewById<Chip>(R.id.chipOverlay)
-        val chipShizuku = findViewById<Chip>(R.id.chipShizuku)
-        val chipA11y = findViewById<Chip>(R.id.chipA11y)
-        val chipUsage = findViewById<Chip>(R.id.chipUsage)
+        fabMain = findViewById(R.id.fabMain)
+        fabVd = findViewById(R.id.fabVd)
+        pageHome = findViewById(R.id.pageHome)
+        pagePerms = findViewById(R.id.pagePerms)
+        pageSettings = findViewById(R.id.pageSettings)
+        settingsPanel = SettingsPanelController(this, pageSettings)
 
-        ivLogo.setImageResource(R.mipmap.ic_launcher)
+        val toggle = findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.pageToggle)
+        toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked) showPage(
+                when (checkedId) {
+                    R.id.btnTabPerms -> 1
+                    R.id.btnTabSettings -> 2
+                    else -> 0
+                }
+            )
+        }
 
         swGuard.setOnCheckedChangeListener { _, checked ->
             prefs.guardEnabled = checked
@@ -72,17 +86,13 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             }
         }
 
-        // 虚拟屏直启按钮：仅在虚拟屏模式开启时出现（未显式设置过：Shizuku 默认开启）
-        val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
-        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
-        btnVdLaunch.visibility = if (vdOn) android.view.View.VISIBLE else android.view.View.GONE
-        btnVdLaunch.setOnClickListener {
-            // 关键：从【前台】直接启动透传宿主（前台启动任何 ROM 都不拦），
-            // 服务侧建屏完成后自动接管这个已存在的 Activity
+        // 主 FAB=启停（工作状态）；副 FAB=虚拟屏启动（可用时出现）
+        fabMain.setOnClickListener { swGuard.isChecked = !swGuard.isChecked }
+        fabVd.setOnClickListener {
             try {
                 startActivity(
-                    android.content.Intent(this, com.cameratouchguard.app.guard.VDGuardActivity::class.java)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    Intent(this, com.cameratouchguard.app.guard.VDGuardActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 )
             } catch (_: Throwable) {}
             startForegroundService(
@@ -90,8 +100,11 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
                     .setAction(GuardService.ACTION_VD_LAUNCH)
             )
         }
-                btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        btnPerms.setOnClickListener { showPermissionDialog() }
+
+        val chipOverlay = findViewById<Chip>(R.id.chipOverlay)
+        val chipShizuku = findViewById<Chip>(R.id.chipShizuku)
+        val chipA11y = findViewById<Chip>(R.id.chipA11y)
+        val chipUsage = findViewById<Chip>(R.id.chipUsage)
         chipOverlay.setOnClickListener { openOverlaySettings() }
         chipShizuku.setOnClickListener { requestShizuku() }
         chipA11y.setOnClickListener { openA11ySettings() }
@@ -100,9 +113,18 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         Shizuku.addRequestPermissionResultListener(this)
     }
 
+    private fun showPage(index: Int) {
+        currentPage = index
+        pageHome.visibility = if (index == 0) View.VISIBLE else View.GONE
+        pagePerms.visibility = if (index == 1) View.VISIBLE else View.GONE
+        pageSettings.visibility = if (index == 2) View.VISIBLE else View.GONE
+        refreshUi()
+    }
+
     override fun onResume() {
         super.onResume()
         GuardBus.uiListener = uiListener
+        settingsPanel?.refreshMode()
         refreshUi()
     }
 
@@ -129,6 +151,19 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         setChipState(findViewById(R.id.chipShizuku), shizukuGranted())
         setChipState(findViewById(R.id.chipA11y), GuardBus.a11yConnected)
         setChipState(findViewById(R.id.chipUsage), usageAccessGranted())
+
+        // v0.2.0：FAB 工作状态 + 副按钮可见性实时评估（修复：虚拟屏策略变为可用后按钮不及时出现——
+        // 旧实现仅在 onCreate 判定一次，Shizuku 后连接时按钮永远不出现）
+        val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
+        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        fabMain.setImageResource(if (running) R.drawable.ic_stop else R.drawable.ic_play)
+        val tint = com.google.android.material.color.MaterialColors.getColor(
+            fabMain,
+            if (running) com.google.android.material.R.attr.colorTertiaryContainer
+            else com.google.android.material.R.attr.colorPrimaryContainer
+        )
+        fabMain.backgroundTintList = android.content.res.ColorStateList.valueOf(tint)
+        fabVd.visibility = if (vdOn && currentPage == 0) View.VISIBLE else View.GONE
     }
 
     private fun setChipState(chip: Chip, ok: Boolean) {
@@ -213,25 +248,5 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
         } catch (t: Throwable) {
         }
-    }
-
-    private fun showPermissionDialog() {
-        val items = arrayOf(
-            "悬浮窗权限（必需）",
-            "Shizuku 授权（推荐）",
-            "无障碍服务（降级）",
-            "使用情况访问（普通模式）"
-        )
-        MaterialAlertDialogBuilder(this)
-            .setTitle("权限与检测模式")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> openOverlaySettings()
-                    1 -> requestShizuku()
-                    2 -> openA11ySettings()
-                    3 -> openUsageAccessSettings()
-                }
-            }
-            .show()
     }
 }
