@@ -164,18 +164,17 @@ half4 main(float2 p) {
         private val profilePaint = Paint().also {
             it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
         }
-        // v28.25：软件色散（真 RGB 分离）——CLEAR 清环 + R/G/B 三通道 SRC_OVER 重采样
-        private val dispPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-        private val dispClearPaint = Paint().also {
-            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+        // v28.30：透镜衍射双色环画笔（ADD 叠加，贴轮廓描边）
+        private val rimOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1.5f * dp
+            color = 0x5CFF8A5A
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
         }
-        private val dispCF_R = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
-            1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
-        private val dispCF_G = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
-            0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
-        private val dispCF_B = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(floatArrayOf(
-            0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
-        private val dispDst = RectF()
+        private val rimInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1.5f * dp
+            color = 0x5C58B8FF
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
+        }
         private val locBuf = IntArray(2)
         private val src = Rect()
         private val dst = RectF()
@@ -234,57 +233,17 @@ half4 main(float2 p) {
             profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
             val sl = canvas.saveLayer(dst, null)
             canvas.drawBitmap(b, src, dst, paint)
-            // v28.25：真·RGB 分离色散——环内先清空底图，再以 R/G/B 三通道沿边缘法线偏移重采样（SRC_OVER）。
-            // v28.22-24 的 ADD 通道叠加在亮区饱和发白/品红（用户连续三版不满意）；本方案是标准 RGB-split：
-            // 通道重叠处复合回原色，边缘处 R 外/B 内分离成彩色条纹，亮区不发白。
-            // 环宽 3dp，偏移 ±1.5dp≈4.5px（用户指定 4~5px 观感）。
+            // v28.30：透镜衍射=贴合轮廓的双色细环（外暖内冷，ADD）——完全跟随胶囊/面板轮廓弯曲，
+            // 取代 v28.22-25 的矩形条带（条带在圆角处直角相交、不贴合轮廓，观感潦草——用户判定）。
+            // 外环暖(红橙)=长波折射外偏、内环冷(天蓝)=短波内偏，ADD 叠加成经典色差 fringe；
+            // 环宽 1.5dp≈4px（用户指定 4~5px 观感）；位置紧贴 v28.29 内收描边之内。
             if (edgeShiftPx > 0.5f) {
-                val band = 3f * dp
-                val sh = 1.5f * dp
-                // 左带：R 向外(-sh) / B 向内(+sh)
-                canvas.save(); canvas.clipRect(0f, 0f, band, gh.toFloat())
-                canvas.drawRect(0f, 0f, band, gh.toFloat(), dispClearPaint)
-                dispPaint.xfermode = null; dispPaint.alpha = 205
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(-sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                canvas.restore()
-                // 右带：R 向外(+sh) / B 向内(-sh)
-                canvas.save(); canvas.clipRect(gw - band, 0f, gw.toFloat(), gh.toFloat())
-                canvas.drawRect(gw - band, 0f, gw.toFloat(), gh.toFloat(), dispClearPaint)
-                dispPaint.xfermode = null; dispPaint.alpha = 205
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(-sh, 0f)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                canvas.restore()
-                // 上带（非反转顶边）：R 外 / B 内（垂直法线）
-                canvas.save(); canvas.clipRect(band, 0f, gw - band, band)
-                canvas.drawRect(band, 0f, gw - band, band, dispClearPaint)
-                dispPaint.xfermode = null; dispPaint.alpha = 205
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, -sh)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, sh)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                canvas.restore()
-                // 下带：R 内 / B 外
-                canvas.save(); canvas.clipRect(band, gh - band, gw - band, gh.toFloat())
-                canvas.drawRect(band, gh - band, gw - band, gh.toFloat(), dispClearPaint)
-                dispPaint.xfermode = null; dispPaint.alpha = 205
-                dispPaint.colorFilter = dispCF_R; dispDst.set(dst); dispDst.offset(0f, sh)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_G; dispDst.set(dst)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                dispPaint.colorFilter = dispCF_B; dispDst.set(dst); dispDst.offset(0f, -sh)
-                canvas.drawBitmap(b, src, dispDst, dispPaint)
-                canvas.restore()
+                val dOut = 2.75f * dp
+                val dIn = 4.75f * dp
+                canvas.drawPath(buildOutline(dOut, dOut, gw - 2f * dOut, gh - 2f * dOut,
+                    Math.max(0f, glassCurR - dOut), Math.max(0f, glassCurTopR - dOut), progress < 0.5f), rimOuterPaint)
+                canvas.drawPath(buildOutline(dIn, dIn, gw - 2f * dIn, gh - 2f * dIn,
+                    Math.max(0f, glassCurR - dIn), Math.max(0f, glassCurTopR - dIn), progress < 0.5f), rimInnerPaint)
             }
             canvas.drawRect(dst, profilePaint)
             canvas.restoreToCount(sl)
@@ -335,7 +294,7 @@ half4 main(float2 p) {
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v28.29 描边内收+分段半径]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
+        Log.i(TAG, "GlassPanelView 初始化[v28.30 轮廓贴合衍射环+描边内收+分段半径]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
             " band=" + edgeBandPx + " shift=" + edgeShiftPx +
             "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
     }
