@@ -3,6 +3,7 @@ package com.cameratouchguard.app
 import android.content.Intent
 import android.graphics.drawable.Drawable
 import android.view.LayoutInflater
+import android.view.ViewGroup
 import android.view.View
 import android.widget.ImageView
 import android.widget.TextView
