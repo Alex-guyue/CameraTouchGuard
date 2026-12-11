@@ -55,7 +55,8 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         val rootView = findViewById<View>(R.id.mainRoot)
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, insets ->
             val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-            v.updatePadding(top = bars.top + (12f * resources.displayMetrics.density).toInt())
+            val topPad = bars.top + (12f * resources.displayMetrics.density).toInt()
+            v.setPadding(v.paddingLeft, topPad, v.paddingRight, v.paddingBottom)
             androidx.core.view.WindowInsetsCompat.CONSUMED
         }
 
