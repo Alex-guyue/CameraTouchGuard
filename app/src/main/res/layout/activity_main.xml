@@ -190,15 +190,14 @@
             android:layout_height="match_parent"
             android:visibility="gone" />
 
-        <com.google.android.material.bottomnavigation.BottomNavigationView
-            android:id="@+id/bottomNav"
+        <!-- v0.2.2：液态玻璃底部导航（GlassNavBarView 程序化构建，含滑动药丸） -->
+        <FrameLayout
+            android:id="@+id/glassNav"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_gravity="bottom"
             android:background="@drawable/bg_nav_glass"
-            app:elevation="8dp"
-            app:labelVisibilityMode="labeled"
-            app:menu="@menu/bottom_nav" />
+            android:elevation="8dp" />
 
         <LinearLayout
             android:layout_width="wrap_content"

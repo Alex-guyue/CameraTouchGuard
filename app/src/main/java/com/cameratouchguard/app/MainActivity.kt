@@ -83,23 +83,32 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             (pageSettings as android.view.ViewGroup).addView(tv)
         }
 
-        // v0.2.2：底部玻璃导航栏分页（MD3 NavigationBar，液态玻璃 overlay 质感）
-        val bottomNav = findViewById<com.google.android.material.bottomnavigation.BottomNavigationView>(R.id.bottomNav)
-        // 动态取色注入玻璃底色：colorSurface 提亮 85% 不透明度（保持 Material You 跟随系统）
-        val surf = com.google.android.material.color.MaterialColors.getColor(
-            bottomNav, com.google.android.material.R.attr.colorSurface
-        )
-        bottomNav.backgroundTintList = android.content.res.ColorStateList.valueOf((0xD9 shl 24) or (surf and 0xFFFFFF))
-        bottomNav.setOnItemSelectedListener { item ->
-            showPage(
-                when (item.itemId) {
-                    R.id.navPerms -> 1
-                    R.id.navSettings -> 2
-                    else -> 0
-                }
+        // v0.2.2：液态玻璃底部导航栏（自定义控件：玻璃药丸回弹滑动，MD3 结构基底）
+        val glassNav = findViewById<android.view.ViewGroup>(R.id.glassNav)
+        val navBar = com.cameratouchguard.app.ui.GlassNavBarView(this)
+        glassNav.addView(
+            navBar,
+            android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            true
-        }
+        )
+        // 玻璃底色动态取色：colorSurface 85% 不透明度（深浅色主题自适应）
+        val surf = com.google.android.material.color.MaterialColors.getColor(
+            glassNav, com.google.android.material.R.attr.colorSurface
+        )
+        glassNav.backgroundTintList = android.content.res.ColorStateList.valueOf((0xD9 shl 24) or (surf and 0xFFFFFF))
+        val cPrimary = com.google.android.material.color.MaterialColors.getColor(
+            glassNav, com.google.android.material.R.attr.colorPrimary
+        )
+        val cContainer = com.google.android.material.color.MaterialColors.getColor(
+            glassNav, com.google.android.material.R.attr.colorPrimaryContainer
+        )
+        val cInactive = com.google.android.material.color.MaterialColors.getColor(
+            glassNav, com.google.android.material.R.attr.colorOnSurfaceVariant
+        )
+        navBar.setColorScheme(cPrimary, cContainer, cInactive)
+        navBar.onSelect = { index -> showPage(index) }
 
         swGuard.setOnCheckedChangeListener { _, checked ->
             prefs.guardEnabled = checked
