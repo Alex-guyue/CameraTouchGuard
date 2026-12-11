@@ -3,7 +3,9 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="?attr/colorSurface"
+    android:overScrollMode="never">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -396,5 +398,10 @@
                     android:textAppearance="?attr/textAppearanceBodyMedium"
                     android:textColor="?android:attr/textColorSecondary" />
             </com.google.android.material.card.MaterialCardView>
+                <!-- v0.2.3.2：空白延伸内容——玻璃捕获区域永远有真实渲染像素 -->
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="140dp"
+                    android:background="?attr/colorSurface" />
         </LinearLayout>
     </ScrollView>
