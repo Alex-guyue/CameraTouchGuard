@@ -96,4 +96,13 @@
     <string name="logs_copied">日志已复制</string>
     <string name="main_perms_hint">轻触任意权限项前往系统设置授权；✓ 表示已授予。</string>
     <string name="main_fab_desc">在虚拟屏中启动相机</string>
+    <string name="main_fab_hint">右下角按钮为防误触总开关（启动/停止），触摸生效。</string>
+    <string name="perm_title_overlay">悬浮窗权限（必需）</string>
+    <string name="perm_desc_overlay">在相机画面上方显示防误触胶囊与玻璃面板；未授予时无法启用守护。</string>
+    <string name="perm_title_shizuku">Shizuku 授权（推荐）</string>
+    <string name="perm_desc_shizuku">虚拟屏实时模糊、相机直启与高级检测都依赖 shell 权限。</string>
+    <string name="perm_title_a11y">无障碍服务（降级）</string>
+    <string name="perm_desc_a11y">无 Shizuku 时的触摸拦截降级方案，拦截精度较低。</string>
+    <string name="perm_title_usage">使用情况访问（普通模式）</string>
+    <string name="perm_desc_usage">检测前台应用进入相机，用于在普通模式下触发守护。</string>
 </resources>

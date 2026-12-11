@@ -591,18 +591,23 @@ class GuardService : Service() {
                 Thread {
                     setupVirtualDisplay(moveCurrent = false)
                     if (!vdActive) {
+                        vdLaunching = false
                         ErrorLog.warn("VD", "按钮启动失败：虚拟屏未就绪（见上方建屏诊断）")
                         if (state == STATE_ARMED && pillView == null) main.post { showPill() }
                         return@Thread
                     }
                     val pkg = prefs.whitelist.firstOrNull()
                     if (pkg == null) {
+                        vdLaunching = false
+                        Thread { teardownVirtualDisplay() }.start()
                         ErrorLog.warn("VD", "按钮启动失败：白名单为空")
                         return@Thread
                     }
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
                     val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
                     if (!comp.contains("/")) {
+                        vdLaunching = false
+                        Thread { teardownVirtualDisplay() }.start()
                         ErrorLog.warn("VD", "按钮启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
                         return@Thread
                     }
@@ -710,9 +715,9 @@ class GuardService : Service() {
         main.removeCallbacks(disarmCheck)
         when {
             inList && state == STATE_IDLE -> {
-                if (vdEnabled() && !vdActive && !vdLaunching) {
+                if (vdActive || vdLaunching) {
                     // VD 模式：前台检测禁用（VD 仅按钮直启触发；正常开 App 不建屏、不弹宿主）
-                    ErrorLog.log("Guard", "VD 模式：前台检测已禁用，忽略 $pkg（不武装不建屏）")
+                    ErrorLog.log("Guard", "VD 会话中：忽略前台 $pkg（实时检测禁用；非会话则悬浮窗直开相机正常武装）")
                 } else {
                     ErrorLog.log("Guard", "前台在名单($pkg) => 武装")
                     arm()
@@ -814,7 +819,7 @@ class GuardService : Service() {
         GuardBus.guardState = GuardBus.STATE_ARMED
         GuardBus.notifyUi()
         ErrorLog.log("Guard", "武装完成（虚拟屏=" + (if (vdEnabled()) {"开"} else {"关"}) + "）")
-        if (vdEnabled()) {
+        if (vdEnabled() && (vdActive || vdLaunching)) {
             Thread { setupVirtualDisplay() }.start()
         }
 

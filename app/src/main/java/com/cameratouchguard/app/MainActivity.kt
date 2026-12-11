@@ -14,7 +14,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.chip.Chip
 import com.google.android.material.floatingactionbutton.FloatingActionButton
-import com.google.android.material.materialswitch.MaterialSwitch
 import com.cameratouchguard.app.guard.GuardService
 import com.cameratouchguard.app.guard.ShellRunner
 import rikka.shizuku.Shizuku
@@ -27,7 +26,6 @@ import rikka.shizuku.Shizuku
 class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListener {
 
     private lateinit var prefs: Prefs
-    private lateinit var swGuard: MaterialSwitch
     private lateinit var tvStatus: TextView
     private lateinit var fabMain: FloatingActionButton
     private lateinit var fabVd: FloatingActionButton
@@ -53,7 +51,6 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         }
         prefs = Prefs(this)
 
-        swGuard = findViewById(R.id.swGuard)
         tvStatus = findViewById(R.id.tvStatus)
         fabMain = findViewById(R.id.fabMain)
         fabVd = findViewById(R.id.fabVd)
@@ -110,27 +107,9 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         navBar.setColorScheme(cPrimary, cContainer, cInactive)
         navBar.onSelect = { index -> showPage(index) }
 
-        swGuard.setOnCheckedChangeListener { _, checked ->
-            prefs.guardEnabled = checked
-            if (checked) {
-                if (!Settings.canDrawOverlays(this)) {
-                    Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_LONG).show()
-                    swGuard.isChecked = false
-                    prefs.guardEnabled = false
-                    openOverlaySettings()
-                } else {
-                    requestNotificationPermission()
-                    val svc = Intent(this, GuardService::class.java)
-                        .setAction(GuardService.ACTION_START)
-                    startForegroundService(svc)
-                }
-            } else {
-                stopService(Intent(this, GuardService::class.java))
-            }
-        }
-
         // 主 FAB=启停（工作状态）；副 FAB=虚拟屏启动（可用时出现）
-        fabMain.setOnClickListener { swGuard.isChecked = !swGuard.isChecked }
+        // v0.2.3：卡片顶部开关已移除，FAB 为唯一总开关
+        fabMain.setOnClickListener { toggleGuard() }
         fabVd.setOnClickListener {
             try {
                 startActivity(
@@ -144,10 +123,15 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             )
         }
 
+        // 主页胶囊 + 权限页详情卡：同源跳转
         val chipOverlay = findViewById<Chip>(R.id.chipOverlay)
         val chipShizuku = findViewById<Chip>(R.id.chipShizuku)
         val chipA11y = findViewById<Chip>(R.id.chipA11y)
         val chipUsage = findViewById<Chip>(R.id.chipUsage)
+        findViewById<View>(R.id.cardPermOverlay).setOnClickListener { openOverlaySettings() }
+        findViewById<View>(R.id.cardPermShizuku).setOnClickListener { requestShizuku() }
+        findViewById<View>(R.id.cardPermA11y).setOnClickListener { openA11ySettings() }
+        findViewById<View>(R.id.cardPermUsage).setOnClickListener { openUsageAccessSettings() }
         chipOverlay.setOnClickListener { openOverlaySettings() }
         chipShizuku.setOnClickListener { requestShizuku() }
         chipA11y.setOnClickListener { openA11ySettings() }
@@ -192,6 +176,28 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         setContentView(tv)
     }
 
+    /** v0.2.3：防误触总开关（FAB 唯一入口）：启动带悬浮窗权限校验，停止即撤窗 */
+    private fun toggleGuard() {
+        val turnOn = !GuardBus.serviceRunning && !prefs.guardEnabled
+        if (turnOn) {
+            if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_LONG).show()
+                openOverlaySettings()
+                return
+            }
+            prefs.guardEnabled = true
+            requestNotificationPermission()
+            startForegroundService(
+                Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_START)
+            )
+        } else {
+            prefs.guardEnabled = false
+            stopService(Intent(this, GuardService::class.java))
+        }
+        refreshUi()
+    }
+
     private fun showPage(index: Int) {
         currentPage = index
         pageHome.visibility = if (index == 0) View.VISIBLE else View.GONE
@@ -220,17 +226,25 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
     private fun refreshUi() {
         val running = GuardBus.serviceRunning
-        swGuard.isChecked = running || prefs.guardEnabled
         tvStatus.text = when {
             !running -> getString(R.string.main_status_idle)
             GuardBus.guardState == GuardBus.STATE_ENGAGED -> getString(R.string.state_engaged)
             GuardBus.guardState == GuardBus.STATE_ARMED -> getString(R.string.state_armed)
             else -> getString(R.string.state_armed_off_list) + " · 模式：" + GuardBus.modeName
         }
-        setChipState(findViewById(R.id.chipOverlay), Settings.canDrawOverlays(this))
-        setChipState(findViewById(R.id.chipShizuku), shizukuGranted())
-        setChipState(findViewById(R.id.chipA11y), GuardBus.a11yConnected)
-        setChipState(findViewById(R.id.chipUsage), usageAccessGranted())
+        // 主页胶囊指示 + 权限页详情状态双处刷新
+        val overlayOk = Settings.canDrawOverlays(this)
+        val shizukuOk = shizukuGranted()
+        val a11yOk = GuardBus.a11yConnected
+        val usageOk = usageAccessGranted()
+        setChipState(findViewById(R.id.chipOverlay), overlayOk)
+        setChipState(findViewById(R.id.chipShizuku), shizukuOk)
+        setChipState(findViewById(R.id.chipA11y), a11yOk)
+        setChipState(findViewById(R.id.chipUsage), usageOk)
+        findViewById<TextView>(R.id.tvPermStatusOverlay).text = if (overlayOk) "已授予 ✓" else "未授予 ✗"
+        findViewById<TextView>(R.id.tvPermStatusShizuku).text = if (shizukuOk) "已授予 ✓" else "未授予 ✗"
+        findViewById<TextView>(R.id.tvPermStatusA11y).text = if (a11yOk) "已连接 ✓" else "未连接 ✗"
+        findViewById<TextView>(R.id.tvPermStatusUsage).text = if (usageOk) "已授予 ✓" else "未授予 ✗"
 
         // v0.2.0：FAB 工作状态 + 副按钮可见性实时评估（修复：虚拟屏策略变为可用后按钮不及时出现——
         // 旧实现仅在 onCreate 判定一次，Shizuku 后连接时按钮永远不出现）
