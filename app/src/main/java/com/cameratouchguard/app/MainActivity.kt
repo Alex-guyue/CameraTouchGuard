@@ -61,8 +61,20 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         pagePerms = findViewById(R.id.pagePerms)
         pageSettings = findViewById(R.id.pageSettings)
         // v0.2.0：设置面板程序化填充（弃用 include——布局覆盖在部分 ROM 解析异常致启动闪退）
-        layoutInflater.inflate(R.layout.settings_content, pageSettings as android.view.ViewGroup, true)
-        settingsPanel = SettingsPanelController(this, pageSettings)
+        try {
+            val panelView = layoutInflater.inflate(R.layout.settings_content, null)
+            (pageSettings as android.view.ViewGroup).addView(
+                panelView,
+                android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            settingsPanel = SettingsPanelController(this, pageSettings)
+        } catch (t: Throwable) {
+            android.util.Log.e("CrashDiag", "设置面板填充失败（设置分页停用，主界面继续）", t)
+            ErrorLog.err("CrashDiag", "设置面板填充失败", t)
+        }
 
         val toggle = findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.pageToggle)
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
