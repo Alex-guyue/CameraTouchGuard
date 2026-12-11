@@ -155,6 +155,11 @@
                             android:textColor="?android:attr/textColorSecondary" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+                <!-- v0.2.3.2：空白延伸内容——玻璃滴捕获区域永远有真实渲染像素（用户要求三页都延伸） -->
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="140dp"
+                    android:background="?attr/colorSurface" />
             </LinearLayout>
         </ScrollView>
 
@@ -368,6 +373,11 @@
                             android:textColor="?android:attr/textColorSecondary" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+                <!-- v0.2.3.2：空白延伸内容——玻璃滴捕获区域永远有真实渲染像素（用户要求三页都延伸） -->
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="140dp"
+                    android:background="?attr/colorSurface" />
             </LinearLayout>
         </ScrollView>
 
