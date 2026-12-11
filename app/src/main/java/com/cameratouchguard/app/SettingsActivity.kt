@@ -15,6 +15,7 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
         findViewById<MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
+        layoutInflater.inflate(R.layout.settings_content, findViewById(R.id.settingsContainer), true)
         panel = SettingsPanelController(this, findViewById(android.R.id.content))
         panel.refreshMode()
     }

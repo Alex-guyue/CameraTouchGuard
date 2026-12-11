@@ -54,6 +54,8 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         pageHome = findViewById(R.id.pageHome)
         pagePerms = findViewById(R.id.pagePerms)
         pageSettings = findViewById(R.id.pageSettings)
+        // v0.2.0：设置面板程序化填充（弃用 include——布局覆盖在部分 ROM 解析异常致启动闪退）
+        layoutInflater.inflate(R.layout.settings_content, pageSettings, true)
         settingsPanel = SettingsPanelController(this, pageSettings)
 
         val toggle = findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.pageToggle)
