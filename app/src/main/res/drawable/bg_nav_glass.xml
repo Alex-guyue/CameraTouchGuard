@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v0.2.2：底部导航玻璃质感（液态玻璃 overlay 配方：半透明面+噪点+顶部高光/暗缘） -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:topLeftRadius="28dp" android:topRightRadius="28dp" />
+            <solid android:color="#D9EDEFF5" />
+        </shape>
+    </item>
+    <item android:alpha="0.05">
+        <bitmap
+            android:src="@drawable/noise_tile"
+            android:tileModeX="repeat"
+            android:tileModeY="repeat" />
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:topLeftRadius="28dp" android:topRightRadius="28dp" />
+            <stroke
+                android:width="1dp"
+                android:color="#2EFFFFFF" />
+        </shape>
+    </item>
+</layer-list>

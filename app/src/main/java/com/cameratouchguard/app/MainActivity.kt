@@ -72,19 +72,33 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             )
             settingsPanel = SettingsPanelController(this, pageSettings)
         } catch (t: Throwable) {
+            // v0.2.2：失败原因屏显在设置分页内（不再静默空白）——用户可直接截图回报
             android.util.Log.e("CrashDiag", "设置面板填充失败（设置分页停用，主界面继续）", t)
             ErrorLog.err("CrashDiag", "设置面板填充失败", t)
+            val tv = TextView(this)
+            tv.text = "设置面板加载失败\n\n" + t.javaClass.name + "\n" + (t.message ?: "-") +
+                "\n\n请运行 logcat -d -s CrashDiag:E 把完整日志发给开发者"
+            tv.textSize = 12f
+            tv.setPadding(40, 40, 40, 40)
+            (pageSettings as android.view.ViewGroup).addView(tv)
         }
 
-        val toggle = findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.pageToggle)
-        toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (isChecked) showPage(
-                when (checkedId) {
-                    R.id.btnTabPerms -> 1
-                    R.id.btnTabSettings -> 2
+        // v0.2.2：底部玻璃导航栏分页（MD3 NavigationBar，液态玻璃 overlay 质感）
+        val bottomNav = findViewById<com.google.android.material.bottomnavigation.BottomNavigationView>(R.id.bottomNav)
+        // 动态取色注入玻璃底色：colorSurface 提亮 85% 不透明度（保持 Material You 跟随系统）
+        val surf = com.google.android.material.color.MaterialColors.getColor(
+            bottomNav, com.google.android.material.R.attr.colorSurface
+        )
+        bottomNav.backgroundTintList = android.content.res.ColorStateList.valueOf((0xD9 shl 24) or (surf and 0xFFFFFF))
+        bottomNav.setOnItemSelectedListener { item ->
+            showPage(
+                when (item.itemId) {
+                    R.id.navPerms -> 1
+                    R.id.navSettings -> 2
                     else -> 0
                 }
             )
+            true
         }
 
         swGuard.setOnCheckedChangeListener { _, checked ->
@@ -174,6 +188,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         pageHome.visibility = if (index == 0) View.VISIBLE else View.GONE
         pagePerms.visibility = if (index == 1) View.VISIBLE else View.GONE
         pageSettings.visibility = if (index == 2) View.VISIBLE else View.GONE
+        // 副按钮仅主页显示（底部栏占位后仍保持在栏上方）
         refreshUi()
     }
 
