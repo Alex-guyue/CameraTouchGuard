@@ -45,6 +45,8 @@ android {
 }
 
 dependencies {
+    // 液态玻璃控件库（View 体系，MIT）：LiquidGlassTabBar/View 等
+    implementation("com.github.QWEA0:liquidglass:2.0.11")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

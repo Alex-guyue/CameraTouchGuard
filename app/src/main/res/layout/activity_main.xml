@@ -376,14 +376,12 @@
             android:layout_height="match_parent"
             android:visibility="gone" />
 
-        <!-- v0.2.2：液态玻璃底部导航（GlassNavBarView 程序化构建，含滑动药丸） -->
-        <FrameLayout
+        <!-- v0.2.3：开源液态玻璃库导航栏（真实玻璃滴折射，可点可拖）——必须直挂内容根容器 -->
+        <com.example.liquidglass.LiquidGlassTabBar
             android:id="@+id/glassNav"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="bottom"
-            android:background="@drawable/bg_nav_glass"
-            android:elevation="8dp" />
+            android:layout_gravity="bottom" />
 
         <LinearLayout
             android:layout_width="wrap_content"

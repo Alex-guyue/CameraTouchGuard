@@ -80,32 +80,27 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             (pageSettings as android.view.ViewGroup).addView(tv)
         }
 
-        // v0.2.2：液态玻璃底部导航栏（自定义控件：玻璃药丸回弹滑动，MD3 结构基底）
-        val glassNav = findViewById<android.view.ViewGroup>(R.id.glassNav)
-        val navBar = com.cameratouchguard.app.ui.GlassNavBarView(this)
-        glassNav.addView(
-            navBar,
-            android.view.ViewGroup.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        // v0.2.3：开源液态玻璃库导航栏（LiquidGlassTabBar：真实玻璃滴折射指示，
+        // 切换带液态拉伸、原生支持手指拖拽吸附；onTabSelected → showPage）
+        val tabBar = findViewById<com.example.liquidglass.LiquidGlassTabBar>(R.id.glassNav)
+        tabBar.enableDynamicBackground = true
+        tabBar.selectedTintColor = com.google.android.material.color.MaterialColors.getColor(
+            tabBar, com.google.android.material.R.attr.colorPrimary
+        )
+        tabBar.setTabs(
+            listOf(
+                com.example.liquidglass.LiquidGlassTabBar.TabItem(
+                    "主页", androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_nav_home)
+                ),
+                com.example.liquidglass.LiquidGlassTabBar.TabItem(
+                    "权限", androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_nav_perms)
+                ),
+                com.example.liquidglass.LiquidGlassTabBar.TabItem(
+                    "设置", androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_nav_settings)
+                )
             )
         )
-        // 玻璃底色动态取色：colorSurface 85% 不透明度（深浅色主题自适应）
-        val surf = com.google.android.material.color.MaterialColors.getColor(
-            glassNav, com.google.android.material.R.attr.colorSurface
-        )
-        glassNav.backgroundTintList = android.content.res.ColorStateList.valueOf((0xD9 shl 24) or (surf and 0xFFFFFF))
-        val cPrimary = com.google.android.material.color.MaterialColors.getColor(
-            glassNav, com.google.android.material.R.attr.colorPrimary
-        )
-        val cContainer = com.google.android.material.color.MaterialColors.getColor(
-            glassNav, com.google.android.material.R.attr.colorPrimaryContainer
-        )
-        val cInactive = com.google.android.material.color.MaterialColors.getColor(
-            glassNav, com.google.android.material.R.attr.colorOnSurfaceVariant
-        )
-        navBar.setColorScheme(cPrimary, cContainer, cInactive)
-        navBar.onSelect = { index -> showPage(index) }
+        tabBar.onTabSelected = { index -> showPage(index) }
 
         // 主 FAB=启停（工作状态）；副 FAB=虚拟屏启动（可用时出现）
         // v0.2.3：卡片顶部开关已移除，FAB 为唯一总开关
