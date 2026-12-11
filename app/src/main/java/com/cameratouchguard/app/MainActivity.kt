@@ -51,6 +51,14 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         }
         prefs = Prefs(this)
 
+        // v0.2.3.3：edge-to-edge 顶部让位——标题不再顶格贴状态栏
+        val rootView = findViewById<View>(R.id.mainRoot)
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, insets ->
+            val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            v.updatePadding(top = bars.top + (12f * resources.displayMetrics.density).toInt())
+            androidx.core.view.WindowInsetsCompat.CONSUMED
+        }
+
         tvStatus = findViewById(R.id.tvStatus)
         fabMain = findViewById(R.id.fabMain)
         fabVd = findViewById(R.id.fabVd)
