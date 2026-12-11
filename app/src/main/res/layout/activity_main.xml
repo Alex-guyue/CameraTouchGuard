@@ -217,17 +217,12 @@
             </LinearLayout>
         </ScrollView>
 
+        <!-- v0.2.0：设置面板由代码 inflate 填充（include+布局覆盖在部分 ROM 上解析异常） -->
         <FrameLayout
             android:id="@+id/pageSettings"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:visibility="gone">
-
-            <include
-                layout="@layout/settings_content"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent" />
-        </FrameLayout>
+            android:visibility="gone" />
 
         <LinearLayout
             android:layout_width="wrap_content"
