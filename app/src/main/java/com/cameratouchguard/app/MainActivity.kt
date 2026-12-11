@@ -44,7 +44,13 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        // v0.2.1-diag：布局 inflate 失败不再闪退——原因直接显示成文本屏（用户可截图回报）
+        try {
+            setContentView(R.layout.activity_main)
+        } catch (t: Throwable) {
+            showInflateDiag(t)
+            return
+        }
         prefs = Prefs(this)
 
         swGuard = findViewById(R.id.swGuard)
@@ -113,6 +119,42 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         chipUsage.setOnClickListener { openUsageAccessSettings() }
 
         Shizuku.addRequestPermissionResultListener(this)
+    }
+
+    /** v0.2.1-diag：inflate 失败时显示根因+分块试探结论（同时写 logcat tag=CrashDiag 与 ErrorLog） */
+    private fun showInflateDiag(t: Throwable) {
+        val sb = StringBuilder()
+        sb.appendLine("=== 主界面布局诊断 v0.2.1 ===")
+        sb.appendLine("根因: ").appendLine(t.toString())
+        var c: Throwable? = t
+        var depth = 0
+        while (c != null && depth < 6) {
+            sb.appendLine("[层$depth] ").appendLine(c.javaClass.name).appendLine(c.message ?: "-")
+            c.stackTrace.take(5).forEach { sb.appendLine("    at $it") }
+            c = c.cause
+            depth++
+        }
+        val probes = listOf(
+            "settings_content" to R.layout.settings_content,
+            "activity_settings" to R.layout.activity_settings
+        )
+        for ((n, id) in probes) {
+            try {
+                layoutInflater.inflate(id, android.widget.FrameLayout(this), false)
+                sb.appendLine("单独inflate[$n]: OK")
+            } catch (e: Throwable) {
+                sb.appendLine("单独inflate[$n]: 失败 -> ${e.message}")
+            }
+        }
+        try {
+            android.util.Log.e("CrashDiag", sb.toString())
+            ErrorLog.err("CrashDiag", "主界面inflate诊断", t)
+        } catch (_: Throwable) {}
+        val tv = TextView(this)
+        tv.text = sb.toString()
+        tv.textSize = 10f
+        tv.setPadding(20, 20, 20, 20)
+        setContentView(tv)
     }
 
     private fun showPage(index: Int) {
