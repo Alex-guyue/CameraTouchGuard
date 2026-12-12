@@ -393,8 +393,8 @@
             android:background="?attr/colorSurface"
             android:visibility="gone" />
 
-        <!-- v0.2.3：开源液态玻璃库导航栏（真实玻璃滴折射，可点可拖）——必须直挂内容根容器 -->
-        <com.example.liquidglass.LiquidGlassTabBar
+        <!-- v0.2.3.4：强调色玻璃导航栏（子类恒定亮底：未选中高级灰/选中强调色）——必须直挂内容根容器 -->
+        <com.cameratouchguard.app.ui.AccentGlassTabBar
             android:id="@+id/glassNav"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -405,7 +405,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="bottom|end"
             android:layout_marginHorizontal="20dp"
-            android:layout_marginBottom="104dp"
+            android:layout_marginBottom="132dp"
             android:gravity="center_horizontal"
             android:orientation="vertical">
 

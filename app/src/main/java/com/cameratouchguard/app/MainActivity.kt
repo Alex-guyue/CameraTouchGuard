@@ -57,6 +57,12 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
             val bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
             val topPad = bars.top + (12f * resources.displayMetrics.density).toInt()
             v.setPadding(v.paddingLeft, topPad, v.paddingRight, v.paddingBottom)
+            // v0.2.3.4：导航栏抬离手势条（bottomMargin=导航条 inset+6dp 呼吸）
+            val nav = findViewById<View>(R.id.glassNav)
+            (nav.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
+                lp.bottomMargin = bars.bottom + (6f * resources.displayMetrics.density).toInt()
+                nav.layoutParams = lp
+            }
             androidx.core.view.WindowInsetsCompat.CONSUMED
         }
 
@@ -91,7 +97,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
         // v0.2.3：开源液态玻璃库导航栏（LiquidGlassTabBar：真实玻璃滴折射指示，
         // 切换带液态拉伸、原生支持手指拖拽吸附；onTabSelected → showPage）
-        val tabBar = findViewById<com.example.liquidglass.LiquidGlassTabBar>(R.id.glassNav)
+        val tabBar = findViewById<com.cameratouchguard.app.ui.AccentGlassTabBar>(R.id.glassNav)
         tabBar.enableDynamicBackground = true
         tabBar.selectedTintColor = com.google.android.material.color.MaterialColors.getColor(
             tabBar, com.google.android.material.R.attr.colorPrimary
