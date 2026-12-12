@@ -99,8 +99,14 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         // 切换带液态拉伸、原生支持手指拖拽吸附；onTabSelected → showPage）
         val tabBar = findViewById<com.cameratouchguard.app.ui.AccentGlassTabBar>(R.id.glassNav)
         tabBar.enableDynamicBackground = true
-        tabBar.selectedTintColor = com.google.android.material.color.MaterialColors.getColor(
-            tabBar, com.google.android.material.R.attr.colorPrimary
+        // v0.2.3.5：选中=强调色，未选中=全不透明 onSurfaceVariant 中性灰（明确"未选中"而非"禁用"）
+        tabBar.setColorScheme(
+            com.google.android.material.color.MaterialColors.getColor(
+                tabBar, com.google.android.material.R.attr.colorPrimary
+            ),
+            com.google.android.material.color.MaterialColors.getColor(
+                tabBar, com.google.android.material.R.attr.colorOnSurfaceVariant
+            )
         )
         tabBar.setTabs(
             listOf(
@@ -115,7 +121,12 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
                 )
             )
         )
-        tabBar.onTabSelected = { index -> showPage(index) }
+        tabBar.onTabSelected = { index ->
+            showPage(index)
+            // 库 updateTabStyles 在回调前已重刷——此处后置强制恢复自定义配色
+            tabBar.refreshColors()
+        }
+        tabBar.post { tabBar.refreshColors() }
 
         // 主 FAB=启停（工作状态）；副 FAB=虚拟屏启动（可用时出现）
         // v0.2.3：卡片顶部开关已移除，FAB 为唯一总开关
