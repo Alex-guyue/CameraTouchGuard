@@ -619,16 +619,7 @@ class GuardService : Service() {
                     val started = out2.isNotBlank() && !out2.contains("Error")
                     vdAppPkg = comp.substringBefore("/")
                     ErrorLog.log("VD", "直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
-                    main.post {
-                        // 只挂宿主内玻璃胶囊（VD 帧直达 GlassPanelView），不进守护状态机
-                        val act0 = VDGuardActivity.instance
-                        if (act0 != null) {
-                            act0.vdGlass.setOnTouchListener(pillTouchListener)
-                            act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
-                        }
-                        updateNotification()
-                        GuardBus.notifyUi()
-                    }
+                    main.post { armVd() }
                 }.start()
             }
             ACTION_VD_REFRESH -> {
@@ -1042,6 +1033,47 @@ class GuardService : Service() {
                 arm()
             }
         }
+    }
+
+    /**
+     * v0.2.3.7：VD 会话武装——虚拟屏是独立业务，但胶囊下拉展开/面板交互/手掌与按压检测
+     * 依赖守护状态机（STATE_ARMED/ENGAGED）与 sensorMonitor、驱动级原始触摸流。
+     * 与悬浮窗武装的区别：全部走宿主内实例（vdGlass/showHostPill），不挂浮动窗、
+     * 不采集主屏底图、不投影（VD 帧直达 GlassPanelView）——VD 期间仍只有一条采集流。
+     */
+    private fun armVd() {
+        val act0 = VDGuardActivity.instance
+        if (act0 == null) {
+            ErrorLog.warn("Guard", "VD 武装失败：宿主不在")
+            return
+        }
+        act0.vdGlass.setOnTouchListener(pillTouchListener)
+        act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
+        state = STATE_ARMED
+        GuardBus.guardState = GuardBus.STATE_ARMED
+        GuardBus.notifyUi()
+        updateNotification()
+        ErrorLog.log("Guard", "武装完成（虚拟屏会话）")
+
+        // 手掌/距离覆盖检测（与悬浮窗同款语义：覆盖持续→ENGAGED）
+        if (prefs.sensorAssist) {
+            sensorMonitor?.stop()
+            sensorMonitor = PalmSensorMonitor(this, prefs.sensorSensitivity) { covered ->
+                main.post { handleSensorCovered(covered) }
+            }.also { it.start() }
+        } else {
+            sensorMonitor?.stop()
+            sensorMonitor = null
+        }
+
+        // 手指按压检测：驱动级原始触摸流（灵敏度阈值 + 心跳，与悬浮窗同款）
+        rawJudge.configure(prefs.sensitivity)
+        rawFrames = 0
+        rawContacts = 0
+        rawLastFrameAt = 0
+        startRawStream()
+        main.removeCallbacks(rawHeartbeat)
+        main.postDelayed(rawHeartbeat, 3000)
     }
 
     private fun disarmAll() {
