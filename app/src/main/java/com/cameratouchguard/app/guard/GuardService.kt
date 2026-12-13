@@ -1045,8 +1045,8 @@ class GuardService : Service() {
         // v0.2.3.9：屏幕尺寸必须在此解析——halfHeightPx 此前仅检测管线就绪时赋值，
         // VD 独立会话（不跑检测）拿到 0 → 宿主拉面板高度 0 → 胶囊只横向扩展不展成半屏面板
         try {
-            val m = wm?.currentWindowMetrics?.bounds()
-            screenHPx = m?.height() ?: resources.displayMetrics.heightPixels
+            screenHPx = wm?.currentWindowMetrics?.bounds?.height()
+                ?: resources.displayMetrics.heightPixels
         } catch (t: Throwable) {
             screenHPx = resources.displayMetrics.heightPixels
         }
