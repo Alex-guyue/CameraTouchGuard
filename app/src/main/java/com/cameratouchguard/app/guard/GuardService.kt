@@ -1879,12 +1879,18 @@ class GuardService : Service() {
                 vdLogged = true
                 ErrorLog.log("Guard", "虚拟屏模式关闭：跳过屏幕读取，玻璃使用拟态回退")
             }
+            // v0.2.3.8：清陈旧底图（上一 Shizuku 会话可能残留），确保低权限模式走拟态黑渐变而非空 AGSL 分支
+            main.post { islandView?.setGlassBackdrop(null, null) }
             return
         }
         if (projection != null && prefs.realtimeBlur) {
             return  // v0.2.0 策略A：实时帧管线在跑（开关开启+投影已授权），静态快照让位
         }
-        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) return
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) {
+            // v0.2.3.8：同上——非 Shizuku 通道无截图能力，清陈旧底图回退拟态
+            main.post { islandView?.setGlassBackdrop(null, null) }
+            return
+        }
         Thread {
             var hidden: List<View> = emptyList()
             try {

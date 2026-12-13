@@ -502,34 +502,46 @@ half4 main(float2 fragCoord) {
                         return
                     } catch (_: Throwable) {}
                 }
-                if (compositorMode) {
-                    // 组合器在窗口背后实时模糊（自排除自身内容）：染色衬托真模糊
-                    paint.shader = LinearGradient(
-                        0f, y0, 0f, y1,
-                        intArrayOf(
-                            applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
-                            applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
-                            applyAlpha(dark, 0f)
-                        ),
-                        floatArrayOf(0f, 0.5f, 0.85f),
-                        Shader.TileMode.CLAMP
-                    )
-                } else {
-                    // v0.2.0 策略C（无投屏授权且非 Shizuku）：简单半透明黑色渐变——
-                    // 模糊程度滑条此时语义=不透明程度（顶部 0.30~0.80 随滑条，向下渐隐）
-                    val op = 0.30f + 0.50f * blurAmount
-                    paint.shader = LinearGradient(
-                        0f, y0, 0f, y1,
-                        intArrayOf(
-                            applyAlpha(Color.BLACK, op),
-                            applyAlpha(Color.BLACK, op * 0.55f),
-                            applyAlpha(Color.BLACK, 0f)
-                        ),
-                        floatArrayOf(0f, 0.5f, 0.85f),
-                        Shader.TileMode.CLAMP
-                    )
+                try {
+                    if (compositorMode) {
+                        // 组合器在窗口背后实时模糊（自排除自身内容）：染色衬托真模糊
+                        paint.shader = LinearGradient(
+                            0f, y0, 0f, y1,
+                            intArrayOf(
+                                applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
+                                applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
+                                applyAlpha(dark, 0f)
+                            ),
+                            floatArrayOf(0f, 0.5f, 0.85f),
+                            Shader.TileMode.CLAMP
+                        )
+                    } else {
+                        // v0.2.0 策略C（无投屏授权且非 Shizuku）：简单半透明黑色渐变——
+                        // 模糊程度滑条此时语义=不透明程度（顶部 0.30~0.80 随滑条，向下渐隐）
+                        val op = 0.30f + 0.50f * blurAmount
+                        paint.shader = LinearGradient(
+                            0f, y0, 0f, y1,
+                            intArrayOf(
+                                applyAlpha(Color.BLACK, op),
+                                applyAlpha(Color.BLACK, op * 0.55f),
+                                applyAlpha(Color.BLACK, 0f)
+                            ),
+                            floatArrayOf(0f, 0.5f, 0.85f),
+                            Shader.TileMode.CLAMP
+                        )
+                    }
+                    canvas.drawPath(path, paint)
+                } catch (t: Throwable) {
+                    // v0.2.3.8：绘制异常降级纯色遮罩（此前此处抛错会直接崩掉悬浮窗进程）
+                    paint.shader = null
+                    paint.xfermode = null
+                    paint.color = applyAlpha(Color.BLACK, 0.45f)
+                    canvas.drawPath(path, paint)
+                    if (!fallbackLogged) {
+                        fallbackLogged = true
+                        ErrorLog.err("Guard", "面板渐变绘制异常，已降级纯色遮罩", t)
+                    }
                 }
-                canvas.drawPath(path, paint)
                 paint.shader = null
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f * dp
