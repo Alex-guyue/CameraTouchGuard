@@ -586,21 +586,25 @@ class GuardService : Service() {
                 }
             }
             ACTION_VD_LAUNCH -> {
-                // 主界面按钮：虚拟屏就绪后把白名单应用直接生在虚拟屏（无移交过程）
+                // v0.2.3.6：虚拟屏 = 独立业务（按钮唯一入口，与守护服务武装无关，不需要前台检测）。
+                // 先收掉浮动守护与投影实时模糊流（两业务互斥：VD 期间只允许 VD 采集流，杜绝双流卡顿），
+                // 不进守护状态机（state 保持 IDLE），只建 VD + 宿主 + 玻璃胶囊。
+                if (state != STATE_IDLE) disarmAll()
+                releaseProjection()
                 vdLaunching = true
                 Thread {
                     setupVirtualDisplay(moveCurrent = false)
                     if (!vdActive) {
                         vdLaunching = false
-                        ErrorLog.warn("VD", "按钮启动失败：虚拟屏未就绪（见上方建屏诊断）")
-                        if (state == STATE_ARMED && pillView == null) main.post { showPill() }
+                        ErrorLog.warn("VD", "虚拟屏启动失败：建屏未就绪（见上方建屏诊断）")
+                        main.post { updateNotification(); GuardBus.notifyUi() }
                         return@Thread
                     }
                     val pkg = prefs.whitelist.firstOrNull()
                     if (pkg == null) {
                         vdLaunching = false
                         Thread { teardownVirtualDisplay() }.start()
-                        ErrorLog.warn("VD", "按钮启动失败：白名单为空")
+                        ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
                         return@Thread
                     }
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
@@ -608,25 +612,32 @@ class GuardService : Service() {
                     if (!comp.contains("/")) {
                         vdLaunching = false
                         Thread { teardownVirtualDisplay() }.start()
-                        ErrorLog.warn("VD", "按钮启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
+                        ErrorLog.warn("VD", "虚拟屏启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
                         return@Thread
                     }
                     val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
                     val started = out2.isNotBlank() && !out2.contains("Error")
                     vdAppPkg = comp.substringBefore("/")
-                    ErrorLog.log("VD", "按钮直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
-                    main.post { arm() }  // 手动武装（前台检测在 VD 模式下看主屏，不影响）
+                    ErrorLog.log("VD", "直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
+                    main.post {
+                        // 只挂宿主内玻璃胶囊（VD 帧直达 GlassPanelView），不进守护状态机
+                        val act0 = VDGuardActivity.instance
+                        if (act0 != null) {
+                            act0.vdGlass.setOnTouchListener(pillTouchListener)
+                            act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
+                        }
+                        updateNotification()
+                        GuardBus.notifyUi()
+                    }
                 }.start()
             }
             ACTION_VD_REFRESH -> {
-                // 实验室开关即时生效：武装中按新状态重建/拆除虚拟屏
+                // v0.2.3.6：虚拟屏独立业务——武装不再自动建屏（移除旧语义）；开关关=关闭进行中的 VD 会话
                 val on = vdEnabled()
                 ErrorLog.log("Guard", "虚拟屏开关刷新：目标=" + (if (on) "开" else "关") + " 当前=" + vdActive)
-                if (on && state == STATE_ARMED && !vdActive) {
-                    Thread { setupVirtualDisplay() }.start()
-                } else if (!on && vdActive) {
+                if (!on && vdActive) {
+                    releaseProjection()
                     Thread { teardownVirtualDisplay() }.start()
-                    captureBackdrop()
                 }
             }
             ACTION_EXIT -> {
@@ -795,33 +806,15 @@ class GuardService : Service() {
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
         // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）。
-        if (vdEnabled()) {
-            // VD 模式：宿主内独立胶囊实例（两套系统之一；样式引擎同源、生命周期/挂载完全独立）
-            val act0 = VDGuardActivity.instance
-            if (act0 != null) {
-                        main.post {
-                    act0.vdGlass.setOnTouchListener(pillTouchListener)
-                    act0.showHostPill((230 * density).toInt(), (56 * density).toInt())
-                }
-            } else {
-                ErrorLog.warn("Guard", "VD 模式但宿主不在，胶囊走悬浮窗回退")
-                captureBackdrop()
-                showPill()
-                if (pillView == null) return
-            }
-        } else {
-            captureBackdrop()
-            showPill()
-            if (pillView == null) return // 胶囊添加失败则不武装
-        }
+        // v0.2.3.6：武装 = 纯悬浮窗模式（虚拟屏是独立业务，仅按钮 ACTION_VD_LAUNCH 进入，与武装无关）
+        captureBackdrop()
+        showPill()
+        if (pillView == null) return // 胶囊添加失败则不武装
 
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
         GuardBus.notifyUi()
-        ErrorLog.log("Guard", "武装完成（虚拟屏=" + (if (vdEnabled()) {"开"} else {"关"}) + "）")
-        if (vdEnabled() && (vdActive || vdLaunching)) {
-            Thread { setupVirtualDisplay() }.start()
-        }
+        ErrorLog.log("Guard", "武装完成（悬浮窗模式）")
 
         // 传感器辅助判定（距离/光线），需持续覆盖才触发
         if (prefs.sensorAssist) {
@@ -1637,6 +1630,14 @@ class GuardService : Service() {
             try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
         }
         ErrorLog.log("VD", "虚拟屏已释放")
+        // v0.2.3.6：守护未启用且 VD 已结束 => 服务无进行中业务，空闲退出（主开关与 VD 是两个业务）
+        main.postDelayed({
+            if (state == STATE_IDLE && !prefs.guardEnabled && !vdActive && vdDisplayId <= 0) {
+                ErrorLog.log("Guard", "虚拟屏会话结束且守护未启用——服务空闲退出")
+                stopForegroundCompat()
+                stopSelf()
+            }
+        }, 1200)
     }
 
     /** 启动全屏透传宿主：镜像 SurfaceView + 流体云控件（Activity 内） */
@@ -1824,8 +1825,17 @@ class GuardService : Service() {
         }
     }
     fun onVdGuardClosed() {
-        // HOME 退出宿主 => 解除守护（虚拟屏搬回任务由 disarmAll 完成）
-        main.post { if (state != STATE_IDLE) disarmAll() }
+        // v0.2.3.6：HOME 退出宿主 => 结束 VD 会话（独立业务，与守护状态无关）；守护若在武装则一并全量解除
+        main.post {
+            if (state != STATE_IDLE) {
+                disarmAll()   // 守护在武装：全量解除（内含 VD 拆解）
+            } else if (vdActive || vdLaunching || vdDisplayId > 0) {
+                // 独立 VD 会话（守护未武装）：直接拆解
+                Thread { teardownVirtualDisplay() }.start()
+            }
+            releaseProjection()
+            GuardBus.notifyUi()
+        }
     }
 
     private fun captureBackdrop() {
