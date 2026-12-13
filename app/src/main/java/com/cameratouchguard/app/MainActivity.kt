@@ -29,6 +29,9 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
     private lateinit var tvStatus: TextView
     private lateinit var fabMain: FloatingActionButton
     private lateinit var fabVd: FloatingActionButton
+
+    /** v0.2.3.9：Shizuku 曾就绪标志（进程内持久，不随服务停止重置） */
+    private var shizukuReady = false
     private lateinit var pageHome: View
     private lateinit var pagePerms: View
     private lateinit var pageSettings: View
@@ -73,6 +76,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
                 Thread {
                     if (ShellRunner.probeShizuku()) {
                         ShellRunner.channel = ShellRunner.Channel.SHIZUKU
+                        shizukuReady = true
                         runOnUiThread { refreshUi() }
                     }
                 }.start()
@@ -83,6 +87,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         Thread {
             if (ShellRunner.probeShizuku()) {
                 ShellRunner.channel = ShellRunner.Channel.SHIZUKU
+                shizukuReady = true
                 runOnUiThread { refreshUi() }
             }
         }.start()
@@ -290,8 +295,9 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
         // v0.2.0：FAB 工作状态 + 副按钮可见性实时评估（修复：虚拟屏策略变为可用后按钮不及时出现——
         // 旧实现仅在 onCreate 判定一次，Shizuku 后连接时按钮永远不出现）
-        // v0.2.3.6：虚拟屏按钮 = 仅取决于 Shizuku 可用（独立业务，与守护主开关状态无关）
-        val vdOn = ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        // v0.2.3.9：VD 按钮 = Shizuku 曾就绪即常驻（服务停止时模式回调会把 channel 重置为 NONE，
+        // 但 Shizuku 权限本身仍有效——独立业务不应被守护生命周期影响）
+        val vdOn = shizukuReady || ShellRunner.channel == ShellRunner.Channel.SHIZUKU
         fabMain.setImageResource(if (running) R.drawable.ic_stop else R.drawable.ic_play)
         val tint = com.google.android.material.color.MaterialColors.getColor(
             fabMain,
