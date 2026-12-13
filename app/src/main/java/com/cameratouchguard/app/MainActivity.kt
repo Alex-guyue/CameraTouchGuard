@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
         // v0.2.3.7：Shizuku 通道主动探测（粘性监听 + 启动探测）——
         // 此前通道只在服务启动时解析，守护未启动时 VD 按钮永远隐藏
         try {
-            dev.rikka.shizuku.Shizuku.addBinderReceivedListenerSticky {
+            Shizuku.addBinderReceivedListenerSticky {
                 Thread {
                     if (ShellRunner.probeShizuku()) {
                         ShellRunner.channel = ShellRunner.Channel.SHIZUKU
