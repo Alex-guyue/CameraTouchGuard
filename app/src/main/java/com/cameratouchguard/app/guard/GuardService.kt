@@ -164,6 +164,7 @@ class GuardService : Service() {
     private val vdUiBufs = arrayOfNulls<Bitmap>(2)
     private var vdUiIdx = 0
     @Volatile private var vdUiInFlight = false
+    @Volatile private var vdHwPendingImg: Image? = null
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
@@ -1363,12 +1364,30 @@ class GuardService : Service() {
             val th = android.os.HandlerThread("ctg_vd").also { it.start() }
             vdThread = th
             vdHandler = android.os.Handler(th.looper)
-            val reader = android.media.ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 3)
+            // v0.2.4.1 路线一：GPU 直采——GPU_COLOR_OUTPUT|GPU_SAMPLED_IMAGE，硬件缓冲零拷贝
+            val reader = android.media.ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 4,
+                android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or
+                    android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
             vdReader = reader
             reader.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
                 vdFrameHb++
                 if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) android.util.Log.i("GlassPanel", "VD监听心跳#" + vdFrameHb)
+                // ===== v0.2.4.1 GPU 直采分支（路线一）：HARDWARE 零拷贝，永不读 planes（双访问互斥）=====
+                val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
+                val hwBmp = if (hb != null) try { Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null } else null
+                if (hwBmp != null) {
+                    if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) ErrorLog.log("VD", "GPU直采帧#" + vdFrameHb + " " + hwBmp.width + "x" + hwBmp.height + " cfg=" + hwBmp.config)
+                    val prev = vdHwPendingImg
+                    vdHwPendingImg = img
+                    main.post {
+                        // v28.8 已验证生命周期模式：上一帧 img 在本次绘制投递后关闭
+                        try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setFrame(hwBmp) } catch (_: Throwable) {}
+                        try { prev?.close() } catch (_: Throwable) {}
+                    }
+                    return@setOnImageAvailableListener
+                }
                 var hwPath = false
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -1692,6 +1711,8 @@ class GuardService : Service() {
         vdTaskId = -1
         vdActive = false
         main.post { closeVdGuard() }
+        try { vdHwPendingImg?.close() } catch (_: Throwable) {}
+        vdHwPendingImg = null
         try { vdReader?.close() } catch (_: Throwable) {}
         vdReader = null
         try { vdOwned?.release() } catch (_: Throwable) {}
