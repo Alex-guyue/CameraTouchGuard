@@ -215,13 +215,13 @@ half4 main(float2 p) {
                     bs0.setFloatUniform("uHold", alphaHold)
                     bs0.setFloatUniform("uAlphaEnd", alphaEnd)
                     bs0.setFloatUniform("uCornerR", cornerRadiusPx)
-                    bs0.setFloatUniform("uBlurR", blurAmount * 18f * dp)
+                    bs0.setFloatUniform("uBlurR", blurRadiusPx)
                     val p2 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                     p2.shader = bs0
                     canvas.drawRoundRect(0f, 0f, gwv, ghv, glassCurR, glassCurR, p2)
                     if (!blurAgslLogged) {
                         blurAgslLogged = true
-                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + (blurAmount * 18f * dp))
+                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + (blurRadiusPx))
                     }
                     return
                 } catch (t: Throwable) {

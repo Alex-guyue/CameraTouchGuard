@@ -1395,7 +1395,7 @@ class GuardService : Service() {
                     main.post {
                         // v28.8 已验证生命周期模式：上一帧 img 在本次绘制投递后关闭
                         try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setFrame(hwBmp) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setHardwareFrame(hwBmp, screenHPx) } catch (_: Throwable) {}
                         try { prev?.close() } catch (_: Throwable) {}
                     }
                     return@setOnImageAvailableListener
@@ -1491,6 +1491,7 @@ class GuardService : Service() {
                     val frame = uiBuf!!
                     main.post {
                         try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.clearHardwareFrame() } catch (_: Throwable) {}
                         try { VDGuardActivity.instance?.vdGlass?.setFrame(frame) } catch (_: Throwable) {}
                         vdUiInFlight = false
                     }
