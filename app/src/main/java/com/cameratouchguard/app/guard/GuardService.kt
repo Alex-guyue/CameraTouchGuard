@@ -550,6 +550,18 @@ class GuardService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ErrorLog.log("Guard", "onStartCommand action=" + (intent?.action ?: "default"))
+        // v0.2.4.2：startForegroundService 契约——每个 onStartCommand 必须立即 startForeground。
+        // Android 12+：每次 startForegroundService() 后 10s 内未调 startForeground() 即抛
+        // ForegroundServiceDidNotStartInTimeException 崩溃——VD 偶现闪退（"存在一定时间把相机
+        // 还回来"≈整10秒）的最终根因：ACTION_VD_LAUNCH/REFRESH 分支从不调 startForeground。
+        try {
+            startForeground(
+                NOTIF_ID, buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "startForeground 失败（服务即将被系统回收）", t)
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopForegroundCompat()
