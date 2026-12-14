@@ -148,7 +148,13 @@ class SettingsPanelController(private val activity: AppCompatActivity, root: Vie
 
     /** 查看运行日志（等宽字体 + 复制） */
     private fun showLogsDialog() {
-        val logText = ErrorLog.dump().ifBlank { activity.getString(R.string.logs_empty) }
+        // v0.2.3.10：内存环只含本次会话——进程死亡会清零；追加持久文件尾部（跨会话，崩溃前历史）
+        val fileTail = try {
+            val f = java.io.File(activity.filesDir, "guard_log.txt")
+            if (f.exists()) f.readText().takeLast(8000) else ""
+        } catch (_: Throwable) { "" }
+        val logText = (ErrorLog.dump().ifBlank { activity.getString(R.string.logs_empty) } +
+            if (fileTail.isNotBlank()) "\n\n---- 持久文件日志尾部（跨会话，含崩溃前历史）----\n" + fileTail else "")
         val tv = TextView(activity).apply {
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE

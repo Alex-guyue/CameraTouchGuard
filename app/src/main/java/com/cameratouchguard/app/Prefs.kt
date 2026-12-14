@@ -62,6 +62,15 @@ class Prefs(context: Context) {
     /** 是否显式设置过虚拟屏开关（决定默认值：未设置时仅 Shizuku 模式默认开启） */
     val virtualDisplayTouched: Boolean
         get() = sp.contains(KEY_VIRTUAL_DISPLAY)
+    /** v0.2.3.10：异常死亡取证——服务运行标志（优雅退出清除，被杀残留） */
+    var serviceWasRunning: Boolean
+        get() = sp.getBoolean("forensics_service_running", false)
+        set(v) = sp.edit().putBoolean("forensics_service_running", v).apply()
+
+    var lastTombstone: String
+        get() = sp.getString("forensics_last_tombstone", "") ?: ""
+        set(v) = sp.edit().putString("forensics_last_tombstone", v).apply()
+
 
     /** 传感器辅助判定（距离/光线）：持续覆盖 1.5 秒才触发。默认关闭——
      *  握持姿势可能让距离传感器持续报"近"，引发误触发；主判定靠原始触摸流 */

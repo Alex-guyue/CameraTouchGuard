@@ -89,6 +89,27 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
                 ShellRunner.channel = ShellRunner.Channel.SHIZUKU
                 shizukuReady = true
                 runOnUiThread { refreshUi() }
+                // v0.2.3.10：异常死亡自动取证（零外设）——上次服务运行标志残留=被杀/崩溃
+                if (prefs.serviceWasRunning) {
+                    try {
+                        ErrorLog.warn("Forensics", "检测到上次会话异常结束（服务运行标志残留）——自动取证")
+                        ErrorLog.captureSystemLog("上次会话异常结束", ShellRunner::exec)
+                        val ts = ShellRunner.exec("ls -t /data/tombstones 2>/dev/null | head -3")
+                        val newest = ts.trim().lines().firstOrNull { it.isNotBlank() }?.trim() ?: ""
+                        if (newest.isNotEmpty() && newest != prefs.lastTombstone) {
+                            prefs.lastTombstone = newest
+                            val head = ShellRunner.exec("head -c 4000 /data/tombstones/" + newest.substringAfterLast('/'))
+                            ErrorLog.err("Forensics", "发现新 tombstone（native 崩溃证据）: $newest\n" + head, null)
+                        }
+                        val anr = ShellRunner.exec("ls -t /data/anr 2>/dev/null | head -3")
+                        if (anr.isNotBlank()) {
+                            ErrorLog.warn("Forensics", "/data/anr 目录内容：\n" + anr.take(300))
+                        }
+                        prefs.serviceWasRunning = false
+                    } catch (t: Throwable) {
+                        ErrorLog.err("Forensics", "取证流程异常", t)
+                    }
+                }
             }
         }.start()
 

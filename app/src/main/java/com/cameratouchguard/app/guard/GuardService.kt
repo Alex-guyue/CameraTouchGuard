@@ -160,6 +160,10 @@ class GuardService : Service() {
     @Volatile private var vdSwapDecided: Boolean? = null
     // v28.15 解码缓冲池复用（v28.16 起无烘焙，仅解码与探针使用）
     private val vdBufPool = arrayOfNulls<Bitmap>(4)
+    // v0.2.3.10：UI 专用双缓冲（与解码池解耦，主线程渲染与 capture 写入永不碰同一张图）
+    private val vdUiBufs = arrayOfNulls<Bitmap>(2)
+    private var vdUiIdx = 0
+    @Volatile private var vdUiInFlight = false
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
@@ -539,6 +543,7 @@ class GuardService : Service() {
         GuardBus.serviceRunning = true
         instance = this
         ErrorLog.attachCrashHook()
+        prefs.serviceWasRunning = true   // v0.2.3.10：取证标志（优雅退出清除；被杀残留=异常死亡信号）
         ErrorLog.log("Guard", "服务创建（进程就绪，等待模式解析/前台回调）")
     }
 
@@ -659,7 +664,13 @@ class GuardService : Service() {
                     NOTIF_ID, buildNotification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 )
-                ensureStarted()
+                // v0.2.3.10：START_STICKY 系统重启（intent=null）且主开关未启用时仅待命——
+                // 此前会 ensureStarted → 相机任务回弹主屏（白名单）→ 自动 arm() → 守护"诡异复活"
+                if (intent == null && !prefs.guardEnabled) {
+                    ErrorLog.log("Guard", "系统重启服务但守护主开关未启用——仅待命")
+                } else {
+                    ensureStarted()
+                }
             }
         }
         return START_STICKY
@@ -1405,18 +1416,54 @@ class GuardService : Service() {
                         return@setOnImageAvailableListener
                     }
                     val swap = vdSwapDecided ?: false
-                    val bmp = if (swap) swizzleRB(rawBmp) else rawBmp
-                    if (swap) { try { rawBmp.recycle() } catch (_: Throwable) {} }
+                    // v0.2.3.10：UI 交接重构（修偶现进程静默死亡）——
+                    // 旧实现 swap=false 时把池位图直接 post 给主线程渲染，capture 线程 8ms 后
+                    // 复写同槽 → 主线程正在绘制的位图被并发改写 → Skia/HWUI native 崩溃
+                    // （无 Java 日志、进程死亡、VD 消失任务回弹——与用户现象完全吻合）。
+                    // 新实现：专用双缓冲 + inFlight 背压（主线程画 A 时 capture 只写 B，
+                    // 上一帧未消费完则丢帧，acquireLatestImage 天然去重）。池位图不再直绘。
+                    if (vdUiInFlight) {
+                        try { rawBmp.recycle() } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+                    var uiBuf = vdUiBufs[vdUiIdx]
+                    if (uiBuf == null || uiBuf.width != rawBmp.width || uiBuf.height != rawBmp.height) {
+                        uiBuf = Bitmap.createBitmap(rawBmp.width, rawBmp.height, Bitmap.Config.ARGB_8888)
+                        vdUiBufs[vdUiIdx] = uiBuf
+                    }
+                    try {
+                        if (swap) {
+                            val p = vdSwizzlePaint ?: run {
+                                val m = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f)
+                                android.graphics.Paint().also {
+                                    it.colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix(m))
+                                    vdSwizzlePaint = it
+                                }
+                            }
+                            android.graphics.Canvas(uiBuf).drawBitmap(rawBmp, 0f, 0f, p)
+                        } else {
+                            android.graphics.Canvas(uiBuf).drawBitmap(rawBmp, 0f, 0f, null)
+                        }
+                    } catch (t: Throwable) {
+                        ErrorLog.err("VD", "UI 缓冲绘制失败", t)
+                        try { rawBmp.recycle() } catch (_: Throwable) {}
+                        return@setOnImageAvailableListener
+                    }
+                    try { rawBmp.recycle() } catch (_: Throwable) {}
                     if (!vdLoggedFrames) {
                         vdLoggedFrames = true
-                        ErrorLog.log("VD", "镜像首帧 " + bmp.width + "x" + bmp.height)
+                        ErrorLog.log("VD", "镜像首帧 " + uiBuf.width + "x" + uiBuf.height)
                         startColorCalibration()
                     }
+                    vdUiIdx = (vdUiIdx + 1) % 2
+                    vdUiInFlight = true
+                    val frame = uiBuf!!
                     main.post {
-                        try { VDGuardActivity.instance?.render(bmp) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setFrame(bmp) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setFrame(frame) } catch (_: Throwable) {}
+                        vdUiInFlight = false
                     }
-                    vdPendingBmp = bmp
+                    vdPendingBmp = frame
                     if (!vdBakeQueued) {
                         vdBakeQueued = true
                         ensureVdGlassHandler().post {
@@ -1675,7 +1722,7 @@ class GuardService : Service() {
         ErrorLog.log("VD", "虚拟屏已释放")
         // v0.2.3.6：守护未启用且 VD 已结束 => 服务无进行中业务，空闲退出（主开关与 VD 是两个业务）
         main.postDelayed({
-            if (state == STATE_IDLE && !prefs.guardEnabled && !vdActive && vdDisplayId <= 0) {
+            if (state == STATE_IDLE && !prefs.guardEnabled && !vdActive && !vdLaunching && vdDisplayId <= 0) {
                 ErrorLog.log("Guard", "虚拟屏会话结束且守护未启用——服务空闲退出")
                 stopForegroundCompat()
                 stopSelf()
@@ -1739,19 +1786,28 @@ class GuardService : Service() {
         val r = object : Runnable {
             override fun run() {
                 if (!vdActive) return
-                Thread {
-                    val dump = try { ShellRunner.exec("dumpsys window") } catch (_: Throwable) { "" }
-                    val hide = parseImmersive(dump)
-                    if (hide != null && hide != vdBarImmersive) {
-                        vdBarImmersive = hide
-                        main.post { VDGuardActivity.instance?.setVdImmersive(hide) }
-                    }
-                }.start()
+                // v0.2.3.10：busy 标志——远程 exec 挂起时不再每 3s 堆积一个阻塞线程
+                if (!barPollBusy) {
+                    barPollBusy = true
+                    Thread {
+                        try {
+                            val dump = try { ShellRunner.exec("dumpsys window") } catch (_: Throwable) { "" }
+                            val hide = parseImmersive(dump)
+                            if (hide != null && hide != vdBarImmersive) {
+                                vdBarImmersive = hide
+                                main.post { VDGuardActivity.instance?.setVdImmersive(hide) }
+                            }
+                        } finally {
+                            barPollBusy = false
+                        }
+                    }.start()
+                }
                 vdBarHandler.postDelayed(this, 3000)
             }
         }
         vdBarHandler.postDelayed(r, 1500)
     }
+    @Volatile private var barPollBusy = false
     private fun stopBarPoll() { vdBarHandler.removeCallbacksAndMessages(null) }
 
     // ===== v28.14：虚拟屏内应用退出监测（固定时间弹回主屏问题取证+弹窗） =====
@@ -2391,6 +2447,7 @@ class GuardService : Service() {
         } catch (_: Throwable) {
         }
         stopForegroundCompat()
+        prefs.serviceWasRunning = false   // v0.2.3.10：优雅退出清除（被杀时不会执行 → 残留即取证信号）
         if (instance === this) instance = null
         super.onDestroy()
     }
