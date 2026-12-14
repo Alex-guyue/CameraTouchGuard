@@ -67,6 +67,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("forensics_service_running", false)
         set(v) = sp.edit().putBoolean("forensics_service_running", v).apply()
 
+    /** v0.2.4.3：调试探针 PNG 落盘开关（默认关——不再往 Download 拉屎） */
+    var probeDump: Boolean
+        get() = sp.getBoolean("debug_probe_dump", false)
+        set(v) = sp.edit().putBoolean("debug_probe_dump", v).apply()
+
     var lastTombstone: String
         get() = sp.getString("forensics_last_tombstone", "") ?: ""
         set(v) = sp.edit().putString("forensics_last_tombstone", v).apply()

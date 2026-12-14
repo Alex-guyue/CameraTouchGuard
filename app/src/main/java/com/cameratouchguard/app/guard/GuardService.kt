@@ -1529,7 +1529,7 @@ class GuardService : Service() {
                                 }
                                 android.util.Log.i("GlassPanel", grid.toString())
                                 // 第3帧存 PNG（相机此时必已启动）——直接看采集内容是什么
-                                if (vdGlassFrames == 60 || vdGlassFrames == 300) {
+                                if (prefs.probeDump && (vdGlassFrames == 60 || vdGlassFrames == 300)) {  // v0.2.4.3：默认关
                                     val targets = ArrayList<java.io.File>()
                                     try {
                                         targets.add(java.io.File(
