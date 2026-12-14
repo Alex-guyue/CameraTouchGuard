@@ -196,6 +196,39 @@ half4 main(float2 p) {
             // v28.20：微图级联软件绘制——模糊底图（272px 级联输出）+ DST_IN 渐变透明剖面（GPU 合成放大）。
             // RenderEffect 三种层形态在本机均输出 alpha=0（v28.13-19 红块探针实证），层管线弃用。
             val blur = blurBmp
+            // v0.2.4.4：硬件帧 GPU 模糊路径（优先）——失败/无硬件画布自动回退旧链
+            val hf = hwFrame
+            val bs0 = blurShader
+            if (hf != null && !hf.isRecycled && bs0 != null && canvas.isHardwareAccelerated && hwScreenH > 0) {
+                try {
+                    val gwv = width.toFloat(); val ghv = height.toFloat()
+                    val sx = hf.width.toFloat() / gwv
+                    val sy = hf.height.toFloat() / hwScreenH.toFloat()
+                    val bshader = android.graphics.BitmapShader(hf, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    val mx = android.graphics.Matrix()
+                    mx.setScale(sx, sy)
+                    if (inverted) mx.postTranslate(0f, (hwScreenH - ghv) * sy)
+                    bshader.setLocalMatrix(mx)
+                    bs0.setInputBuffer("uContent", bshader)
+                    bs0.setFloatUniform("uSize", gwv, ghv)
+                    bs0.setFloatUniform("uInverted", if (inverted) 1f else 0f)
+                    bs0.setFloatUniform("uHold", alphaHold)
+                    bs0.setFloatUniform("uAlphaEnd", alphaEnd)
+                    bs0.setFloatUniform("uCornerR", cornerRadiusPx)
+                    bs0.setFloatUniform("uBlurR", blurAmount * 18f * dp)
+                    val p2 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    p2.shader = bs0
+                    canvas.drawRoundRect(0f, 0f, gwv, ghv, glassCurR, glassCurR, p2)
+                    if (!blurAgslLogged) {
+                        blurAgslLogged = true
+                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + (blurAmount * 18f * dp))
+                    }
+                    return
+                } catch (t: Throwable) {
+                    Log.e(TAG, "GPU 模糊绘制失败→回退旧链", t)
+                    hwFrame = null
+                }
+            }
             val b: Bitmap
             if (blur != null && blurBaseH > 0) {
                 // v28.25：srcRect 用 view 实测屏幕坐标映射（v28.20-24 假设窗口=整屏居中——
@@ -256,6 +289,61 @@ half4 main(float2 p) {
             }
         }
     }
+
+    // v0.2.4.4 路线一阶段2：硬件帧直喂（GPU 绘制期模糊，零 CPU 烘焙）
+    @Volatile private var hwFrame: Bitmap? = null
+    @Volatile private var hwScreenH = 0
+    fun setHardwareFrame(b: Bitmap, screenH: Int) {
+        hwFrame = b
+        hwScreenH = screenH
+        glassView.invalidate()
+    }
+    fun clearHardwareFrame() { hwFrame = null; glassView.invalidate() }
+
+    private val BLUR_AGSL = """
+uniform shader uContent;
+uniform float2 uSize;
+uniform float uInverted;
+uniform float uHold;
+uniform float uAlphaEnd;
+uniform float uBlurR;
+uniform float uCornerR;
+half4 main(float2 p) {
+    float w = max(uSize.x, 1.0);
+    float h = max(uSize.y, 1.0);
+    float k = p.y / h;
+    if (uInverted > 0.5) { k = 1.0 - k; }
+    float r = max(uBlurR, 0.5);
+    float2 px = float2(r, 0.0);
+    float2 py = float2(0.0, r);
+    half4 c = uContent.eval(p) * 0.2178;
+    c += (uContent.eval(p + px) + uContent.eval(p - px)) * 0.1937;
+    c += (uContent.eval(p + py) + uContent.eval(p - py)) * 0.1937;
+    c += (uContent.eval(p + px + py) + uContent.eval(p - px - py)) * 0.1341;
+    c += (uContent.eval(p + px - py) + uContent.eval(p - px + py)) * 0.1341;
+    c += (uContent.eval(p + px * 2.0) + uContent.eval(p - px * 2.0)) * 0.0631;
+    c += (uContent.eval(p + py * 2.0) + uContent.eval(p - py * 2.0)) * 0.0631;
+    float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
+    float rC = max(uCornerR, 1.0);
+    float d;
+    if (q2.y < h - rC) { d = -min(min(q2.x, w - 1.0 - q2.x), q2.y); }
+    else {
+        float2 cc = float2(q2.x < w * 0.5 ? rC : w - 1.0 - rC, h - rC);
+        d = length(q2 - cc) - rC;
+    }
+    float corner = 1.0 - smoothstep(-1.5, 1.5, d);
+    float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
+    return half4(c.rgb, c.a * alpha);
+}
+"""
+    private val blurShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+        try {
+            RuntimeShader(BLUR_AGSL.trimIndent()).also {
+                Log.i(TAG, "模糊 AGSL 编译成功（13-tap GPU 高斯）")
+            }
+        } catch (t: Throwable) { Log.e(TAG, "模糊 AGSL 编译失败→回退旧链", t); null }
+    } else null
+    private var blurAgslLogged = false
 
     // v28.20：微图级联模糊底图（服务端 bakeGlassBlur 产出，最新帧优先投递）
     private var blurBmp: Bitmap? = null
