@@ -181,6 +181,7 @@ half4 main(float2 p) {
         private var syncedW = -1
         private var syncedH = -1
         override fun onDraw(canvas: Canvas) {
+        if (libGlassActive) return  // v0.2.4.8：库玻璃接管内容
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
             // v28.27：尺寸守卫——视图实测尺寸≠几何权威(glassCurW/H)时布局未生效，禁止绘制
@@ -302,6 +303,22 @@ half4 main(float2 p) {
         glassView.invalidate()
     }
     fun clearHardwareFrame() { hwFrame = null; glassView.invalidate() }
+
+    // v0.2.4.8：LiquidGlassView 库接管（backdrop 全分辨率窗口捕获，绕开跨缓冲鬼影）
+    @Volatile var libGlassActive = false
+    var onGeometryChanged: (() -> Unit)? = null
+    fun libGlassSync(host: android.view.ViewGroup, lv: android.view.View): Boolean {
+        val root = IntArray(2); host.getLocationInWindow(root)
+        val gl = IntArray(2); glassView.getLocationInWindow(gl)
+        val lp = lv.layoutParams as? android.widget.FrameLayout.LayoutParams
+            ?: android.widget.FrameLayout.LayoutParams(glassView.width, glassView.height)
+        lp.width = glassView.width; lp.height = glassView.height
+        lp.leftMargin = gl[0] - root[0]; lp.topMargin = gl[1] - root[1]
+        lv.layoutParams = lp
+        runCatching { lv.javaClass.getMethod("setCornerRadius", Float::class.java).invoke(lv, glassCurR) }
+        runCatching { lv.javaClass.getMethod("setCornerRadius", Int::class.java).invoke(lv, glassCurR.toInt()) }
+        return true
+    }
 
     private val BLUR_AGSL = """
 uniform shader uContent;
@@ -537,6 +554,8 @@ half4 main(float2 p) {
     private var geo2Done = false
 
     private fun applyGeometry() {
+        // v0.2.4.8：几何变更通知（库玻璃同步）
+        post { onGeometryChanged?.invoke() }
         val p = progress
         // 容器与玻璃矩形随 progress 插值（与模拟器 render(progress) 完全一致）
         val gw = ((pillW + (screenW - pillW) * p).toInt()).coerceAtMost(screenW)

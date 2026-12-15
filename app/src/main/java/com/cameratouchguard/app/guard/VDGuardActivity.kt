@@ -26,7 +26,33 @@ class VDGuardActivity : Activity() {
     }
 
     lateinit var island: DynamicIslandView   // 旧字段（保留兼容，VD 模式不再使用）
-    lateinit var vdGlass: GlassPanelView             // VD 专用液态玻璃（原生模糊）
+    lateinit var vdGlass: GlassPanelView
+    // v0.2.4.8：库玻璃（QWEA0 LiquidGlassView——backdrop=窗口合成内容，全分辨率零降采样）
+    private var libGlass: com.example.liquidglass.LiquidGlassView? = null
+
+    private fun ensureLibGlass() {
+        if (libGlass != null) return
+        try {
+            val lv = com.example.liquidglass.LiquidGlassView(this)
+            try { lv.enableBackdropBlur = true } catch (_: Throwable) {}
+            try { lv.blurAmount = 0.6f } catch (_: Throwable) {}
+            try { lv.enableChromaticAberration = false } catch (_: Throwable) {}
+            libGlass = lv
+            rootLayout.addView(lv, 1, android.widget.FrameLayout.LayoutParams(0, 0))
+            vdGlass.libGlassActive = true
+            vdGlass.onGeometryChanged = { syncLibGlass() }
+            post { syncLibGlass() }
+            ErrorLog.log("VD", "LiquidGlassView 已挂载（backdrop 全分辨率 1/1）")
+        } catch (t: Throwable) {
+            ErrorLog.err("VD", "LiquidGlassView 挂载失败→沿用内置 AGSL 链", t)
+            libGlass = null
+        }
+    }
+
+    private fun syncLibGlass() {
+        val lv = libGlass ?: return
+        try { vdGlass.libGlassSync(rootLayout, lv) } catch (t: Throwable) { ErrorLog.err("VD", "库玻璃同步失败", t) }
+    }             // VD 专用液态玻璃（原生模糊）
         private set
     private lateinit var rootLayout: FrameLayout
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
