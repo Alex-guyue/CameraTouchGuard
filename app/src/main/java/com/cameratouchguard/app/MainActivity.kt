@@ -293,6 +293,18 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
     }
 
     private fun refreshUi() {
+        // v0.2.4.6：VD 按钮常驻根修——首次场景"应用先开、后去授权"：启动探测失败后无人重探，
+        // shizukuReady 永不为 true → 按钮全靠 channel 撑着 → 停服务(channel=NONE)即消失。
+        // 每次刷新时未就绪则异步复探（binder+权限双在即点亮，成功后永久常驻不再复探）。
+        if (!shizukuReady) {
+            Thread {
+                if (ShellRunner.probeShizuku()) {
+                    ShellRunner.channel = ShellRunner.Channel.SHIZUKU
+                    shizukuReady = true
+                    runOnUiThread { refreshUi() }
+                }
+            }.start()
+        }
         val running = GuardBus.serviceRunning
         tvStatus.text = when {
             !running -> getString(R.string.main_status_idle)
