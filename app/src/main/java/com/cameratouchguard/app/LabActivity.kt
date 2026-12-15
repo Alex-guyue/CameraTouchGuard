@@ -74,6 +74,11 @@ class LabActivity : AppCompatActivity() {
         }
 
         // 镜像红蓝互换手动覆盖：开=强制对调（写持久化，服务端下帧生效）；关=回到自动自检
+        // v0.2.4.7：调试探针落盘开关（自设置页迁入实验室）
+        val swProbe = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchProbeDump)
+        swProbe.isChecked = prefs.probeDump
+        swProbe.setOnCheckedChangeListener { _, checked -> prefs.probeDump = checked }
+
         val swSwap = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchVdSwap)
         val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
         swSwap.isChecked = sp.getBoolean("vd_swap_manual", false)

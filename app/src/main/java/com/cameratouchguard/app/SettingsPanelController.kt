@@ -75,11 +75,6 @@ class SettingsPanelController(private val activity: AppCompatActivity, root: Vie
             GuardService.applyInvert()
         }
 
-        // v0.2.4.3：调试探针落盘开关（默认关）
-        val switchProbeDump = root.findViewById<MaterialSwitch>(R.id.switchProbeDump)
-        switchProbeDump.isChecked = prefs.probeDump
-        switchProbeDump.setOnCheckedChangeListener { _, checked -> prefs.probeDump = checked }
-
         val switchSensor = root.findViewById<MaterialSwitch>(R.id.switchSensor)
         switchSensor.isChecked = prefs.sensorAssist
         switchSensor.setOnCheckedChangeListener { _, checked ->
