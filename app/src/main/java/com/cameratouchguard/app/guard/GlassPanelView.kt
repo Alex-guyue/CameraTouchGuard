@@ -215,13 +215,16 @@ half4 main(float2 p) {
                     bs0.setFloatUniform("uHold", alphaHold)
                     bs0.setFloatUniform("uAlphaEnd", alphaEnd)
                     bs0.setFloatUniform("uCornerR", cornerRadiusPx)
-                    bs0.setFloatUniform("uBlurR", blurRadiusPx)
+                    bs0.setFloatUniform("uBlurR", blurRadiusPx.coerceAtMost(26f))
                     val p2 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    val cm2 = android.graphics.ColorMatrix()
+                    cm2.setSaturation(1.2f)
+                    p2.colorFilter = android.graphics.ColorMatrixColorFilter(cm2)
                     p2.shader = bs0
                     canvas.drawRoundRect(0f, 0f, gwv, ghv, glassCurR, glassCurR, p2)
                     if (!blurAgslLogged) {
                         blurAgslLogged = true
-                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + (blurRadiusPx))
+                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + blurRadiusPx.coerceAtMost(26f))
                     }
                     return
                 } catch (t: Throwable) {
