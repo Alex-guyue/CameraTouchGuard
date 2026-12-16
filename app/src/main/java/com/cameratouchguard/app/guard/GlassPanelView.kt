@@ -182,6 +182,10 @@ half4 main(float2 p) {
         private var syncedH = -1
         override fun onDraw(canvas: Canvas) {
         if (libGlassActive) return  // v0.2.4.8：库玻璃接管内容
+        // v0.2.4.9：绘制耗时取证 + 面板期 30fps 降载（GPU 减压防采集饥饿）
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        drawTick++
+        if (drawTick % 2 == 1 && height > 600) { glassView.postInvalidateDelayed(16); return }
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
             // v28.27：尺寸守卫——视图实测尺寸≠几何权威(glassCurW/H)时布局未生效，禁止绘制
@@ -223,6 +227,8 @@ half4 main(float2 p) {
                     p2.colorFilter = android.graphics.ColorMatrixColorFilter(cm2)
                     p2.shader = bs0
                     canvas.drawRoundRect(0f, 0f, gwv, ghv, glassCurR, glassCurR, p2)
+                    val dt = android.os.SystemClock.elapsedRealtime() - t0
+                    if (dt > 16) Log.w(TAG, "玻璃 GPU 绘制耗时 " + dt + "ms（GPU 过载？）")
                     if (!blurAgslLogged) {
                         blurAgslLogged = true
                         Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + blurRadiusPx.coerceAtMost(26f))
@@ -364,6 +370,7 @@ half4 main(float2 p) {
         } catch (t: Throwable) { Log.e(TAG, "模糊 AGSL 编译失败→回退旧链", t); null }
     } else null
     private var blurAgslLogged = false
+    private var drawTick = 0L
 
     // v28.20：微图级联模糊底图（服务端 bakeGlassBlur 产出，最新帧优先投递）
     private var blurBmp: Bitmap? = null

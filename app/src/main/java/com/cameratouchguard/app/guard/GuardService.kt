@@ -165,6 +165,7 @@ class GuardService : Service() {
     private var vdUiIdx = 0
     @Volatile private var vdUiInFlight = false
     @Volatile private var vdHwPendingImg: Image? = null
+    private var vdLastFrameMs = 0L
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
@@ -1390,7 +1391,14 @@ class GuardService : Service() {
                 val hwBmp = if (hb != null) try { Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null } else null
                 if (hwBmp != null) {
                     if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) ErrorLog.log("VD", "GPU直采帧#" + vdFrameHb + " " + hwBmp.width + "x" + hwBmp.height + " cfg=" + hwBmp.config)
-                    val prev = vdHwPendingImg
+                    // v0.2.4.9 采集断流取证：帧间隔>100ms=管线饥饿（合成器复用脏缓冲=鬼影元凶嫌疑）
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        val gap = nowMs - vdLastFrameMs
+                        vdLastFrameMs = nowMs
+                        if (gap > 100 && vdLastFrameMs > 0) {
+                            Log.w(TAG_VD, "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
+                        }
+                        val prev = vdHwPendingImg
                     vdHwPendingImg = img
                     main.post {
                         // v28.8 已验证生命周期模式：上一帧 img 在本次绘制投递后关闭
