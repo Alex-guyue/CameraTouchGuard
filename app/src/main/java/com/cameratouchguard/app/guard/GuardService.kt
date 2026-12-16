@@ -1396,7 +1396,7 @@ class GuardService : Service() {
                         val gap = nowMs - vdLastFrameMs
                         vdLastFrameMs = nowMs
                         if (gap > 100 && vdLastFrameMs > 0) {
-                            Log.w(TAG_VD, "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
+                            android.util.Log.w("VD", "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
                         }
                         val prev = vdHwPendingImg
                     vdHwPendingImg = img
