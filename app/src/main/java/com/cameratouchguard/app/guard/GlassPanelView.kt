@@ -185,7 +185,8 @@ half4 main(float2 p) {
         // v0.2.4.9：绘制耗时取证 + 面板期 30fps 降载（GPU 减压防采集饥饿）
         val t0 = android.os.SystemClock.elapsedRealtime()
         drawTick++
-        if (drawTick % 2 == 1L && height > 600) { glassView.postInvalidateDelayed(16); return }
+        val gview = glassView
+        if (drawTick % 2 == 1L && gview.height > 600) { gview.postDelayed({ gview.invalidate() }, 16L); return }
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
             // v28.27：尺寸守卫——视图实测尺寸≠几何权威(glassCurW/H)时布局未生效，禁止绘制
