@@ -180,6 +180,7 @@ class GuardService : Service() {
         } catch (t: Throwable) { android.util.Log.w("VD", "探针MediaStore异常", t) }
     }
     private var vdLastFrameMs = 0L
+    private var vdProbeTick = 0
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
@@ -1412,19 +1413,20 @@ class GuardService : Service() {
                         if (gap > 100 && vdLastFrameMs > 0) {
                             android.util.Log.w("VD", "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
                         }
-                        // v0.2.4.10:GPU 路径探针(PixelCopy 拷贝硬件帧+MediaStore 存相册)
-                        if (prefs.probeDump && (vdFrameHb == 60 || vdFrameHb == 300)) {
-                            android.util.Log.i("VD", "探针触发 帧#" + vdFrameHb)
-                            try {
-                                val rd = vdReader
-                                if (rd != null) {
+                        // v0.2.4.14:探针自建计数(此前挂错计数器永不触发)+开关状态可见
+                        if (prefs.probeDump) {
+                            vdProbeTick++
+                            if (vdProbeTick % 60 == 0) android.util.Log.i("VD", "探针tick=" + vdProbeTick + " 开关=" + prefs.probeDump)
+                            if (vdProbeTick == 60 || vdProbeTick == 300) {
+                                android.util.Log.i("VD", "探针触发 帧#" + vdProbeTick)
+                                try {
                                     val outB = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
-                                    android.view.PixelCopy.request(rd.surface, outB, { r ->
-                                        if (r == android.view.PixelCopy.SUCCESS) saveProbeMedia(outB, vdFrameHb.toLong())
+                                    android.view.PixelCopy.request(vdReader!!.surface, outB, { r ->
+                                        if (r == android.view.PixelCopy.SUCCESS) saveProbeMedia(outB, vdProbeTick.toLong())
                                         else android.util.Log.w("VD", "PixelCopy探针失败 " + r)
                                     }, android.os.Handler(android.os.Looper.getMainLooper()))
-                                }
-                            } catch (t: Throwable) { android.util.Log.w("VD", "探针PixelCopy异常", t) }
+                                } catch (t: Throwable) { android.util.Log.w("VD", "探针PixelCopy异常", t) }
+                            }
                         }
                         val prev = vdHwPendingImg
                     vdHwPendingImg = img
@@ -1778,6 +1780,8 @@ class GuardService : Service() {
         vdGlassThread = null
         vdGlassHandler = null
         vdGlassFrames = 0
+        vdProbeTick = 0
+        vdLastFrameMs = android.os.SystemClock.elapsedRealtime()
         vdLoggedFrames = false
         vdStrideLogged = false
         // v28.22 修复"第二次进入虚拟屏模糊丢失"：排队的烘焙 post 被 removeCallbacks 丢弃后
