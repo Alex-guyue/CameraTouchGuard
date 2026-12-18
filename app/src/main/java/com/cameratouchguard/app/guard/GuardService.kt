@@ -1883,6 +1883,7 @@ class GuardService : Service() {
     private val vdWatchHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var vdAppEverOnVd = false
     private var vdExitReported = false
+    private var vdRelaunchCount = 0
 
     private fun startVdAppWatch() {
         vdAppEverOnVd = false
@@ -1910,13 +1911,40 @@ class GuardService : Service() {
                                 "（若此刻并无『拆解虚拟屏开始』日志，说明不是 guard 主动搬回，而是应用自行离开）\n\n" +
                                 "---- 该屏 dumpsys 节选 ----\n" + sec.take(1200) +
                                 "\n\n---- 应用日志 ----\n" + ErrorLog.dump()
-                            main.post { ErrorDebugActivity.show(dbg) }
+                            // v0.2.4.12：Flyme 相机在虚拟屏失焦时自我退出→自动重拉兜底（≤2 次，5s 观察窗）
+                            if (vdRelaunchCount < 2) {
+                                vdRelaunchCount++
+                                val pkg = vdAppPkg
+                                android.util.Log.i("GlassPanel", "VD应用退出→自动重拉(第" + vdRelaunchCount + "次)")
+                                Thread {
+                                    try {
+                                        val out = ShellRunner.exec("cmd package resolve-activity --brief " + pkg) ?: ""
+                                        val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+                                        if (comp.contains("/")) {
+                                            val out2 = ShellRunner.exec("am start --display " + vdDisplayId + " -n " + comp)
+                                            android.util.Log.i("GlassPanel", "自动重拉 " + (if (out2.contains("Error")) "失败：" + out2.take(120) else "OK"))
+                                        }
+                                    } catch (_: Throwable) {}
+                                }.start()
+                                vdWatchHandler.postDelayed({
+                                    Thread {
+                                        try {
+                                            val dump2 = ShellRunner.exec("dumpsys activity activities") ?: ""
+                                            val sec2 = Regex("Display #" + vdDisplayId + " .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL).find(dump2)?.value ?: ""
+                                            if (sec2.contains("TaskRecord") || sec2.contains("ActivityRecord")) {
+                                                vdExitReported = false; vdAppEverOnVd = true
+                                            } else main.post { ErrorDebugActivity.show(dbg) }
+                                        } catch (_: Throwable) {}
+                                    }.start()
+                                }, 5000)
+                            } else main.post { ErrorDebugActivity.show(dbg) }
                         }
                     } catch (_: Throwable) {}
                 }.start()
                 vdWatchHandler.postDelayed(this, 3000)
             }
         }
+        vdRelaunchCount = 0
         vdWatchHandler.postDelayed(r, 3000)
         android.util.Log.i("GlassPanel", "VD应用监测启动 displayId=" + vdDisplayId)
     }
