@@ -71,6 +71,10 @@ class Prefs(context: Context) {
     var probeDump: Boolean
         get() = sp.getBoolean("debug_probe_dump", false)
         set(v) = sp.edit().putBoolean("debug_probe_dump", v).apply()
+    // v0.2.4.10:玻璃管线 A/B（开=开源库 LiquidGlassView，关=内置 AGSL）
+    var libGlassOn: Boolean
+        get() = sp.getBoolean("glass_lib_on", true)
+        set(v) = sp.edit().putBoolean("glass_lib_on", v).apply()
 
     var lastTombstone: String
         get() = sp.getString("forensics_last_tombstone", "") ?: ""

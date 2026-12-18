@@ -165,6 +165,20 @@ class GuardService : Service() {
     private var vdUiIdx = 0
     @Volatile private var vdUiInFlight = false
     @Volatile private var vdHwPendingImg: Image? = null
+
+    private fun saveProbeMedia(bmp: Bitmap, n: Long) {
+        try {
+            val cv = android.content.ContentValues()
+            cv.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "vd_probe_" + n + ".png")
+            cv.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+            cv.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/CTG")
+            val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+            if (uri != null) {
+                contentResolver.openOutputStream(uri)!!.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                android.util.Log.i("VD", "探针已存相册 Pictures/CTG: " + uri)
+            } else android.util.Log.w("VD", "探针MediaStore插入失败")
+        } catch (t: Throwable) { android.util.Log.w("VD", "探针MediaStore异常", t) }
+    }
     private var vdLastFrameMs = 0L
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
@@ -1397,6 +1411,19 @@ class GuardService : Service() {
                         vdLastFrameMs = nowMs
                         if (gap > 100 && vdLastFrameMs > 0) {
                             android.util.Log.w("VD", "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
+                        }
+                        // v0.2.4.10:GPU 路径探针(PixelCopy 拷贝硬件帧+MediaStore 存相册)
+                        if (prefs.probeDump && (vdGlassFrames == 60L || vdGlassFrames == 300L)) {
+                            try {
+                                val rd = vdReader
+                                if (rd != null) {
+                                    val outB = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
+                                    android.graphics.PixelCopy.request(rd.surface, outB, { r ->
+                                        if (r == android.graphics.PixelCopy.SUCCESS) saveProbeMedia(outB, vdGlassFrames)
+                                        else android.util.Log.w("VD", "PixelCopy探针失败 " + r)
+                                    }, android.os.Handler(android.os.Looper.getMainLooper()))
+                                }
+                            } catch (t: Throwable) { android.util.Log.w("VD", "探针PixelCopy异常", t) }
                         }
                         val prev = vdHwPendingImg
                     vdHwPendingImg = img

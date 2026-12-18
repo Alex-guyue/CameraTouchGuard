@@ -34,10 +34,11 @@ class VDGuardActivity : Activity() {
 
     private fun ensureLibGlass() {
         if (libGlass != null) return
+        if (!com.cameratouchguard.app.Prefs(this).libGlassOn) return  // v0.2.4.10 A/B 开关
         try {
             val lv = com.example.liquidglass.LiquidGlassView(this)
             try { lv.enableBackdropBlur = true } catch (_: Throwable) {}
-            try { lv.blurAmount = 0.6f } catch (_: Throwable) {}
+            try { lv.blurAmount = 0.0625f } catch (_: Throwable) {}  // v0.2.4.10:库demo值(此前0.6=10倍超界=拖尾+闪烁)
             try { lv.enableChromaticAberration = false } catch (_: Throwable) {}
             libGlass = lv
             rootLayout.addView(lv, 1, android.widget.FrameLayout.LayoutParams(0, 0))
