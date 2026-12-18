@@ -1418,8 +1418,8 @@ class GuardService : Service() {
                                 val rd = vdReader
                                 if (rd != null) {
                                     val outB = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
-                                    android.graphics.PixelCopy.request(rd.surface, outB, { r ->
-                                        if (r == android.graphics.PixelCopy.SUCCESS) saveProbeMedia(outB, vdGlassFrames.toLong())
+                                    android.view.PixelCopy.request(rd.surface, outB, { r ->
+                                        if (r == android.view.PixelCopy.SUCCESS) saveProbeMedia(outB, vdGlassFrames.toLong())
                                         else android.util.Log.w("VD", "PixelCopy探针失败 " + r)
                                     }, android.os.Handler(android.os.Looper.getMainLooper()))
                                 }
