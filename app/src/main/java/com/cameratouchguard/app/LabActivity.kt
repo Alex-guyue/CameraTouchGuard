@@ -79,6 +79,11 @@ class LabActivity : AppCompatActivity() {
         swProbe.isChecked = prefs.probeDump
         swProbe.setOnCheckedChangeListener { _, checked -> prefs.probeDump = checked }
 
+        // v0.2.4.10:玻璃管线 A/B（开=库，关=内置 AGSL）
+        val swGlass = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchGlassLib)
+        swGlass.isChecked = prefs.libGlassOn
+        swGlass.setOnCheckedChangeListener { _, checked -> prefs.libGlassOn = checked }
+
         val swSwap = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchVdSwap)
         val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
         swSwap.isChecked = sp.getBoolean("vd_swap_manual", false)
