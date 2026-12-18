@@ -1413,13 +1413,14 @@ class GuardService : Service() {
                             android.util.Log.w("VD", "采集断流 " + gap + "ms（缓冲饥饿/合成器停摆？）")
                         }
                         // v0.2.4.10:GPU 路径探针(PixelCopy 拷贝硬件帧+MediaStore 存相册)
-                        if (prefs.probeDump && (vdGlassFrames == 60 || vdGlassFrames == 300)) {
+                        if (prefs.probeDump && (vdFrameHb == 60 || vdFrameHb == 300)) {
+                            android.util.Log.i("VD", "探针触发 帧#" + vdFrameHb)
                             try {
                                 val rd = vdReader
                                 if (rd != null) {
                                     val outB = Bitmap.createBitmap(img.width, img.height, Bitmap.Config.ARGB_8888)
                                     android.view.PixelCopy.request(rd.surface, outB, { r ->
-                                        if (r == android.view.PixelCopy.SUCCESS) saveProbeMedia(outB, vdGlassFrames.toLong())
+                                        if (r == android.view.PixelCopy.SUCCESS) saveProbeMedia(outB, vdFrameHb.toLong())
                                         else android.util.Log.w("VD", "PixelCopy探针失败 " + r)
                                     }, android.os.Handler(android.os.Looper.getMainLooper()))
                                 }
