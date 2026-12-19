@@ -201,10 +201,10 @@ half4 main(float2 p) {
             // v28.20：微图级联软件绘制——模糊底图（272px 级联输出）+ DST_IN 渐变透明剖面（GPU 合成放大）。
             // RenderEffect 三种层形态在本机均输出 alpha=0（v28.13-19 红块探针实证），层管线弃用。
             val blur = blurBmp
-            // v0.2.4.4：硬件帧 GPU 模糊路径（优先）——失败/无硬件画布自动回退旧链
+            // v0.2.4.18:烘焙底图(平滑磨砂,图一认可形态)优先;GPU 13-tap 链仅作烘焙缺失兜底(全分辨率 tap 有离散拷贝,仿真台实锤)
             val hf = hwFrame
             val bs0 = blurShader
-            if (hf != null && !hf.isRecycled && bs0 != null && canvas.isHardwareAccelerated && hwScreenH > 0) {
+            if (false && hf != null && !hf.isRecycled && bs0 != null && canvas.isHardwareAccelerated && hwScreenH > 0) {
                 try {
                     val gwv = width.toFloat(); val ghv = height.toFloat()
                     // v0.2.4.17:先 GPU blit 降采样 1/4(硬件位图→硬件位图,纯 GPU),再在小图上 13-tap

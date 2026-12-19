@@ -1406,7 +1406,8 @@ class GuardService : Service() {
                 // ===== v0.2.4.1 GPU 直采分支（路线一）：HARDWARE 零拷贝，永不读 planes（双访问互斥）=====
                 val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
                 val hwBmp = if (hb != null) try { Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null } else null
-                if (hwBmp != null && !prefs.vdSoftDecode) {  // v0.2.4.16:默认软解二分,GPU直采链降为实验
+                // v0.2.4.18:GPU wrap 喂镜像(75fps);每3帧抽1帧落 planes 软解→烘焙→喂玻璃(图一认可的平滑磨砂=此链输出,玻璃不再碰 wrap 缓冲=鬼影根除)
+                if (hwBmp != null && !prefs.vdSoftDecode && vdFrameHb % 3 != 0) {
                     if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) ErrorLog.log("VD", "GPU直采帧#" + vdFrameHb + " " + hwBmp.width + "x" + hwBmp.height + " cfg=" + hwBmp.config)
                     // v0.2.4.9 采集断流取证：帧间隔>100ms=管线饥饿（合成器复用脏缓冲=鬼影元凶嫌疑）
                         val nowMs = android.os.SystemClock.elapsedRealtime()
