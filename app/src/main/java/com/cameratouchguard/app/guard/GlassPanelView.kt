@@ -212,7 +212,7 @@ half4 main(float2 p) {
                     val dh = (hf.height / 4).coerceAtLeast(64)
                     var ds = dsBmp
                     if (ds == null || ds.width != dw || ds.height != dh || ds.isRecycled) {
-                        ds = try { Bitmap.createBitmap(dw, dh, Bitmap.Config.HARDWARE) } catch (_: Throwable) { Bitmap.createBitmap(dw, dh) }
+                        ds = try { Bitmap.createBitmap(dw, dh, Bitmap.Config.HARDWARE) } catch (_: Throwable) { Bitmap.createBitmap(dw, dh, Bitmap.Config.ARGB_8888) }
                         dsBmp = ds
                     }
                     val dc = Canvas()
