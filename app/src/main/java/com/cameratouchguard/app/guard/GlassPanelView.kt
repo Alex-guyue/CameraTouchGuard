@@ -216,7 +216,7 @@ half4 main(float2 p) {
                         dsBmp = ds
                     }
                     val dc = Canvas()
-                    if (!dc.setBitmap(ds)) throw IllegalStateException('ds canvas')
+                    try { dc.setBitmap(ds) } catch (_: Throwable) { }  // setBitmap 返回 void(API<29 形态),不可取非
                     dc.drawBitmap(hf, null, android.graphics.Rect(0, 0, dw, dh), dsPaint)
                     val bshader = android.graphics.BitmapShader(ds, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                     val mx = android.graphics.Matrix()
