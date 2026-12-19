@@ -165,6 +165,8 @@ class GuardService : Service() {
     private var vdUiIdx = 0
     @Volatile private var vdUiInFlight = false
     @Volatile private var vdHwPendingImg: Image? = null
+    @Volatile private var vdHwInflight: Image? = null
+    @Volatile private var vdHwClosing: Image? = null
 
     private fun saveProbeMedia(bmp: Bitmap, n: Long) {
         try {
@@ -1428,14 +1430,17 @@ class GuardService : Service() {
                                 } catch (t: Throwable) { android.util.Log.w("VD", "探针PixelCopy异常", t) }
                             }
                         }
-                        val prev = vdHwPendingImg
-                    vdHwPendingImg = img
-                    main.post {
-                        // v28.8 已验证生命周期模式：上一帧 img 在本次绘制投递后关闭
-                        try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setHardwareFrame(hwBmp, screenHPx) } catch (_: Throwable) {}
-                        try { prev?.close() } catch (_: Throwable) {}
-                    }
+                        // v0.2.4.15:两帧延迟还缓冲——旧版绘制投递后立即 close,RenderThread 异步采样可能尚未完成,
+                        // 缓冲被合成器复用改写→采样跨帧内容=鬼影拖尾/采样半写态=帧停卡死(探针实锤采集帧干净,病在此)
+                        val twoAgo = vdHwClosing
+                        vdHwClosing = vdHwInflight
+                        vdHwInflight = vdHwPendingImg
+                        vdHwPendingImg = img
+                        try { twoAgo?.close() } catch (_: Throwable) {}
+                        main.post {
+                            try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
+                            try { VDGuardActivity.instance?.vdGlass?.setHardwareFrame(hwBmp, screenHPx) } catch (_: Throwable) {}
+                        }
                     return@setOnImageAvailableListener
                 }
                 var hwPath = false
