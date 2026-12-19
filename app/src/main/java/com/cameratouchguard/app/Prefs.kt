@@ -77,7 +77,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putBoolean("glass_lib_on", v).apply()
     // v0.2.4.16:采集解码管线二分（开=CPU planes 软解+烘焙链 v24-v28 久经验证；关=GPU 直采 wrap 链 v0.2.4.4 起引入鬼影）
     var vdSoftDecode: Boolean
-        get() = sp.getBoolean("vd_soft_decode", true)
+        get() = sp.getBoolean("vd_soft_decode", false)
         set(v) = sp.edit().putBoolean("vd_soft_decode", v).apply()
 
     var lastTombstone: String

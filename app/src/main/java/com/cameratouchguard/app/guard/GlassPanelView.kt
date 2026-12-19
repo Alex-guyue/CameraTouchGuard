@@ -207,12 +207,21 @@ half4 main(float2 p) {
             if (hf != null && !hf.isRecycled && bs0 != null && canvas.isHardwareAccelerated && hwScreenH > 0) {
                 try {
                     val gwv = width.toFloat(); val ghv = height.toFloat()
-                    val sx = hf.width.toFloat() / gwv
-                    val sy = hf.height.toFloat() / hwScreenH.toFloat()
-                    val bshader = android.graphics.BitmapShader(hf, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    // v0.2.4.17:先 GPU blit 降采样 1/4(硬件位图→硬件位图,纯 GPU),再在小图上 13-tap
+                    val dw = (hf.width / 4).coerceAtLeast(64)
+                    val dh = (hf.height / 4).coerceAtLeast(64)
+                    var ds = dsBmp
+                    if (ds == null || ds.width != dw || ds.height != dh || ds.isRecycled) {
+                        ds = try { Bitmap.createBitmap(dw, dh, Bitmap.Config.HARDWARE) } catch (_: Throwable) { Bitmap.createBitmap(dw, dh) }
+                        dsBmp = ds
+                    }
+                    val dc = Canvas(ds)
+                    dc.drawBitmap(hf, null, android.graphics.Rect(0, 0, dw, dh), dsPaint)
+                    val bshader = android.graphics.BitmapShader(ds, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                     val mx = android.graphics.Matrix()
-                    mx.setScale(sx, sy)
-                    if (inverted) mx.postTranslate(0f, (hwScreenH - ghv) * sy)
+                    // 视图坐标→小图坐标:水平 0.25;垂直:视图 1174 行对应帧 2340 行→小图 585 行=0.25
+                    mx.setScale(dw.toFloat() / hf.width.toFloat(), (dh.toFloat() / hf.height.toFloat()) * (hf.height.toFloat() / hwScreenH.toFloat()))
+                    if (inverted) mx.postTranslate(0f, (hwScreenH / 4f - dh) + (dh - ghv * dh / hf.width.toFloat()) * 0f)
                     bshader.setLocalMatrix(mx)
                     bs0.setInputBuffer("uContent", bshader)
                     bs0.setFloatUniform("uSize", gwv, ghv)
@@ -370,6 +379,9 @@ half4 main(float2 p) {
         } catch (t: Throwable) { Log.e(TAG, "模糊 AGSL 编译失败→回退旧链", t); null }
     } else null
     private var blurAgslLogged = false
+    // v0.2.4.17:GPU 链 1/4 降采样工作图（13-tap 在小图坐标系采样,等效 tap 间距 1.6px→平滑无离散拷贝;全 GPU 零 CPU 参与）
+    private var dsBmp: Bitmap? = null
+    private var dsPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var drawTick = 0L
 
     // v28.20：微图级联模糊底图（服务端 bakeGlassBlur 产出，最新帧优先投递）
