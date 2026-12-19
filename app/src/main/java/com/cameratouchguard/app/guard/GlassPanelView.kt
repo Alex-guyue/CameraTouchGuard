@@ -69,6 +69,8 @@ float sdPanel(float2 p, float w, float h) {
 half4 main(float2 p) {
     float w = max(uSize.x, 1.0);
     float h = max(uSize.y, 1.0);
+    float k = p.y / h;
+    if (uInv > 0.5) { k = 1.0 - k; }
     float d = sdPanel(p, w, h);
     float dist_in = max(-d, 0.0);
     float e = 1.0;
@@ -91,7 +93,10 @@ half4 main(float2 p) {
               + exp(-pow(dist_in - 6.0, 2.0) / 40.0) * 0.28;
     glass = mix(glass, half3(1.0), rim);
     float corner = 1.0 - smoothstep(-1.5, 1.5, d);
-    return half4(glass, corner);
+    // 尾部同步遮罩：k>0.90 处模糊半径已<3px、内容≈背景，淡出不可见；
+    // 仅消除烘焙延迟导致的锐利尾部鬼影，渐变仍由模糊场承担（非透明度渐变方案）
+    float tail = 1.0 - smoothstep(0.90, 1.0, k);
+    return half4(glass, corner * tail);
 }
 """
     }
@@ -165,9 +170,8 @@ half4 main(float2 p) {
 
         override fun onDraw(canvas: Canvas) {
             val t0 = SystemClock.elapsedRealtime()
-            drawTick++
-            // 面板期 30fps 降载（GPU 减压防采集饥饿，v0.2.4.9 实证有效）
-            if (drawTick % 2 == 1L && height > 600) { postDelayed({ invalidate() }, 16L); return }
+            // v29 修复组件闪屏：跳帧节流在"什么都不画"的帧会露出底层锐利镜像，
+            // 与玻璃帧交替=组件闪烁；v29 着色器开销低(~12次SDF+5次采样)，每帧全绘
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
             if (gw != glassCurW || gh != glassCurH) { post { requestLayout() }; return }
