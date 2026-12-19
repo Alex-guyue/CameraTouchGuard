@@ -10,7 +10,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
-import com.cameratouchguard.app.overlay.DynamicIslandView
 
 /**
  * 虚拟屏守护宿主（全屏透传 Activity，替代悬浮窗方案）：
@@ -25,37 +24,8 @@ class VDGuardActivity : Activity() {
         @Volatile var instance: VDGuardActivity? = null
     }
 
-    lateinit var island: DynamicIslandView   // 旧字段（保留兼容，VD 模式不再使用）
     lateinit var vdGlass: GlassPanelView
-        // VD 专用液态玻璃（原生模糊）
         private set
-    // v0.2.4.8：库玻璃（QWEA0 LiquidGlassView——backdrop=窗口合成内容，全分辨率零降采样）
-    private var libGlass: com.example.liquidglass.LiquidGlassView? = null
-
-    private fun ensureLibGlass() {
-        if (libGlass != null) return
-        if (!com.cameratouchguard.app.Prefs(this).libGlassOn) return  // v0.2.4.10 A/B 开关
-        try {
-            val lv = com.example.liquidglass.LiquidGlassView(this)
-            try { lv.enableBackdropBlur = true } catch (_: Throwable) {}
-            try { lv.blurAmount = 0.0625f } catch (_: Throwable) {}  // v0.2.4.10:库demo值(此前0.6=10倍超界=拖尾+闪烁)
-            try { lv.enableChromaticAberration = false } catch (_: Throwable) {}
-            libGlass = lv
-            rootLayout.addView(lv, 1, android.widget.FrameLayout.LayoutParams(0, 0))
-            vdGlass.libGlassActive = true
-            vdGlass.onGeometryChanged = { syncLibGlass() }
-            lv.post { syncLibGlass() }
-            ErrorLog.log("VD", "LiquidGlassView 已挂载（backdrop 全分辨率 1/1）")
-        } catch (t: Throwable) {
-            ErrorLog.err("VD", "LiquidGlassView 挂载失败→沿用内置 AGSL 链", t)
-            libGlass = null
-        }
-    }
-
-    private fun syncLibGlass() {
-        val lv = libGlass ?: return
-        try { vdGlass.libGlassSync(rootLayout, lv) } catch (t: Throwable) { ErrorLog.err("VD", "库玻璃同步失败", t) }
-    }
     private lateinit var rootLayout: FrameLayout
     private lateinit var mirror: android.widget.ImageView  // 普通视图：彻底规避 Flyme 上 SurfaceView 压住窗口内容的 z 序问题
     private var halfHpx = 0
@@ -85,15 +55,7 @@ class VDGuardActivity : Activity() {
         }
         root.addView(mirror, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        island = DynamicIslandView(this)
-        island.elevation = 16 * resources.displayMetrics.density  // 双保险：控件永远在镜像之上
-        island.setBlurAmount(GuardService.instance?.currentBlurAmount() ?: 0.72f)
-        island.setBottomAnchored(GuardService.instance?.isInverted() ?: false)
-        island.setBodyAlphaScale(0.55f)
-        island.setRoundOutline((28 * resources.displayMetrics.density).toInt())
-        root.addView(island, FrameLayout.LayoutParams(0, 0))
-
-        // ===== VD 专用玻璃面板 v28（AGSL 逐行高斯+色散+圆角蒙版，与悬浮窗系统完全分离的第二套实现）=====
+        // ===== VD 玻璃面板 v29（CPU 渐进模糊场 + AGSL 斯涅尔色散，视觉定稿 2026-12-19）=====
         vdGlass = GlassPanelView(this).also {
             it.visibility = View.GONE
             it.elevation = 8 * resources.displayMetrics.density

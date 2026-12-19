@@ -9,9 +9,7 @@ import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -32,70 +30,68 @@ interface PullTarget {
 }
 
 /**
- * 玻璃面板控件 v28（虚拟屏展开面板全新重构，替代旧 VdGlassView 全部代码）。
+ * 玻璃面板控件 v29（2026-12-19 视觉定稿移植，虚拟屏专用）。
  *
- * 结构：容器（轮廓裁切兜底）+ glassView（画实时帧 + AGSL 着色器）+ overlayView（描边/噪点/文字）。
- * 着色器 = 逐行半径高斯（全分辨率采样）+ 透明剖面 + 边缘折射提亮 + RGB 色散 + 圆角蒙版（圆角外忽略）。
- * 无黑幕布、无 CPU 逐行绘制——全部 GPU 单遍完成，60~120fps。
- * 可调参数（实时生效，uniform 直通）：blurRadiusDp / blurSolid / blurEnd / alphaHold / alphaEnd /
- * edgeBandPx / edgeShiftPx / cornerRadiusDp。
- * 专用日志：adb logcat -s GlassPanel（编译结果/几何/模式/帧率/逐帧耗时）。
+ * 单一管线，无废稿路径：
+ *   CPU 渐进模糊底图(GuardService.bakeGlassBlur, GlassCore 渐进模糊场 r 26→0 线性)
+ *   → GPU 单遍 AGSL v2：斯涅尔折射色散(IOR 0.85/1.0/1.15, 沿法线向内采样=同心构造成立)
+ *     + 亮度补偿(×1.08+0.024, 修色散区发暗) + TIR 白亮边 + 双半径圆角 SDF 蒙版
+ *   → alpha 恒 1（渐隐=模糊度本身，禁透明度 hack）。
+ *
+ * 可调 uniform：edgeBandPx(30) / lensDepthPx(140) / cornerRadiusPx / screenCornerPx(实测注入)。
+ * 专用日志：adb logcat -s GlassPanel。
  */
 class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
 
     companion object {
-        /** 专用 adb 日志：logcat -s GlassPanel */
         private const val TAG = "GlassPanel"
-        private const val SHOW_LOG = true
 
-        // AGSL：与模拟器 scripts/GlassPreview.java 同一算法
+        // AGSL v2：与 scripts/glass_liquid_lens_v2.agsl 同一物理模型（向内采样版）
         private const val SHADER_AGSL = """
 uniform shader uContent;
 uniform float2 uSize;
-uniform float uInverted;
-uniform float uHold;
-uniform float uAlphaEnd;
-uniform float uEdgeBand;
-uniform float uEdgeShift;
+uniform float uInv;
+uniform float uScreenR;
 uniform float uCornerR;
+uniform float uBand;
+uniform float uDepth;
+
+float sdPanel(float2 p, float w, float h) {
+    float2 q = uInv > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
+    float2 hp = float2(w, h) * 0.5;
+    float2 uv = q - hp;
+    float rr = mix(uCornerR, uScreenR, (q.y + 1.0) / h);
+    float2 cr = float2(rr);
+    float2 dv = abs(uv) - (hp - cr);
+    return length(max(dv, float2(0.0))) + min(max(dv.x, dv.y), 0.0) - rr;
+}
 
 half4 main(float2 p) {
     float w = max(uSize.x, 1.0);
     float h = max(uSize.y, 1.0);
-    float k = p.y / h;
-    if (uInverted > 0.5) { k = 1.0 - k; }
-    // 1) 内容采样（模糊已由 CPU 烘焙进底图；恒执行无循环无分支采样——本机验证形态）
-    half4 c = uContent.eval(p);
-    // 2) 边缘衍射带：折射提亮 + RGB 色散（权重混合，eval 不进分支）
-    float band = max(uEdgeBand, 1.0);
-    float dx = min(p.x, w - 1.0 - p.x) / band;
-    float dyF = (uInverted > 0.5 ? p.y : h - 1.0 - p.y) / band;
-    float s = 1.0 - smoothstep(0.0, 1.0, min(dx, dyF));
-    float2 dir = float2(0.0);
-    if (dyF < dx) { dir.y = uInverted > 0.5 ? -1.0 : 1.0; }
-    else { dir.x = p.x < w * 0.5 ? -1.0 : 1.0; }
-    float pull = s * 12.0;
-    float sh = s * uEdgeShift;
-    float2 qr = clamp(p + dir * (pull + sh), float2(0.0), uSize);
-    float2 qg = clamp(p + dir * pull, float2(0.0), uSize);
-    float2 qb = clamp(p + dir * (pull - sh), float2(0.0), uSize);
-    half3 col = half3(uContent.eval(qr).r, uContent.eval(qg).g, uContent.eval(qb).b);
-    col += half3(0.10 * s);
-    c = half4(mix(c.rgb, col, s), c.a);
-    // 3) 圆角蒙版（圆角外忽略；近端角直角、远端角 uCornerR）
-    float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
-    float rC = max(uCornerR, 1.0);
-    float d;
-    if (q2.y < h - rC) {
-        d = -min(min(q2.x, w - 1.0 - q2.x), q2.y);
-    } else {
-        float2 cc = float2(q2.x < w * 0.5 ? rC : w - 1.0 - rC, h - rC);
-        d = length(q2 - cc) - rC;
-    }
+    float d = sdPanel(p, w, h);
+    float dist_in = max(-d, 0.0);
+    float e = 1.0;
+    float2 g = float2(
+        sdPanel(p + float2(e, 0.0), w, h) - sdPanel(p - float2(e, 0.0), w, h),
+        sdPanel(p + float2(0.0, e), w, h) - sdPanel(p - float2(0.0, e), w, h));
+    float2 n = normalize(g + float2(1e-6));
+    float t = clamp(1.0 - dist_in / max(uBand, 1.0), 0.0, 1.0);
+    float thick = pow(t * t * (3.0 - 2.0 * t), 1.5);
+    float2 base = n * (thick * uDepth * 0.35);
+    float2 pr = clamp(p - base * 0.85, float2(0.0), uSize);
+    float2 pg = clamp(p - base,        float2(0.0), uSize);
+    float2 pb = clamp(p - base * 1.15, float2(0.0), uSize);
+    half3 col = half3(uContent.eval(pr).r, uContent.eval(pg).g, uContent.eval(pb).b);
+    col = col * 1.08 + 0.024;
+    half3 bg = uContent.eval(p).rgb;
+    float edgeIn = clamp(dist_in / max(uBand, 1.0), 0.0, 1.0);
+    half3 glass = mix(col, bg, edgeIn);
+    float rim = exp(-pow(dist_in - 1.5, 2.0) / 4.0) * 0.55
+              + exp(-pow(dist_in - 6.0, 2.0) / 40.0) * 0.28;
+    glass = mix(glass, half3(1.0), rim);
     float corner = 1.0 - smoothstep(-1.5, 1.5, d);
-    // 4) 透明剖面（下部清晰区由镜像透过 alpha 渐变提供）
-    float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
-    return half4(c.rgb, c.a * alpha);
+    return half4(glass, corner);
 }
 """
     }
@@ -104,26 +100,20 @@ half4 main(float2 p) {
     private val screenW = context.resources.displayMetrics.widthPixels
     private val screenH = context.resources.displayMetrics.heightPixels
 
-    // ---- 可调参数（实时生效，uniform 直通；默认=模拟器定版值） ----
-    var blurRadiusPx = 34f * dp
-    var edgeBandPx = GlassCore.EDGE_BAND
-    var edgeShiftPx = GlassCore.EDGE_SHIFT
+    // ---- 可调参数（定稿默认，uniform 直通） ----
+    var edgeBandPx = 30f
+    var lensDepthPx = 140f
     var cornerRadiusPx = 34f * dp
 
-    /** v28.26：手机物理屏幕圆角（px）。三级来源：系统 RoundedCorner insets > dumpsys display(shell) > 7mm 物理估算。
-     *  魅族21=6.55" 直屏 393ppi（7mm≈108px）；拿到真实值后以 setScreenCornerPx 注入。 */
+    /** 手机物理屏幕圆角（px）。默认 7mm 估算；setScreenCornerPx 注入实测值（insets/dumpsys） */
     var screenCornerPx = 7.0f / 25.4f * context.resources.displayMetrics.xdpi
         private set
     fun setScreenCornerPx(px: Float) {
         if (px <= 0) return
         screenCornerPx = px
-        Log.i(TAG, "屏幕圆角注入=" + px + "px")
-        applyGeometry()
+        Log.i(TAG, "屏幕圆角注入=${px}px")
+        glassView.invalidate()
     }
-
-    // ---- 剖面（实时值，随动画 progress 插值；模糊本身由 CPU 烘焙底图提供） ----
-    private var alphaHold = GlassCore.ALPHA_HOLD
-    private var alphaEnd = GlassCore.ALPHA_END
 
     // ---- 状态 ----
     var mode = 0; private set            // 0 隐藏 / 1 胶囊 / 2 面板
@@ -133,259 +123,8 @@ half4 main(float2 p) {
     private var halfH = 0
     private var inverted = false
     private var animator: ValueAnimator? = null
-    private var uniformsDirty = true
 
-    // ---- 实时帧 ----
-    private var frame: Bitmap? = null
-    private var frameCount = 0
-    private var fpsLast = 0L
-
-    private val shader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
-        try {
-            val s = RuntimeShader(SHADER_AGSL.trimIndent())
-            Log.i(TAG, "AGSL 着色器编译成功（逐行高斯+色散+圆角蒙版）")
-            s
-        } catch (t: Throwable) {
-            Log.e(TAG, "AGSL 编译失败→回退无模糊直显", t)
-            null
-        }
-    } else {
-        Log.w(TAG, "API<33 无 AGSL，回退无模糊直显")
-        null
-    }
-
-    private val glassView = object : View(context) {
-        private val paint = Paint(Paint.FILTER_BITMAP_FLAG).also {
-            // v28.23：iOS 液态玻璃质感——玻璃内容轻微提饱和（+20%），GPU ColorMatrix
-            val cm = android.graphics.ColorMatrix()
-            cm.setSaturation(1.2f)
-            it.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
-        }
-        private val profilePaint = Paint().also {
-            it.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
-        }
-        // v28.30：透镜衍射双色环画笔（ADD 叠加，贴轮廓描边）
-        private val rimOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = 1.5f * dp
-            color = 0x5CFF8A5A
-            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
-        }
-        private val rimInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = 1.5f * dp
-            color = 0x5C58B8FF
-            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
-        }
-        private val locBuf = IntArray(2)
-        private val src = Rect()
-        private val dst = RectF()
-        private var syncedW = -1
-        private var syncedH = -1
-        override fun onDraw(canvas: Canvas) {
-        if (libGlassActive) return  // v0.2.4.8：库玻璃接管内容
-        // v0.2.4.9：绘制耗时取证 + 面板期 30fps 降载（GPU 减压防采集饥饿）
-        val t0 = android.os.SystemClock.elapsedRealtime()
-        drawTick++
-        if (drawTick % 2 == 1L && height > 600) { postDelayed({ invalidate() }, 16L); return }
-            val gw = width; val gh = height
-            if (gw <= 0 || gh <= 0) return
-            // v28.27：尺寸守卫——视图实测尺寸≠几何权威(glassCurW/H)时布局未生效，禁止绘制
-            //（用户破案：v28.24/25 摘掉容器裁切后，错误宽度的内容/描边首次裸露——此前一直被裁切遮蔽）
-            if (gw != glassCurW || gh != glassCurH) {
-                if (sizeGuardKey != glassCurW) {
-                    sizeGuardKey = glassCurW
-                    Log.w(TAG, "尺寸未生效 view=" + gw + "x" + gh + " 权威=" + glassCurW + "x" + glassCurH + " → requestLayout")
-                }
-                post { requestLayout() }
-                return
-            }
-            // v28.20：微图级联软件绘制——模糊底图（272px 级联输出）+ DST_IN 渐变透明剖面（GPU 合成放大）。
-            // RenderEffect 三种层形态在本机均输出 alpha=0（v28.13-19 红块探针实证），层管线弃用。
-            val blur = blurBmp
-            // v0.2.4.18:烘焙底图(平滑磨砂,图一认可形态)优先;GPU 13-tap 链仅作烘焙缺失兜底(全分辨率 tap 有离散拷贝,仿真台实锤)
-            val hf = hwFrame
-            val bs0 = blurShader
-            if (false && hf != null && !hf.isRecycled && bs0 != null && canvas.isHardwareAccelerated && hwScreenH > 0) {
-                try {
-                    val gwv = width.toFloat(); val ghv = height.toFloat()
-                    // v0.2.4.17:先 GPU blit 降采样 1/4(硬件位图→硬件位图,纯 GPU),再在小图上 13-tap
-                    val dw = (hf.width / 4).coerceAtLeast(64)
-                    val dh = (hf.height / 4).coerceAtLeast(64)
-                    var ds = dsBmp
-                    if (ds == null || ds.width != dw || ds.height != dh || ds.isRecycled) {
-                        ds = try { Bitmap.createBitmap(dw, dh, Bitmap.Config.HARDWARE) } catch (_: Throwable) { Bitmap.createBitmap(dw, dh, Bitmap.Config.ARGB_8888) }
-                        dsBmp = ds
-                    }
-                    val dc = Canvas()
-                    try { dc.setBitmap(ds) } catch (_: Throwable) { }  // setBitmap 返回 void(API<29 形态),不可取非
-                    dc.drawBitmap(hf, null, android.graphics.Rect(0, 0, dw, dh), dsPaint)
-                    val bshader = android.graphics.BitmapShader(ds, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                    val mx = android.graphics.Matrix()
-                    // 视图坐标→小图坐标:水平 0.25;垂直:视图 1174 行对应帧 2340 行→小图 585 行=0.25
-                    mx.setScale(dw.toFloat() / hf.width.toFloat(), (dh.toFloat() / hf.height.toFloat()) * (hf.height.toFloat() / hwScreenH.toFloat()))
-                    if (inverted) mx.postTranslate(0f, (hwScreenH / 4f - dh) + (dh - ghv * dh / hf.width.toFloat()) * 0f)
-                    bshader.setLocalMatrix(mx)
-                    bs0.setInputBuffer("uContent", bshader)
-                    bs0.setFloatUniform("uSize", gwv, ghv)
-                    bs0.setFloatUniform("uInverted", if (inverted) 1f else 0f)
-                    bs0.setFloatUniform("uHold", alphaHold)
-                    bs0.setFloatUniform("uAlphaEnd", alphaEnd)
-                    bs0.setFloatUniform("uCornerR", cornerRadiusPx)
-                    bs0.setFloatUniform("uBlurR", blurRadiusPx.coerceAtMost(26f))
-                    val p2 = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    val cm2 = android.graphics.ColorMatrix()
-                    cm2.setSaturation(1.2f)
-                    p2.colorFilter = android.graphics.ColorMatrixColorFilter(cm2)
-                    p2.shader = bs0
-                    canvas.drawRoundRect(0f, 0f, gwv, ghv, glassCurR, glassCurR, p2)
-                    val dt = android.os.SystemClock.elapsedRealtime() - t0
-                    if (dt > 16) Log.w(TAG, "玻璃 GPU 绘制耗时 " + dt + "ms（GPU 过载？）")
-                    if (!blurAgslLogged) {
-                        blurAgslLogged = true
-                        Log.i(TAG, "GPU 模糊路径生效 frame=" + hf.width + "x" + hf.height + " r=" + blurRadiusPx.coerceAtMost(26f))
-                    }
-                    return
-                } catch (t: Throwable) {
-                    Log.e(TAG, "GPU 模糊绘制失败→回退旧链", t)
-                    hwFrame = null
-                }
-            }
-            val b: Bitmap
-            if (blur != null && blurBaseH > 0) {
-                // v28.25：srcRect 用 view 实测屏幕坐标映射（v28.20-24 假设窗口=整屏居中——
-                // 若窗口被系统 insets/兼容缩放改变，内容相对玻璃整体偏移，边缘观感"裁切/对不上"）。
-                val sx = blur.width / screenW.toFloat()
-                val sy = blur.height / blurBaseH.toFloat()
-                val loc = locBuf
-                getLocationOnScreen(loc)
-                src.set(Math.round(loc[0] * sx), Math.round(loc[1] * sy),
-                    Math.round((loc[0] + gw) * sx), Math.round((loc[1] + gh) * sy))
-                b = blur
-            } else {
-                // 模糊底图缺失时不画锐利帧（锐利透出=伪装玻璃在工作），留空仅 overlay 呈现
-                return
-            }
-            dst.set(0f, 0f, gw.toFloat(), gh.toFloat())
-            // 透明剖面=软件 DST_IN 渐变（14 站点 smoothstep 采样，与 AGSL 剖面一致）
-            val top = if (inverted) gh.toFloat() else 0f
-            val bot = if (inverted) 0f else gh.toFloat()
-            val hold = alphaHold; val end = alphaEnd
-            val stops = 14
-            val cols = IntArray(stops + 2); val poss = FloatArray(stops + 2)
-            cols[0] = 0xFF000000.toInt(); poss[0] = 0f
-            cols[stops + 1] = 0x00000000; poss[stops + 1] = 1f
-            for (i in 0 until stops) {
-                val t = i.toFloat() / (stops - 1)
-                val kk = hold + (end - hold) * t
-                // v28.22 修复"顶部半透明"：smoothstep 必须作用在归一化 t（hold~end 段内），
-                // 原作用在未归一化 kk 上 → 顶部从 f=0 就开始衰减（f=hold 处仅剩 35% 不透明度）。
-                // 修正后：f<=hold 段恒为完全不透明（255），hold~end 平滑衰减到 0。
-                val sm = t * t * (3f - 2f * t)
-                poss[i + 1] = kk
-                cols[i + 1] = ((255f * (1f - sm)).toInt() shl 24)
-            }
-            profilePaint.shader = android.graphics.LinearGradient(0f, top, 0f, bot, cols, poss, android.graphics.Shader.TileMode.CLAMP)
-            val sl = canvas.saveLayer(dst, null)
-            canvas.drawBitmap(b, src, dst, paint)
-            // v28.30：透镜衍射=贴合轮廓的双色细环（外暖内冷，ADD）——完全跟随胶囊/面板轮廓弯曲，
-            // 取代 v28.22-25 的矩形条带（条带在圆角处直角相交、不贴合轮廓，观感潦草——用户判定）。
-            // 外环暖(红橙)=长波折射外偏、内环冷(天蓝)=短波内偏，ADD 叠加成经典色差 fringe；
-            // 环宽 1.5dp≈4px（用户指定 4~5px 观感）；位置紧贴 v28.29 内收描边之内。
-            if (edgeShiftPx > 0.5f) {
-                val dOut = 2.75f * dp
-                val dIn = 4.75f * dp
-                canvas.drawPath(buildOutline(dOut, dOut, gw - 2f * dOut, gh - 2f * dOut,
-                    Math.max(0f, glassCurR - dOut), Math.max(0f, glassCurTopR - dOut), progress < 0.5f), rimOuterPaint)
-                canvas.drawPath(buildOutline(dIn, dIn, gw - 2f * dIn, gh - 2f * dIn,
-                    Math.max(0f, glassCurR - dIn), Math.max(0f, glassCurTopR - dIn), progress < 0.5f), rimInnerPaint)
-            }
-            canvas.drawRect(dst, profilePaint)
-            canvas.restoreToCount(sl)
-            frameCount++
-            val now = SystemClock.elapsedRealtime()
-            if (fpsLast == 0L) fpsLast = now
-            else if (now - fpsLast >= 5000) {
-                Log.i(TAG, "帧率 " + (frameCount * 1000 / (now - fpsLast)) + "fps（5s，含实时帧+动画帧）")
-                fpsLast = now; frameCount = 0
-            }
-        }
-    }
-
-    // v0.2.4.4 路线一阶段2：硬件帧直喂（GPU 绘制期模糊，零 CPU 烘焙）
-    @Volatile private var hwFrame: Bitmap? = null
-    @Volatile private var hwScreenH = 0
-    fun setHardwareFrame(b: Bitmap, screenH: Int) {
-        hwFrame = b
-        hwScreenH = screenH
-        glassView.invalidate()
-    }
-    fun clearHardwareFrame() { hwFrame = null; glassView.invalidate() }
-
-    // v0.2.4.8：LiquidGlassView 库接管（backdrop 全分辨率窗口捕获，绕开跨缓冲鬼影）
-    @Volatile var libGlassActive = false
-    var onGeometryChanged: (() -> Unit)? = null
-    fun libGlassSync(host: android.view.ViewGroup, lv: android.view.View): Boolean {
-        val root = IntArray(2); host.getLocationInWindow(root)
-        val gl = IntArray(2); glassView.getLocationInWindow(gl)
-        val lp = lv.layoutParams as? android.widget.FrameLayout.LayoutParams
-            ?: android.widget.FrameLayout.LayoutParams(glassView.width, glassView.height)
-        lp.width = glassView.width; lp.height = glassView.height
-        lp.leftMargin = gl[0] - root[0]; lp.topMargin = gl[1] - root[1]
-        lv.layoutParams = lp
-        runCatching { lv.javaClass.getMethod("setCornerRadius", Float::class.java).invoke(lv, glassCurR) }
-        runCatching { lv.javaClass.getMethod("setCornerRadius", Int::class.java).invoke(lv, glassCurR.toInt()) }
-        return true
-    }
-
-    private val BLUR_AGSL = """
-uniform shader uContent;
-uniform float2 uSize;
-uniform float uInverted;
-uniform float uHold;
-uniform float uAlphaEnd;
-uniform float uBlurR;
-uniform float uCornerR;
-half4 main(float2 p) {
-    float w = max(uSize.x, 1.0);
-    float h = max(uSize.y, 1.0);
-    float k = p.y / h;
-    if (uInverted > 0.5) { k = 1.0 - k; }
-    float r = max(uBlurR, 0.5);
-    float2 px = float2(r, 0.0);
-    float2 py = float2(0.0, r);
-    half4 c = uContent.eval(p) * 0.2178;
-    c += (uContent.eval(p + px) + uContent.eval(p - px)) * 0.1937;
-    c += (uContent.eval(p + py) + uContent.eval(p - py)) * 0.1937;
-    c += (uContent.eval(p + px + py) + uContent.eval(p - px - py)) * 0.1341;
-    c += (uContent.eval(p + px - py) + uContent.eval(p - px + py)) * 0.1341;
-    c += (uContent.eval(p + px * 2.0) + uContent.eval(p - px * 2.0)) * 0.0631;
-    c += (uContent.eval(p + py * 2.0) + uContent.eval(p - py * 2.0)) * 0.0631;
-    float2 q2 = uInverted > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
-    float rC = max(uCornerR, 1.0);
-    float d;
-    if (q2.y < h - rC) { d = -min(min(q2.x, w - 1.0 - q2.x), q2.y); }
-    else {
-        float2 cc = float2(q2.x < w * 0.5 ? rC : w - 1.0 - rC, h - rC);
-        d = length(q2 - cc) - rC;
-    }
-    float corner = 1.0 - smoothstep(-1.5, 1.5, d);
-    float alpha = (1.0 - smoothstep(uHold, uAlphaEnd, k)) * corner;
-    return half4(c.rgb, c.a * alpha);
-}
-"""
-    private val blurShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
-        try {
-            RuntimeShader(BLUR_AGSL.trimIndent()).also {
-                Log.i(TAG, "模糊 AGSL 编译成功（13-tap GPU 高斯）")
-            }
-        } catch (t: Throwable) { Log.e(TAG, "模糊 AGSL 编译失败→回退旧链", t); null }
-    } else null
-    private var blurAgslLogged = false
-    // v0.2.4.17:GPU 链 1/4 降采样工作图（13-tap 在小图坐标系采样,等效 tap 间距 1.6px→平滑无离散拷贝;全 GPU 零 CPU 参与）
-    private var dsBmp: Bitmap? = null
-    private var dsPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var drawTick = 0L
-
-    // v28.20：微图级联模糊底图（服务端 bakeGlassBlur 产出，最新帧优先投递）
+    // ---- 渐进模糊底图（GuardService 烘焙，30fps 上限） ----
     private var blurBmp: Bitmap? = null
     private var blurBaseH = 0
     private var blurArrive = 0
@@ -394,16 +133,87 @@ half4 main(float2 p) {
         blurBaseH = baseH
         blurArrive++
         if (blurArrive == 1 || blurArrive % 300 == 0) {
-            Log.i(TAG, "模糊底图到达#" + blurArrive + " " + b.width + "x" + b.height + " baseH=" + baseH)
+            Log.i(TAG, "模糊底图到达#$blurArrive ${b.width}x${b.height} baseH=$baseH")
         }
         glassView.invalidate()
+    }
+
+    private val shader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+        try {
+            RuntimeShader(SHADER_AGSL.trimIndent()).also {
+                Log.i(TAG, "AGSL v2 编译成功（斯涅尔色散+渐进模糊场+TIR亮边）")
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "AGSL 编译失败→无玻璃直显", t)
+            null
+        }
+    } else {
+        Log.w(TAG, "API<33 无 AGSL")
+        null
+    }
+
+    private val glassView = object : View(context) {
+        private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).also {
+            val cm = android.graphics.ColorMatrix()
+            cm.setSaturation(1.2f)
+            it.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+        }
+        private val locBuf = IntArray(2)
+        private var drawTick = 0L
+        private var frameCount = 0L
+        private var fpsLast = 0L
+
+        override fun onDraw(canvas: Canvas) {
+            val t0 = SystemClock.elapsedRealtime()
+            drawTick++
+            // 面板期 30fps 降载（GPU 减压防采集饥饿，v0.2.4.9 实证有效）
+            if (drawTick % 2 == 1L && height > 600) { postDelayed({ invalidate() }, 16L); return }
+            val gw = width; val gh = height
+            if (gw <= 0 || gh <= 0) return
+            if (gw != glassCurW || gh != glassCurH) { post { requestLayout() }; return }
+            val blur = blurBmp
+            val rs = shader
+            if (blur == null || blur.isRecycled || blurBaseH <= 0 || rs == null) return
+            try {
+                // 视图坐标 → 模糊底图坐标（底图=面板区域裁剪烘焙：inverted 时底图顶=screenH-halfH）
+                getLocationOnScreen(loc)
+                val sx = blur.width / screenW.toFloat()
+                val sy = blur.height / blurBaseH.toFloat()
+                val mapTop = if (inverted) screenH - blurBaseH else 0
+                val bs = android.graphics.BitmapShader(blur, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val mx = android.graphics.Matrix()
+                // 视图坐标 p → 位图坐标：(loc+p)*scale，底图纵向锚定 mapTop
+                mx.setScale(sx, sy)
+                mx.postTranslate(loc[0] * sx, (loc[1] - mapTop) * sy)
+                bs.setLocalMatrix(mx)
+                rs.setInputBuffer("uContent", bs)
+                val gwv = gw.toFloat(); val ghv = gh.toFloat()
+                rs.setFloatUniform("uSize", gwv, ghv)
+                rs.setFloatUniform("uInv", if (inverted) 1f else 0f)
+                rs.setFloatUniform("uScreenR", glassCurTopR)
+                rs.setFloatUniform("uCornerR", glassCurR)
+                rs.setFloatUniform("uBand", edgeBandPx)
+                rs.setFloatUniform("uDepth", lensDepthPx)
+                glassPaint.shader = rs
+                canvas.drawRect(0f, 0f, gwv, ghv, glassPaint)
+                val dt = SystemClock.elapsedRealtime() - t0
+                if (dt > 16) Log.w(TAG, "玻璃 GPU 绘制耗时 ${dt}ms")
+                frameCount++
+                val now = SystemClock.elapsedRealtime()
+                if (fpsLast == 0L) fpsLast = now
+                else if (now - fpsLast >= 5000) {
+                    Log.i(TAG, "帧率 " + (frameCount * 1000 / (now - fpsLast)) + "fps")
+                    fpsLast = now; frameCount = 0
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "玻璃绘制失败", t)
+            }
+        }
     }
 
     private val overlayView = OverlayView(context)
 
     init {
-        // v28.24：内容裁切下放到 glassView 自身（精确轮廓 0..gw × 0..gh，圆角=glassCurR）；
-        // overlay 完全不受裁切——描边对称外溢 1~2dp 即 iOS 外辉光，右缘永不缺失、圆角恒同心。
         glassView.clipToOutline = true
         glassView.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -414,77 +224,19 @@ half4 main(float2 p) {
                     glassCurR, glassCurTopR, progress < 0.5f))
             }
         }
-        // v28.25：容器不再裁切子视图边界（描边外溢 1~2dp 形成 iOS 外辉光；内容裁切已由 glassView 自身轮廓承担）
         clipChildren = false
-        // v28.20：glassView 直挂容器（GPU 层管线已弃用——RenderEffect 三形态均 alpha=0）
         addView(glassView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         addView(overlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
             Gravity.CENTER_HORIZONTAL or Gravity.TOP))
         visibility = View.GONE
-        Log.i(TAG, "GlassPanelView 初始化[v0.2.0 面板=轮廓裁切+回弹曲线+描边内收+贴合衍射环]：hold=" + alphaHold + " alphaEnd=" + alphaEnd +
-            " band=" + edgeBandPx + " shift=" + edgeShiftPx +
-            "（68px微图高斯→272px上采样，GPU合成放大+DST_IN剖面；RenderEffect三形态本机均alpha=0已弃用）")
+        Log.i(TAG, "GlassPanelView v29 初始化：band=$edgeBandPx depth=$lensDepthPx screenR=$screenCornerPx")
     }
 
-    private var syncCount = 0
-    private fun syncUniforms() {
-        val s = shader ?: return
-        syncCount++
-        if (syncCount == 1 || syncCount % 120 == 0) {
-            Log.i(TAG, "uniform: size=" + glassView.width + "x" + glassView.height +
-                " hold=" + alphaHold + " aEnd=" + alphaEnd + " inv=" + inverted +
-                " frame=" + (frame != null))
-        }
-        val gw = glassView.width.coerceAtLeast(1)
-        val gh = glassView.height.coerceAtLeast(1)
-        try {
-            s.setFloatUniform("uSize", gw.toFloat(), gh.toFloat())
-            s.setFloatUniform("uInverted", if (inverted) 1f else 0f)
-            s.setFloatUniform("uHold", alphaHold)
-            s.setFloatUniform("uAlphaEnd", alphaEnd)
-            s.setFloatUniform("uEdgeBand", edgeBandPx)
-            s.setFloatUniform("uEdgeShift", edgeShiftPx)
-            s.setFloatUniform("uCornerR", cornerRadiusPx)
-        } catch (t: Throwable) {
-            Log.e(TAG, "uniform 更新失败", t)
-        }
-    }
-
-    /** 实时帧直通（引用赋值，零拷贝；60~120Hz 随源）。首帧探针：内容采样进日志，区分"内容白"与"着色器白" */
-    fun setFrame(b: Bitmap) {
-        frame = b
-        if (!frameProbed) {
-            frameProbed = true
-            try {
-                val cx = b.width / 2
-                val cy = b.height / 2
-                val sb = StringBuilder("首帧探针: ")
-                    .append(b.width).append("x").append(b.height)
-                    .append(" cfg=").append(b.config)
-                    .append(" hw=").append(b.config == Bitmap.Config.HARDWARE)
-                    .append(" recycled=").append(b.isRecycled)
-                for (pt in intArrayOf(0, b.width / 4, cx, b.width * 3 / 4)) {
-                    val px = b.getPixel(pt.coerceIn(0, b.width - 1), cy)
-                    sb.append(" [").append(pt).append("]=#").append(Integer.toHexString(px))
-                }
-                Log.i(TAG, sb.toString())
-            } catch (t: Throwable) {
-                Log.w(TAG, "首帧探针失败（硬件位图回读受限，不影响显示）: " + t.message)
-            }
-        }
-        glassView.invalidate()
-    }
-    private var frameProbed = false
-
-    /** 模糊底图直通（CPU 烘焙，30fps 上限；控件只换引用+重绘） */
-
-
-    // ---- 模式 API（服务层调用，与旧控件同名） ----
+    // ---- 模式 API（服务层调用，接口与 v28 完全一致） ----
 
     fun showPill(pw: Int, ph: Int) {
         animator?.cancel()
-        geo2Done = false
         mode = 1
         pillW = pw; pillH = ph
         inverted = GuardService.instance?.isInverted() ?: false
@@ -492,12 +244,11 @@ half4 main(float2 p) {
         applyGeometry()
         visibility = View.VISIBLE
         alpha = 1f
-        Log.i(TAG, "胶囊模式 " + pw + "x" + ph + " inverted=" + inverted)
+        Log.i(TAG, "胶囊模式 ${pw}x$ph inverted=$inverted")
     }
 
     fun showPullPanel(halfHeight: Int, inv: Boolean) {
         animator?.cancel()
-        geo2Done = false
         mode = 2
         halfH = halfHeight
         inverted = inv
@@ -505,7 +256,7 @@ half4 main(float2 p) {
         applyGeometry()
         visibility = View.VISIBLE
         alpha = 1f
-        Log.i(TAG, "面板几何 halfH=" + halfHeight + " inverted=" + inv)
+        Log.i(TAG, "面板几何 halfH=$halfHeight inverted=$inv")
     }
 
     fun showPanel(halfHeight: Int, inv: Boolean) {
@@ -526,12 +277,10 @@ half4 main(float2 p) {
     }
 
     override fun expand() {
-        // v0.2.0：展开回弹（轻微过冲后落定，替代生硬的减速曲线）
         animateTo(1f, 430L, null, android.view.animation.OvershootInterpolator(1.1f))
     }
 
     override fun collapse(onEnd: (() -> Unit)?) {
-        // v0.2.0：收起回弹（越过目标再弹回，胶囊压缩后弹回原尺寸）
         animateTo(0f, 360L, onEnd, android.view.animation.OvershootInterpolator(1.35f))
     }
 
@@ -559,30 +308,16 @@ half4 main(float2 p) {
         a.start()
     }
 
-    /** 动画/跟手进度：几何 + 剖面 uniform 一起插值（零重建，60/120fps 直通） */
     private fun setProgress(p: Float) {
         progress = p
         applyGeometry()
-        if (Math.abs(p - (lastLoggedProgress ?: -1f)) > 0.2f || p <= 0.01f || p >= 0.99f) {
-            lastLoggedProgress = p
-            Log.i(TAG, "progress=" + String.format("%.2f", p))
-        }
     }
-    private var lastLoggedProgress: Float? = null
-    private var lastGeoKey: String? = null
-    private var sizeGuardKey = -1
-    private var geo2Done = false
 
     private fun applyGeometry() {
-        // v0.2.4.8：几何变更通知（库玻璃同步）
-        post { onGeometryChanged?.invoke() }
         val p = progress
-        // 容器与玻璃矩形随 progress 插值（与模拟器 render(progress) 完全一致）
         val gw = ((pillW + (screenW - pillW) * p).toInt()).coerceAtMost(screenW)
         val gh = (pillH + (Math.max(halfH, pillH) - pillH) * p).toInt()
-        val contH = gh
-        // v28.29：分段半径——胶囊段(p<0.5)端帽恒=gh/2（半圆随高度生长，避免拉长后矩形化）；
-        // 展开段从 p=0.5 处半径连续 morph 到玻璃圆角/屏幕物理圆角。
+        // 分段半径：胶囊段(p<0.5)端帽=gh/2；展开段 morph 到玻璃圆角/屏幕物理圆角
         val gh05 = pillH + (Math.max(halfH, pillH) - pillH) * 0.5f
         val rMid = gh05 / 2f
         val rEff: Float
@@ -597,29 +332,12 @@ half4 main(float2 p) {
         }
         glassCurW = gw; glassCurH = gh; glassCurR = rEff; glassCurTopR = rTop
         glassView.invalidateOutline()
-        // v28.25：几何实测审计——右缘裁切久治不愈，以布局后真实坐标一次定位
-        //（验证：窗口宽 vs screenW、glass/overlay 实际位置、模糊位图尺寸与采样比例、镜像位图 vs 窗口）
-        val gk = "$mode/$gw/$gh"
-        if (gk != lastGeoKey) {
-            lastGeoKey = gk
-            glassView.post {
-                val rl = IntArray(2); this@GlassPanelView.getLocationOnScreen(rl)
-                val gl = IntArray(2); glassView.getLocationOnScreen(gl)
-                val ol = IntArray(2); overlayView.getLocationOnScreen(ol)
-                Log.i(TAG, "GEO screenW=$screenW root=[" + rl[0] + "," + rl[1] + " " + width + "x" + height + "]" +
-                    " glass=[" + gl[0] + "," + gl[1] + " " + glassView.width + "x" + glassView.height + "]" +
-                    " overlay=[" + ol[0] + "," + ol[1] + " " + overlayView.width + "x" + overlayView.height + "]" +
-                    " cur=" + gw + "x" + gh + " r=" + String.format("%.1f", glassCurR) +
-                    " blur=" + (blurBmp?.width ?: -1) + "x" + (blurBmp?.height ?: -1) + " baseH=" + blurBaseH)
-            }
-        }
         (layoutParams as? LayoutParams)?.let {
             it.width = LayoutParams.MATCH_PARENT
-            it.height = contH
+            it.height = gh
             it.gravity = if (inverted) Gravity.BOTTOM else Gravity.TOP
             layoutParams = it
         }
-        // v28.27：布局参数强收敛——实测宽高≠权威值时直接新建 LayoutParams（杜绝 MATCH_PARENT 残留）
         val gGravity = Gravity.CENTER_HORIZONTAL or (if (inverted) Gravity.BOTTOM else Gravity.TOP)
         val glp = glassView.layoutParams
         if (glp == null || glp.width != gw || glp.height != gh) {
@@ -629,11 +347,6 @@ half4 main(float2 p) {
         if (olp == null || olp.width != gw || olp.height != gh) {
             overlayView.layoutParams = LayoutParams(gw, gh, gGravity)
         }
-        // 透明剖面阈值随 progress 插值（0=均匀磨砂胶囊 → 1=定版面板剖面），
-        // p=0 取超界非退化值（1.5/2.0）避免 smoothstep 除零 NaN=白屏（v28.1 教训）
-        alphaHold = 1.5f + (GlassCore.ALPHA_HOLD - 1.5f) * p
-        alphaEnd = 2f + (GlassCore.ALPHA_END - 2f) * p
-        syncUniforms()
         invalidate()
         overlayView.invalidate()
     }
@@ -659,9 +372,7 @@ half4 main(float2 p) {
         return hitPill(e.rawX, e.rawY, 0f)
     }
 
-    /** 轮廓路径构造（x0,y0 起点的胶囊/面板形，capsule=全圆角） */
-    /** v28.26：近屏端两角跟随手机物理屏幕圆角（修复用户指出的"顶部直角"），
-     *  远端两角为玻璃圆角 rBottom；动画中近端角从胶囊半径 morph 到屏幕圆角。 */
+    /** 轮廓路径：近屏端两角=屏幕物理圆角，远端两角=玻璃圆角；胶囊段全圆角 */
     private fun buildOutline(x0: Float, y0: Float, w: Float, h: Float, rBottom: Float, rTop: Float, capsule: Boolean): Path {
         val p = Path()
         val rect = RectF(x0, y0, x0 + w, y0 + h)
@@ -673,7 +384,6 @@ half4 main(float2 p) {
             val rt = rTop.coerceIn(0f, halfMin)
             val rb = rBottom.coerceIn(0f, halfMin)
             val radii = if (!inverted) {
-                // 正立：面板贴屏幕顶 → 近端=顶部两角=屏幕圆角，远端=底部两角=玻璃圆角
                 floatArrayOf(rt, rt, rt, rt, rb, rb, rb, rb)
             } else {
                 floatArrayOf(rb, rb, rb, rb, rt, rt, rt, rt)
@@ -683,10 +393,7 @@ half4 main(float2 p) {
         return p
     }
 
-    /** 覆盖层描边路径（覆盖层自身坐标：玻璃矩形占满覆盖层）
-     *  v28.23：恢复与内容完全同心的精确几何——v28.22 内收 2.5dp 使描边圆角与内容圆角不同心
-     *  （用户截图：左右圆角观感不一致）。暗描边改为不再偏移（同心叠加），裁切对称无损。 */
-    /** 描边/噪点/文字/退出条（不参与模糊；着色器只处理 glassView） */
+    /** 描边/噪点/文字/退出条（不参与模糊） */
     private inner class OverlayView(ctx: Context) : View(ctx) {
         private val noisePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 13 }
         private val edgeLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -717,50 +424,25 @@ half4 main(float2 p) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f || mode == 0) return
-            // v28.27：同 glassView——描边绝不以错误宽度绘制
             if (width != glassCurW || height != glassCurH) {
                 post { requestLayout() }
                 return
             }
-            // v28.28：GEO2——布局必然已生效时刻的实测坐标（v28.25 GEO 在 GONE 期打印全 0，时序作废）
-            if (!geo2Done) {
-                geo2Done = true
-                val rl = IntArray(2); this@GlassPanelView.getLocationOnScreen(rl)
-                val gl = IntArray(2); glassView.getLocationOnScreen(gl)
-                val ol = IntArray(2); overlayView.getLocationOnScreen(ol)
-                val expectL = (screenW - glassCurW) / 2
-                Log.i(TAG, "GEO2 screenW=$screenW 期望左=$expectL" +
-                    " root=[" + rl[0] + "," + rl[1] + " " + this@GlassPanelView.width + "x" + this@GlassPanelView.height + "]" +
-                    " glass=[" + gl[0] + "," + gl[1] + " " + glassView.width + "x" + glassView.height + "]" +
-                    " overlay=[" + ol[0] + "," + ol[1] + " " + width + "x" + height + "]" +
-                    " glass-overlay位移=[" + (gl[0] - ol[0]) + "," + (gl[1] - ol[1]) + "]" +
-                    " cur=" + glassCurW + "x" + glassCurH +
-                    " blur=" + (blurBmp?.width ?: -1) + "x" + (blurBmp?.height ?: -1) + " baseH=" + blurBaseH)
-            }
-            // v0.2.0：overlay 全部内容裁切到玻璃轮廓——噪点填充是矩形(0..w×0..h)，
-            // 圆角外四个直角区裸露（用户：展开动画中圆角外出现直角透明面板=v28.24 摘容器裁切的遗留）
             canvas.save()
             canvas.clipPath(buildOutline(0f, 0f, w, h, glassCurR, glassCurTopR, progress < 0.5f))
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
-            // v28.23：三重描边全部同心叠加（辉光→暗→亮），iOS 风格干净 rim；不再对角偏移
-            // v28.29：描边整体收进玻璃（外沿贴齐玻璃边缘）——修复"胶囊边框尺寸大于玻璃"：
-            // 旧实现描边中心线=玻璃边线，宽度外溢一半（glow 2dp / dark 1.25dp / light 1dp），
-            // 胶囊四边外溢全可见→显大；全屏时外溢出屏→显对。字面执行用户"边框对齐裁剪尺寸"。
             val caps = progress < 0.5f
-            val ow = width.toFloat()
-            val oh = height.toFloat()
             val dG = edgeGlowPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dG, dG, ow - 2f * dG, oh - 2f * dG,
+            canvas.drawPath(buildOutline(dG, dG, w - 2f * dG, h - 2f * dG,
                 Math.max(0f, glassCurR - dG), Math.max(0f, glassCurTopR - dG), caps), edgeGlowPaint)
             val dD = edgeDarkPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dD, dD, ow - 2f * dD, oh - 2f * dD,
+            canvas.drawPath(buildOutline(dD, dD, w - 2f * dD, h - 2f * dD,
                 Math.max(0f, glassCurR - dD), Math.max(0f, glassCurTopR - dD), caps), edgeDarkPaint)
             val dL = edgeLightPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dL, dL, ow - 2f * dL, oh - 2f * dL,
+            canvas.drawPath(buildOutline(dL, dL, w - 2f * dL, h - 2f * dL,
                 Math.max(0f, glassCurR - dL), Math.max(0f, glassCurTopR - dL), caps), edgeLightPaint)
             if (mode == 1) {
-                // v28.23：胶囊文字底部对齐（顶部被挖孔摄像头遮挡，用户实测）
                 canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h - 7f * dp, pillPaint)
                 canvas.restore()
                 return

@@ -425,8 +425,8 @@ class GuardService : Service() {
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
             val density = resources.displayMetrics.density
-            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density / blurScale
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
+            val rMaxWork = GlassCore.R_MAX_REF * (targetW / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
             // 染色烘焙（保持原样式）：顶部 → 45% 渐无
             val amount = prefs.blurAmount.coerceIn(0f, 1f)
             val tintMax = (255 * lerpF(0.16f, 0.34f, amount)).toInt()
@@ -1440,7 +1440,6 @@ class GuardService : Service() {
                         try { twoAgo?.close() } catch (_: Throwable) {}
                         main.post {
                             try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                            try { VDGuardActivity.instance?.vdGlass?.setHardwareFrame(hwBmp, screenHPx) } catch (_: Throwable) {}
                         }
                     return@setOnImageAvailableListener
                 }
@@ -1535,8 +1534,6 @@ class GuardService : Service() {
                     val frame = uiBuf!!
                     main.post {
                         try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.clearHardwareFrame() } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setFrame(frame) } catch (_: Throwable) {}
                         vdUiInFlight = false
                     }
                     vdPendingBmp = frame
@@ -1978,8 +1975,8 @@ class GuardService : Service() {
                 android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
-            val rMaxWork = prefs.blurRadiusDp.coerceIn(2f, 64f) * density * (w.toFloat() / dw)
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_SOLID, GlassCore.BLUR_END)
+            val rMaxWork = GlassCore.R_MAX_REF * (w / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
             work.setPixels(px, 0, w, 0, 0, w, h)
             val out = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
             Canvas(out).drawBitmap(work, null, android.graphics.RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
