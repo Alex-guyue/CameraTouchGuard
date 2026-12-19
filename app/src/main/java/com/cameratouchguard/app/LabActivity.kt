@@ -84,6 +84,11 @@ class LabActivity : AppCompatActivity() {
         swGlass.isChecked = prefs.libGlassOn
         swGlass.setOnCheckedChangeListener { _, checked -> prefs.libGlassOn = checked }
 
+        // v0.2.4.16:采集软解二分
+        val swSoft = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchSoftDecode)
+        swSoft.isChecked = prefs.vdSoftDecode
+        swSoft.setOnCheckedChangeListener { _, checked -> prefs.vdSoftDecode = checked }
+
         val swSwap = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchVdSwap)
         val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
         swSwap.isChecked = sp.getBoolean("vd_swap_manual", false)

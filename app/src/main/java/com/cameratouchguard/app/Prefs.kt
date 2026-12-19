@@ -73,8 +73,12 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putBoolean("debug_probe_dump", v).apply()
     // v0.2.4.10:玻璃管线 A/B（开=开源库 LiquidGlassView，关=内置 AGSL）
     var libGlassOn: Boolean
-        get() = sp.getBoolean("glass_lib_on", true)
+        get() = sp.getBoolean("glass_lib_on", false)
         set(v) = sp.edit().putBoolean("glass_lib_on", v).apply()
+    // v0.2.4.16:采集解码管线二分（开=CPU planes 软解+烘焙链 v24-v28 久经验证；关=GPU 直采 wrap 链 v0.2.4.4 起引入鬼影）
+    var vdSoftDecode: Boolean
+        get() = sp.getBoolean("vd_soft_decode", true)
+        set(v) = sp.edit().putBoolean("vd_soft_decode", v).apply()
 
     var lastTombstone: String
         get() = sp.getString("forensics_last_tombstone", "") ?: ""
