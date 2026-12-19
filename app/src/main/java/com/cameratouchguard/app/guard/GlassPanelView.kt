@@ -158,7 +158,7 @@ half4 main(float2 p) {
             cm.setSaturation(1.2f)
             it.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
         }
-        private val locBuf = IntArray(2)
+        private val loc = IntArray(2)
         private var drawTick = 0L
         private var frameCount = 0L
         private var fpsLast = 0L
