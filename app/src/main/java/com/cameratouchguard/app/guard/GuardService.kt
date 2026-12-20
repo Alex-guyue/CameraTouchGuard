@@ -1522,6 +1522,11 @@ class GuardService : Service() {
                                                 try { sw.recycle() } catch (_: Throwable) {}
                                             }
                                         }
+                                    } catch (t: Throwable) {
+                                        // HW→SW 读回不受支持 → 熔断回退 CPU 路径
+                                        vdGpuBroken = true
+                                        try { sw.recycle() } catch (_: Throwable) {}
+                                        ErrorLog.warn("VD", "GPU读回失败，熔断回退CPU路径: " + t.message)
                                     }
                                     if (!vdLoggedFrames) {
                                         vdLoggedFrames = true
