@@ -47,10 +47,10 @@ class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
         private const val TAG = "GlassPanel"
 
         // AGSL v2：与 scripts/glass_liquid_lens_v2.agsl 同一物理模型（向内采样版）
-        // uBlur=磨砂烘焙图（仅覆盖 k<FROST_SPAN，延迟不可见）；uLive=实时帧（与镜像同一张位图，衔接像素级对齐）
+        // uBlur=渐进磨砂底图（GuardService 烘焙：面板 k=0.5→0.95 半径 26→0 已烘进位图，
+        // 清晰度渐变完全由模糊算法承担，无 alpha 遮罩、无第二内容源——v0.2.5.5 收尾）
         private const val SHADER_AGSL = """
 uniform shader uBlur;
-uniform shader uLive;
 uniform float2 uSize;
 uniform float uInv;
 uniform float uScreenR;
@@ -68,17 +68,9 @@ float sdPanel(float2 p, float w, float h) {
     return length(max(dv, float2(0.0))) + min(max(dv.x, dv.y), 0.0) - rr;
 }
 
-half3 src(float2 p, float frost) {
-    half3 b = uBlur.eval(p).rgb;
-    half3 l = uLive.eval(p).rgb;
-    return mix(l, b, frost);
-}
-
 half4 main(float2 p) {
     float w = max(uSize.x, 1.0);
     float h = max(uSize.y, 1.0);
-    float k = p.y / h;
-    if (uInv > 0.5) { k = 1.0 - k; }
     float d = sdPanel(p, w, h);
     float dist_in = max(-d, 0.0);
     float e = 1.0;
@@ -92,11 +84,9 @@ half4 main(float2 p) {
     float2 pr = clamp(p - base * 0.85, float2(0.0), uSize);
     float2 pg = clamp(p - base,        float2(0.0), uSize);
     float2 pb = clamp(p - base * 1.15, float2(0.0), uSize);
-    // 磨砂→实时切换带：r 22px→16px 模糊下换源不可见；k>0.68 全实时帧=底部与镜像像素级对齐
-    float frost = 1.0 - smoothstep(0.55, 0.68, k);
-    half3 col = half3(src(pr, frost).r, src(pg, frost).g, src(pb, frost).b);
+    half3 col = half3(uBlur.eval(pr).r, uBlur.eval(pg).g, uBlur.eval(pb).b);
     col = col * 1.08 + 0.024;
-    half3 bg = src(p, frost);
+    half3 bg = uBlur.eval(p).rgb;
     float edgeIn = clamp(dist_in / max(uBand, 1.0), 0.0, 1.0);
     half3 glass = mix(col, bg, edgeIn);
     float rim = exp(-pow(dist_in - 1.5, 2.0) / 4.0) * 0.55
@@ -136,7 +126,7 @@ half4 main(float2 p) {
     private var inverted = false
     private var animator: ValueAnimator? = null
 
-    // ---- 渐进模糊底图（GuardService 烘焙，仅磨砂跨度 k<FROST_SPAN） ----
+    // ---- 渐进模糊底图（GuardService 烘焙，全面板裁剪，清晰度渐变烘进位图） ----
     private var blurBmp: Bitmap? = null
     private var blurBaseH = 0
     private var blurArrive = 0
@@ -147,13 +137,6 @@ half4 main(float2 p) {
         if (blurArrive == 1 || blurArrive % 300 == 0) {
             Log.i(TAG, "模糊底图到达#$blurArrive ${b.width}x${b.height} baseH=$baseH")
         }
-        glassView.invalidate()
-    }
-
-    /** 实时帧直通（与镜像同一张位图，零拷贝；着色器 k>FROST_SPAN 区采样它=衔接像素级对齐） */
-    @Volatile private var liveBmp: Bitmap? = null
-    fun setLiveFrame(b: Bitmap) {
-        liveBmp = b
         glassView.invalidate()
     }
 
@@ -190,10 +173,8 @@ half4 main(float2 p) {
             if (gw <= 0 || gh <= 0) return
             if (gw != glassCurW || gh != glassCurH) { post { requestLayout() }; return }
             val blur = blurBmp
-            val live = liveBmp
             val rs = shader
             if (blur == null || blur.isRecycled || blurBaseH <= 0 || rs == null) return
-            if (live == null || live.isRecycled) return
             try {
                 // uBlur：磨砂图（覆盖 screenY ∈ mapTop..mapTop+blurBaseH，宽=全屏）
                 // BitmapShader 局部矩阵是"位图→画布"方向（采样取 M⁻¹）：
@@ -207,13 +188,7 @@ half4 main(float2 p) {
                 mx.setScale(screenW / bw, blurBaseH / bh)
                 mx.postTranslate(-loc[0].toFloat(), (mapTop - loc[1]).toFloat())
                 bsBlur.setLocalMatrix(mx)
-                // uLive：全屏实时帧 1:1（与镜像同源）
-                val bsLive = android.graphics.BitmapShader(live, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                val mxL = android.graphics.Matrix()
-                mxL.setTranslate(-loc[0].toFloat(), -loc[1].toFloat())
-                bsLive.setLocalMatrix(mxL)
                 rs.setInputBuffer("uBlur", bsBlur)
-                rs.setInputBuffer("uLive", bsLive)
                 val gwv = gw.toFloat(); val ghv = gh.toFloat()
                 rs.setFloatUniform("uSize", gwv, ghv)
                 rs.setFloatUniform("uInv", if (inverted) 1f else 0f)

@@ -19,8 +19,6 @@ object GlassCore {
     const val BLUR_END = 0.95f
     /** 定稿满模糊半径（px，以 1080 宽屏为基准，按屏宽等比缩放） */
     const val R_MAX_REF = 26f
-    /** 磨砂烘焙跨度（面板高度比例）：k 超过它改采实时帧（衔接带像素级对齐） */
-    const val FROST_SPAN = 0.68f
 
     fun smoothstep(e0: Float, e1: Float, x: Float): Float {
         var t = (x - e0) / Math.max(e1 - e0, 1e-6f)

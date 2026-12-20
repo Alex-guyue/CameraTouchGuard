@@ -1534,7 +1534,6 @@ class GuardService : Service() {
                     val frame = uiBuf!!
                     main.post {
                         try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
-                        try { VDGuardActivity.instance?.vdGlass?.setLiveFrame(frame) } catch (_: Throwable) {}
                         vdUiInFlight = false
                     }
                     vdPendingBmp = frame
@@ -1594,11 +1593,10 @@ class GuardService : Service() {
                                 }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                            val frostH = (halfH * GlassCore.FROST_SPAN).toInt().coerceIn(8, halfH.coerceAtLeast(8))
-                            val y0 = if (prefs.inverted) (bmp.height - frostH).coerceAtLeast(0) else 0
-                            val blur = bakeGlassBlur(bmp, frostH, y0)
+                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
                             if (blur != null) main.post {
-                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, frostH) } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH) } catch (_: Throwable) {}
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
@@ -1966,10 +1964,10 @@ class GuardService : Service() {
     // v28.20 的 68px 被用户判质量不合格，升档至 1/4 屏宽。
     private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
     /**
-     * v29.1 磨砂底图烘焙（虚拟屏玻璃专用）：
-     *  - 只烘焙磨砂跨度 k<FROST_SPAN（0.68）：衔接带以下由着色器直接采实时帧，像素级对齐、零延迟鬼影；
-     *  - 1/2 采样（用户上限，弃用 1/4+×2 上采样）；
-     *  - 剖面映射进裁剪内：hold=0.5/span，烘焙底半径=R(span)≈16px——底图内永不出锐，杜绝延迟锐利内容。
+     * v29.1 渐进磨砂底图烘焙（虚拟屏玻璃专用）：
+     *  - 裁剪=整个面板区域（k 0..1），剖面 k=0.5→0.95 半径 26→0 全部烘进位图——
+     *    清晰度渐变完全由模糊算法承担（用户定案），无 alpha 遮罩、无实时帧换源；
+     *  - 1/2 采样（用户上限，弃用 1/4+×2 上采样），放大由 GPU 双线性完成。
      */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         val t0 = android.os.SystemClock.elapsedRealtime()
@@ -1982,12 +1980,8 @@ class GuardService : Service() {
                 android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
-            val s = w / 1080f
-            val rMaxWork = GlassCore.R_MAX_REF * s
-            val rEndFull = GlassCore.R_MAX_REF *
-                (1f - (GlassCore.FROST_SPAN - GlassCore.BLUR_HOLD) / (GlassCore.BLUR_END - GlassCore.BLUR_HOLD))
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
-                GlassCore.BLUR_HOLD / GlassCore.FROST_SPAN, 1f, rEndFull * s)
+            val rMaxWork = GlassCore.R_MAX_REF * (w / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
             work.setPixels(px, 0, w, 0, 0, w, h)
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)
