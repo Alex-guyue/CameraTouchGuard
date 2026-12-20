@@ -13,10 +13,12 @@ package com.cameratouchguard.app.guard
  */
 object GlassCore {
 
-    /** 满模糊区下界（面板高度比例） */
-    const val BLUR_HOLD = 0.50f
-    /** 模糊归零位置（面板高度比例） */
-    const val BLUR_END = 0.95f
+    /** 满模糊区下界（面板高度比例）——v0.2.7 用户定案：模糊区只占上半（含过渡区），清晰区占下半 */
+    const val BLUR_HOLD = 0.35f
+    /** 模糊归零位置（面板高度比例）=模糊/清晰分界 */
+    const val BLUR_END = 0.50f
+    /** 磨砂烘焙裁剪跨度（面板高度比例）：略过 BLUR_END，余下 2% 留给 CLAMP 兜底 */
+    const val BLUR_CROP = 0.52f
     /** 定稿满模糊半径（px，以 1080 宽屏为基准，按屏宽等比缩放） */
     const val R_MAX_REF = 26f
 

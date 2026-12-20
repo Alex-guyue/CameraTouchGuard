@@ -189,6 +189,13 @@ class GuardService : Service() {
     /** v0.2.6 磨砂烘焙缓冲节流：烘焙完成后延迟再放行下一帧（latest-wins），
      *  把磨砂层更新率压到 ~8fps，为采集/渲染让路；用户定案允许 50~200ms 帧延迟 */
     private val VD_BAKE_INTERVAL_MS = 120L
+    /** v0.2.7 GPU 路径：img 延迟 2 帧关闭环形槽（渲染与玻璃采样完成前缓冲必须存活），
+     *  maxImages=4 → 生产者仍有 2 槽可用不阻塞 */
+    private val vdImgRing = arrayOfNulls<android.media.Image>(2)
+    private val vdHbRing = arrayOfNulls<android.hardware.HardwareBuffer>(2)
+    private var vdImgRingIdx = 0
+    /** GPU 路径熔断：wrap/读回任一环节失败即永久回退 CPU 路径（v28.8 教训：不做反复重试） */
+    @Volatile private var vdGpuBroken = false
     private var bakeCount = 0
     private var vdBufIdx = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
@@ -1452,37 +1459,105 @@ class GuardService : Service() {
                     if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
                     vdLastDecode = now
                     // ===== 硬件缓冲路径（首选）：GPU 按缓冲区自带格式解读 → 零拷贝/零字节序假设（修概率性偏色）=====
-                    // v28.8：本机同一 Image 双访问模式互斥（先 GPU 后 planes=全零；先 planes 后 GPU=缓冲失效），
-                    // 硬件缓冲路径停用，全面 planes 软解（v24/v25 久经验证形态，含通道校色 swizzle）。
-                    val hb: android.hardware.HardwareBuffer? = null
-                    if (hb != null) {
-                        val hwBmp = try { android.graphics.Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null }
-                        if (hwBmp != null) {
-                            hwPath = true
-                            // 上一帧缓冲延迟到此刻才还（当前帧渲染完成前必须存活）
-                            val prev = vdPendingImg
-                            vdPendingImg = img
-                            try { prev?.close() } catch (_: Throwable) {}
-                            vdHwCount++
-                            if (!vdLoggedFrames) {
-                                vdLoggedFrames = true
-                                ErrorLog.log("VD", "镜像首帧（硬件缓冲路径）" + hwBmp.width + "x" + hwBmp.height)
-                                startColorCalibration()
+                    // ===== GPU 路径（v0.2.7，用户定案：采集渲染全 GPU 化提帧率）=====
+                    // v28.8 教训：同一 Image 先 wrap 后 planes 互斥（全零/缓冲失效）。本路径对 Image
+                    // 只 wrap 不碰 planes；planes 仅存在于校准期（CPU 路径）与烘焙小裁剪的 Canvas 读回
+                    // （目标是独立软件位图，不读 Image）。校色决策完成（vdSwapDecided!=null）后启用。
+                    val swapDecided = vdSwapDecided
+                    if (swapDecided != null && !vdGpuBroken) {
+                        try {
+                            val hb = img.hardwareBuffer
+                            val hwBmp = if (hb != null) {
+                                try { android.graphics.Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null }
+                            } else null
+                            if (hb != null && hwBmp != null) {
+                                hwPath = true
+                                // img+hb 都延迟 2 帧关闭（当前帧渲染+玻璃采样完成前缓冲必须存活；
+                                // 无论 wrap 是否自持引用，双份关闭均安全——refcount 兜底）
+                                val oldImg = vdImgRing[vdImgRingIdx]
+                                val oldHb = vdHbRing[vdImgRingIdx]
+                                vdImgRing[vdImgRingIdx] = img
+                                vdHbRing[vdImgRingIdx] = hb
+                                vdImgRingIdx = (vdImgRingIdx + 1) % vdImgRing.size
+                                try { oldImg?.close() } catch (_: Throwable) {}
+                                try { oldHb?.close() } catch (_: Throwable) {}
+                                // 通道校色透传（镜像滤镜 + 玻璃着色器 uSwap）
+                                main.post {
+                                    try { VDGuardActivity.instance?.setMirrorSwizzle(swapDecided) } catch (_: Throwable) {}
+                                    try { VDGuardActivity.instance?.vdGlass?.setSwap(swapDecided) } catch (_: Throwable) {}
+                                }
+                                // 烘焙到期：立即读回一个 1/4 裁剪（GPU→CPU 仅此一步，~2.6MB@8Hz），
+                                // 延迟读回会撞上生产者覆写缓冲，必须在本帧缓冲存活期内完成
+                                if (!vdBakeQueued) {
+                                    val halfHp = if (halfHeightPx > 0) halfHeightPx else hb.height / 2
+                                    val cropH = (halfHp * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfHp.coerceAtLeast(8))
+                                    val y0 = if (prefs.inverted) (hb.height - cropH).coerceAtLeast(0) else 0
+                                    val sw = Bitmap.createBitmap(hwBmp.width, cropH, Bitmap.Config.ARGB_8888)
+                                    try {
+                                        val p = if (swapDecided) {
+                                            vdSwizzlePaint ?: android.graphics.Paint().also {
+                                                it.colorFilter = android.graphics.ColorMatrixColorFilter(
+                                                    android.graphics.ColorMatrix(floatArrayOf(
+                                                        0f, 0f, 1f, 0f, 0f,
+                                                        1f, 0f, 0f, 0f, 0f,
+                                                        0f, 1f, 0f, 0f, 0f,
+                                                        0f, 0f, 0f, 1f, 0f)))
+                                                vdSwizzlePaint = it
+                                            }
+                                        } else bakeBilinear
+                                        android.graphics.Canvas(sw).drawBitmap(hwBmp,
+                                            android.graphics.Rect(0, y0, hwBmp.width, (y0 + cropH).coerceAtMost(hb.height)),
+                                            android.graphics.RectF(0f, 0f, sw.width.toFloat(), cropH.toFloat()), p)
+                                        vdBakeQueued = true
+                                        ensureVdGlassHandler().post {
+                                            try {
+                                                val blur = bakeGlassBlur(sw, cropH, 0, GlassCore.BLUR_CROP)
+                                                if (blur != null) main.post {
+                                                    try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
+                                                }
+                                            } catch (t: Throwable) {
+                                                android.util.Log.w("GlassPanel", "GPU烘焙失败: " + t.message)
+                                            } finally {
+                                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
+                                                try { sw.recycle() } catch (_: Throwable) {}
+                                            }
+                                        }
+                                    }
+                                    if (!vdLoggedFrames) {
+                                        vdLoggedFrames = true
+                                        ErrorLog.log("VD", "镜像首帧（GPU路径）" + hwBmp.width + "x" + hb.height)
+                                        startColorCalibration()
+                                    }
+                                    main.post {
+                                        try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
+                                        try { VDGuardActivity.instance?.vdGlass?.setRawFrame(hwBmp) } catch (_: Throwable) {}
+                                    }
+                                    // 镜像帧率诊断
+                                    vdHwCount++
+                                    val t0 = android.os.SystemClock.elapsedRealtime()
+                                    if (vdFpsLast == 0L) vdFpsLast = t0
+                                    else if (t0 - vdFpsLast >= 5000) {
+                                        ErrorLog.log("VD", "镜像帧率：" + (vdHwCount * 1000 / (t0 - vdFpsLast)) + "fps（5s " + vdHwCount + " 帧，GPU路径）")
+                                        vdHwCount = 0; vdFpsLast = t0
+                                    }
+                                    return@setOnImageAvailableListener
+                                }
+                            } else {
+                                // wrap 失败=GPU 路径不可用（同一帧不能再读 planes，会缓冲失效）→ 熔断跳帧
+                                try { hb?.close() } catch (_: Throwable) {}
+                                vdGpuBroken = true
+                                ErrorLog.warn("VD", "硬件位图 wrap 失败，GPU 路径熔断回退 CPU（本帧丢弃）")
+                                try { img.close() } catch (_: Throwable) {}
+                                return@setOnImageAvailableListener
                             }
-                            main.post {
-                                try { VDGuardActivity.instance?.render(hwBmp) } catch (_: Throwable) {}
-                            }
-                            // 镜像帧率诊断
-                            val t0 = android.os.SystemClock.elapsedRealtime()
-                            if (vdFpsLast == 0L) vdFpsLast = t0
-                            else if (t0 - vdFpsLast >= 5000) {
-                                ErrorLog.log("VD", "镜像帧率：" + (vdHwCount * 1000 / (t0 - vdFpsLast)) + "fps（5s " + vdHwCount + " 帧，硬件路径）")
-                                vdHwCount = 0; vdFpsLast = t0
-                            }
+                        } catch (t: Throwable) {
+                            vdGpuBroken = true
+                            ErrorLog.warn("VD", "GPU 路径异常，熔断回退 CPU: " + t.message)
+                            try { img.close() } catch (_: Throwable) {}
                             return@setOnImageAvailableListener
                         }
                     }
-                    // ===== CPU 回退路径（自检决定 swap）=====
+                    // ===== CPU 回退路径（校准期 or GPU 熔断；自检决定 swap）=====
                     val poolBuf = vdBufPool[vdBufIdx]
                     val rawBmp = imageToBitmap(img, poolBuf) ?: return@setOnImageAvailableListener
                     vdBufPool[vdBufIdx] = rawBmp
@@ -1599,10 +1674,11 @@ class GuardService : Service() {
                                 }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
-                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
+                            val cropH = (halfH * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfH.coerceAtLeast(8))
+                            val y0 = if (prefs.inverted) (bmp.height - cropH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, cropH, y0, GlassCore.BLUR_CROP)
                             if (blur != null) main.post {
-                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH) } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
@@ -1771,6 +1847,12 @@ class GuardService : Service() {
         vdLaunching = false
         try { vdPendingImg?.close() } catch (_: Throwable) {}
         vdPendingImg = null
+        for (i in vdImgRing.indices) {
+            try { vdImgRing[i]?.close() } catch (_: Throwable) {}
+            vdImgRing[i] = null
+            try { vdHbRing[i]?.close() } catch (_: Throwable) {}
+            vdHbRing[i] = null
+        }
         vdTaskId = -1
         vdActive = false
         main.post { closeVdGuard() }
@@ -1973,18 +2055,21 @@ class GuardService : Service() {
     // v28.20 的 68px 被用户判质量不合格，升档至 1/4 屏宽。
     private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
     /**
-     * v0.2.6 双层磨砂底图烘焙（虚拟屏玻璃专用，用户定案）：
-     *  - 磨砂层：1/4 采样（重磨砂区 26px 下足够），全面板裁剪，剖面 k=0.5→0.95 半径 26→0 烘进位图；
-     *  - 原样拷贝层不在此烘焙——直接引用每帧新鲜的镜像位图（setRawFrame），零拷贝；
-     *  - 融合：着色器在磨砂半径 4.6px→0px 段（面板 k 0.88→0.95）把两层混合，
+     * v0.2.7 双层磨砂底图烘焙（虚拟屏玻璃专用，用户定案）：
+     *  - 磨砂层：1/4 采样，只裁磨砂跨度（panel k 0..BLUR_CROP=0.52，含过渡区；
+     *    剖面 hold=0.35/span end=0.50/span——模糊区只占面板上半，清晰区占下半）；
+     *  - 原样拷贝层不在此烘焙——GPU 路径直接引用每帧硬件位图（setRawFrame），零拷贝；
+     *  - 融合：着色器在磨砂半径 6.9px→0px 段（面板 k 0.46→0.499）把两层混合，
      *    色散偏移采样融合后内容 → 色散全高连续；
-     *  - 节流：烘焙 120ms 缓冲（VD_BAKE_INTERVAL_MS），latest-wins，不阻塞采集。
+     *  - 节流：烘焙 120ms 缓冲（VD_BAKE_INTERVAL_MS），latest-wins，不阻塞采集；
+     *  - GPU 路径：烘焙源=采集线程当帧读回的小裁剪（延迟读回会撞生产者覆写）。
      */
-    private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
+    private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int, span: Float = 1f): Bitmap? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val dw = resources.displayMetrics.widthPixels
-            // v0.2.6 双层架构：磨砂层回到 1/4 采样（26px 重磨砂下足够，成本≈v28 的 ~50ms）；
+            // v0.2.7 双层架构：磨砂层 1/4 采样；裁剪只覆盖磨砂跨度（panel k 0..span，
+            // 剖面映射进裁剪：hold=0.35/span，end=0.50/span→裁剪底部半径归零），
             // 过渡带以下的清晰内容由原样拷贝层承担（每帧新鲜的镜像引用，着色器融合）
             val w = (dw / 4).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(8)
@@ -1994,7 +2079,8 @@ class GuardService : Service() {
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
             val rMaxWork = GlassCore.R_MAX_REF * (w / 1080f)
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
+                GlassCore.BLUR_HOLD / span, GlassCore.BLUR_END / span)
             work.setPixels(px, 0, w, 0, 0, w, h)
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)

@@ -107,6 +107,19 @@ class VDGuardActivity : Activity() {
         mirror.setImageBitmap(bmp)
     }
 
+    /** v0.2.7 GPU 路径：硬件位图不经 uiBuf 软件拷贝，通道校色改由镜像 ImageView colorFilter 承担 */
+    fun setMirrorSwizzle(on: Boolean) {
+        try {
+            mirror.colorFilter = if (on) android.graphics.ColorMatrixColorFilter(
+                android.graphics.ColorMatrix(floatArrayOf(
+                    0f, 0f, 1f, 0f, 0f,
+                    1f, 0f, 0f, 0f, 0f,
+                    0f, 1f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f))
+            ) else null
+        } catch (_: Throwable) {}
+    }
+
     /** 校准探针：前台宿主用 launchDisplayId 拉上虚拟屏（CPU 回退路径的字节序自检用） */
     fun launchProbeOnDisplay(displayId: Int) {
         try {

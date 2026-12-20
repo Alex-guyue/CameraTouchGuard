@@ -61,6 +61,7 @@ uniform float uBand;
 uniform float uDepth;
 uniform float uKB;
 uniform float uKS;
+uniform float uSwap;
 
 float sdPanel(float2 p, float w, float h) {
     float2 q = uInv > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
@@ -70,6 +71,12 @@ float sdPanel(float2 p, float w, float h) {
     float2 cr = float2(rr);
     float2 dv = abs(uv) - (hp - cr);
     return length(max(dv, float2(0.0))) + min(max(dv.x, dv.y), 0.0) - rr;
+}
+
+// 原样层采样（含通道校色：GPU 路径位图未做字节序纠正，与镜像 ImageView colorFilter 同源）
+half3 rawAt(float2 p) {
+    half3 c = uRaw.eval(p).rgb;
+    return uSwap > 0.5 ? half3(c.b, c.r, c.g) : c;
 }
 
 half4 main(float2 p) {
@@ -89,13 +96,14 @@ half4 main(float2 p) {
     float2 pr = clamp(p - base * 0.85, float2(0.0), uSize);
     float2 pg = clamp(p - base,        float2(0.0), uSize);
     float2 pb = clamp(p - base * 1.15, float2(0.0), uSize);
-    // 双层融合：磨砂半径 4.6px→0px 段（面板 k 0.88→0.95）混入原样层（同帧源无时间差）
-    float fm = 1.0 - smoothstep(0.88, 0.95, k);
-    half3 col = half3(mix(uRaw.eval(pr).r, uBlur.eval(pr).r, fm),
-                      mix(uRaw.eval(pg).g, uBlur.eval(pg).g, fm),
-                      mix(uRaw.eval(pb).b, uBlur.eval(pb).b, fm));
+    // 双层融合：磨砂半径 6.9px→0px 段（面板 k 0.46→0.499）混入原样层（同帧源无时间差），
+    // 模糊/清晰分界=BLUR_END(0.50)，其下全为原样层
+    float fm = 1.0 - smoothstep(0.46, 0.499, k);
+    half3 col = half3(mix(rawAt(pr).r, uBlur.eval(pr).r, fm),
+                      mix(rawAt(pg).g, uBlur.eval(pg).g, fm),
+                      mix(rawAt(pb).b, uBlur.eval(pb).b, fm));
     col = col * 1.08 + 0.024;
-    half3 bg = mix(uRaw.eval(p).rgb, uBlur.eval(p).rgb, fm);
+    half3 bg = mix(rawAt(p), uBlur.eval(p).rgb, fm);
     float edgeIn = clamp(dist_in / max(uBand, 1.0), 0.0, 1.0);
     half3 glass = mix(col, bg, edgeIn);
     float rim = exp(-pow(dist_in - 1.5, 2.0) / 4.0) * 0.55
@@ -154,6 +162,13 @@ half4 main(float2 p) {
     @Volatile private var rawBmp: Bitmap? = null
     fun setRawFrame(b: Bitmap) {
         rawBmp = b
+        glassView.invalidate()
+    }
+
+    /** 通道校色透传（GPU 路径硬件位图未经字节序纠正，着色器 rawAt 按 uSwap 翻转） */
+    @Volatile private var rawSwap = false
+    fun setSwap(on: Boolean) {
+        rawSwap = on
         glassView.invalidate()
     }
 
@@ -218,6 +233,7 @@ half4 main(float2 p) {
                 val panelTop = if (inverted) screenH - halfH else 0
                 rs.setFloatUniform("uKB", (loc[1] - panelTop) / halfH.toFloat())
                 rs.setFloatUniform("uKS", gh / halfH.toFloat())
+                rs.setFloatUniform("uSwap", if (rawSwap) 1f else 0f)
                 val gwv = gw.toFloat(); val ghv = gh.toFloat()
                 rs.setFloatUniform("uSize", gwv, ghv)
                 rs.setFloatUniform("uInv", if (inverted) 1f else 0f)
