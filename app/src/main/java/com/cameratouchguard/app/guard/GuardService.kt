@@ -186,6 +186,9 @@ class GuardService : Service() {
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
+    /** v0.2.6 磨砂烘焙缓冲节流：烘焙完成后延迟再放行下一帧（latest-wins），
+     *  把磨砂层更新率压到 ~8fps，为采集/渲染让路；用户定案允许 50~200ms 帧延迟 */
+    private val VD_BAKE_INTERVAL_MS = 120L
     private var bakeCount = 0
     private var vdBufIdx = 0
     @Volatile private var vdSwapKnown = false  // 持久化决策已加载
@@ -1534,16 +1537,19 @@ class GuardService : Service() {
                     val frame = uiBuf!!
                     main.post {
                         try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setRawFrame(frame) } catch (_: Throwable) {}
                         vdUiInFlight = false
                     }
                     vdPendingBmp = frame
                     if (!vdBakeQueued) {
                         vdBakeQueued = true
                         ensureVdGlassHandler().post {
-                            vdBakeQueued = false
                             val bmp = vdPendingBmp
                             vdPendingBmp = null
-                            if (bmp == null) return@post
+                            if (bmp == null) {
+                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
+                                return@post
+                            }
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (now - vdGlassLastSoftMs < 33) return@post
@@ -1600,6 +1606,9 @@ class GuardService : Service() {
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
+                        } finally {
+                            // v0.2.6 缓冲节流：无论烘焙成败/提前返回，延迟放行下一帧
+                            ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
                         }
                         }
                     }
@@ -1964,16 +1973,20 @@ class GuardService : Service() {
     // v28.20 的 68px 被用户判质量不合格，升档至 1/4 屏宽。
     private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
     /**
-     * v29.1 渐进磨砂底图烘焙（虚拟屏玻璃专用）：
-     *  - 裁剪=整个面板区域（k 0..1），剖面 k=0.5→0.95 半径 26→0 全部烘进位图——
-     *    清晰度渐变完全由模糊算法承担（用户定案），无 alpha 遮罩、无实时帧换源；
-     *  - 1/2 采样（用户上限，弃用 1/4+×2 上采样），放大由 GPU 双线性完成。
+     * v0.2.6 双层磨砂底图烘焙（虚拟屏玻璃专用，用户定案）：
+     *  - 磨砂层：1/4 采样（重磨砂区 26px 下足够），全面板裁剪，剖面 k=0.5→0.95 半径 26→0 烘进位图；
+     *  - 原样拷贝层不在此烘焙——直接引用每帧新鲜的镜像位图（setRawFrame），零拷贝；
+     *  - 融合：着色器在磨砂半径 4.6px→0px 段（面板 k 0.88→0.95）把两层混合，
+     *    色散偏移采样融合后内容 → 色散全高连续；
+     *  - 节流：烘焙 120ms 缓冲（VD_BAKE_INTERVAL_MS），latest-wins，不阻塞采集。
      */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val dw = resources.displayMetrics.widthPixels
-            val w = (dw / 2).coerceAtLeast(64)
+            // v0.2.6 双层架构：磨砂层回到 1/4 采样（26px 重磨砂下足够，成本≈v28 的 ~50ms）；
+            // 过渡带以下的清晰内容由原样拷贝层承担（每帧新鲜的镜像引用，着色器融合）
+            val w = (dw / 4).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(8)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),

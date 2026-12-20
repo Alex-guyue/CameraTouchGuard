@@ -47,16 +47,20 @@ class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
         private const val TAG = "GlassPanel"
 
         // AGSL v2：与 scripts/glass_liquid_lens_v2.agsl 同一物理模型（向内采样版）
-        // uBlur=渐进磨砂底图（GuardService 烘焙：面板 k=0.5→0.95 半径 26→0 已烘进位图，
-        // 清晰度渐变完全由模糊算法承担，无 alpha 遮罩、无第二内容源——v0.2.5.5 收尾）
+        // v0.2.6 双层架构（用户定案）：uBlur=磨砂层（1/4采样烘焙，剖面26→0），uRaw=原样拷贝层
+        // （每帧新鲜的镜像引用）。融合进色散管线：fm 按面板空间 k 计算（视图可能是胶囊，
+        // 不能按自身高度），RGB 色散偏移各自采样两层混合结果 → 色散全高连续、无色带断崖
         private const val SHADER_AGSL = """
 uniform shader uBlur;
+uniform shader uRaw;
 uniform float2 uSize;
 uniform float uInv;
 uniform float uScreenR;
 uniform float uCornerR;
 uniform float uBand;
 uniform float uDepth;
+uniform float uKB;
+uniform float uKS;
 
 float sdPanel(float2 p, float w, float h) {
     float2 q = uInv > 0.5 ? float2(p.x, h - 1.0 - p.y) : p;
@@ -71,6 +75,7 @@ float sdPanel(float2 p, float w, float h) {
 half4 main(float2 p) {
     float w = max(uSize.x, 1.0);
     float h = max(uSize.y, 1.0);
+    float k = uKB + (p.y / h) * uKS;
     float d = sdPanel(p, w, h);
     float dist_in = max(-d, 0.0);
     float e = 1.0;
@@ -84,9 +89,13 @@ half4 main(float2 p) {
     float2 pr = clamp(p - base * 0.85, float2(0.0), uSize);
     float2 pg = clamp(p - base,        float2(0.0), uSize);
     float2 pb = clamp(p - base * 1.15, float2(0.0), uSize);
-    half3 col = half3(uBlur.eval(pr).r, uBlur.eval(pg).g, uBlur.eval(pb).b);
+    // 双层融合：磨砂半径 4.6px→0px 段（面板 k 0.88→0.95）混入原样层（同帧源无时间差）
+    float fm = 1.0 - smoothstep(0.88, 0.95, k);
+    half3 col = half3(mix(uRaw.eval(pr).r, uBlur.eval(pr).r, fm),
+                      mix(uRaw.eval(pg).g, uBlur.eval(pg).g, fm),
+                      mix(uRaw.eval(pb).b, uBlur.eval(pb).b, fm));
     col = col * 1.08 + 0.024;
-    half3 bg = uBlur.eval(p).rgb;
+    half3 bg = mix(uRaw.eval(p).rgb, uBlur.eval(p).rgb, fm);
     float edgeIn = clamp(dist_in / max(uBand, 1.0), 0.0, 1.0);
     half3 glass = mix(col, bg, edgeIn);
     float rim = exp(-pow(dist_in - 1.5, 2.0) / 4.0) * 0.55
@@ -140,6 +149,14 @@ half4 main(float2 p) {
         glassView.invalidate()
     }
 
+    /** 原样拷贝层（每帧新鲜的镜像位图引用，零拷贝）：磨砂层之下铺底，
+     *  着色器在磨砂半径趋零段混入——两层同帧同源，承担过渡带以下的清晰内容与色散 */
+    @Volatile private var rawBmp: Bitmap? = null
+    fun setRawFrame(b: Bitmap) {
+        rawBmp = b
+        glassView.invalidate()
+    }
+
     private val shader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
         try {
             RuntimeShader(SHADER_AGSL.trimIndent()).also {
@@ -173,8 +190,10 @@ half4 main(float2 p) {
             if (gw <= 0 || gh <= 0) return
             if (gw != glassCurW || gh != glassCurH) { post { requestLayout() }; return }
             val blur = blurBmp
+            val raw = rawBmp
             val rs = shader
             if (blur == null || blur.isRecycled || blurBaseH <= 0 || rs == null) return
+            if (raw == null || raw.isRecycled || halfH <= 0) return
             try {
                 // uBlur：磨砂图（覆盖 screenY ∈ mapTop..mapTop+blurBaseH，宽=全屏）
                 // BitmapShader 局部矩阵是"位图→画布"方向（采样取 M⁻¹）：
@@ -189,6 +208,16 @@ half4 main(float2 p) {
                 mx.postTranslate(-loc[0].toFloat(), (mapTop - loc[1]).toFloat())
                 bsBlur.setLocalMatrix(mx)
                 rs.setInputBuffer("uBlur", bsBlur)
+                // uRaw：原样拷贝层=全屏镜像 1:1（每帧新鲜，零拷贝）
+                val bsRaw = android.graphics.BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val mxR = android.graphics.Matrix()
+                mxR.setTranslate(-loc[0].toFloat(), -loc[1].toFloat())
+                bsRaw.setLocalMatrix(mxR)
+                rs.setInputBuffer("uRaw", bsRaw)
+                // 过渡带用面板空间 k（视图可能是胶囊/子区域，不能按自身高度算，否则会误切）
+                val panelTop = if (inverted) screenH - halfH else 0
+                rs.setFloatUniform("uKB", (loc[1] - panelTop) / halfH.toFloat())
+                rs.setFloatUniform("uKS", gh / halfH.toFloat())
                 val gwv = gw.toFloat(); val ghv = gh.toFloat()
                 rs.setFloatUniform("uSize", gwv, ghv)
                 rs.setFloatUniform("uInv", if (inverted) 1f else 0f)
