@@ -196,14 +196,16 @@ half4 main(float2 p) {
             if (live == null || live.isRecycled) return
             try {
                 // uBlur：磨砂图（覆盖 screenY ∈ mapTop..mapTop+blurBaseH，宽=全屏）
+                // BitmapShader 局部矩阵是"位图→画布"方向（采样取 M⁻¹）：
+                // 底图像素 u ↔ 屏幕 (loc + p)·(bw/screenW) ⇒ M = scale(screenW/bw) · translate(-loc.x, mapTop-loc.y)
+                // v0.2.5.3 曾误写正方向 scale(bw/screenW)：渲染被缩半挤在左上角（用户截图实证），本次修正
                 getLocationOnScreen(loc)
-                val sx = blur.width / screenW.toFloat()
-                val sy = blur.height / blurBaseH.toFloat()
+                val bw = blur.width.toFloat(); val bh = blur.height.toFloat()
                 val mapTop = if (inverted) screenH - blurBaseH else 0
                 val bsBlur = android.graphics.BitmapShader(blur, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                 val mx = android.graphics.Matrix()
-                mx.setScale(sx, sy)
-                mx.postTranslate(loc[0] * sx, (loc[1] - mapTop) * sy)
+                mx.setScale(screenW / bw, blurBaseH / bh)
+                mx.postTranslate(-loc[0].toFloat(), (mapTop - loc[1]).toFloat())
                 bsBlur.setLocalMatrix(mx)
                 // uLive：全屏实时帧 1:1（与镜像同源）
                 val bsLive = android.graphics.BitmapShader(live, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
