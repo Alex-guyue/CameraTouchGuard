@@ -19,6 +19,8 @@ object GlassCore {
     const val BLUR_END = 0.95f
     /** 定稿满模糊半径（px，以 1080 宽屏为基准，按屏宽等比缩放） */
     const val R_MAX_REF = 26f
+    /** 磨砂烘焙跨度（面板高度比例）：k 超过它改采实时帧（衔接带像素级对齐） */
+    const val FROST_SPAN = 0.68f
 
     fun smoothstep(e0: Float, e1: Float, x: Float): Float {
         var t = (x - e0) / Math.max(e1 - e0, 1e-6f)
@@ -26,11 +28,12 @@ object GlassCore {
         return t * t * (3f - 2f * t)
     }
 
-    /** 逐行模糊半径剖面：hold 前恒 rMax，hold→end 线性衰减到 0（用户定稿：线性降低模糊度） */
-    fun radiusAt(k: Float, hold: Float, end: Float, rMax: Float): Float {
+    /** 逐行模糊半径剖面：hold 前恒 rMax，hold→end 从 rMax 线性衰减到 rEnd（默认 0） */
+    fun radiusAt(k: Float, hold: Float, end: Float, rMax: Float, rEnd: Float = 0f): Float {
         if (k <= hold) return rMax
-        if (k >= end) return 0f
-        return rMax * (1f - (k - hold) / (end - hold))
+        if (k >= end) return rEnd
+        val t = (k - hold) / (end - hold)
+        return rMax + (rEnd - rMax) * t
     }
 
     /** 单向盒式模糊（滑动窗口 O(1)/像素，边界夹紧不吸黑）。argb=打包像素 */
@@ -83,8 +86,9 @@ object GlassCore {
         boxBlurPass(tmp, dst, w, h, r, false)
     }
 
-    /** 渐进式逐行高斯：12 级模糊 + 逐行插值（等价 GPU 连续半径采样），就地写回 argb */
-    fun progressiveGaussian(argb: IntArray, w: Int, h: Int, rMax: Float, hold: Float, end: Float) {
+    /** 渐进式逐行高斯：12 级模糊 + 逐行插值（等价 GPU 连续半径采样），就地写回 argb。
+     *  rEnd=终止半径（默认 0=完全清晰；磨砂跨度烘焙时传面板 k=span 处的实际半径） */
+    fun progressiveGaussian(argb: IntArray, w: Int, h: Int, rMax: Float, hold: Float, end: Float, rEnd: Float = 0f) {
         val L = 12
         val lv = Array(L) { IntArray(0) }
         val tmp = IntArray(w * h)
@@ -94,7 +98,7 @@ object GlassCore {
             gaussian(argb, tmp, lv[i], w, h, rMax * i / (L - 1))
         }
         for (y in 0 until h) {
-            val rr = radiusAt(y.toFloat() / h, hold, end, rMax)
+            val rr = radiusAt(y.toFloat() / h, hold, end, rMax, rEnd)
             val idx = (rr / Math.max(rMax, 1e-6f) * (L - 1)).coerceIn(0f, (L - 1).toFloat())
             val i0 = idx.toInt(); val i1 = Math.min(i0 + 1, L - 1)
             val w1 = idx - i0; val w0 = 1f - w1

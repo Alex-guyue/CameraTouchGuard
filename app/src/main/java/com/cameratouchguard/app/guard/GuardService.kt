@@ -1534,6 +1534,7 @@ class GuardService : Service() {
                     val frame = uiBuf!!
                     main.post {
                         try { VDGuardActivity.instance?.render(frame) } catch (_: Throwable) {}
+                        try { VDGuardActivity.instance?.vdGlass?.setLiveFrame(frame) } catch (_: Throwable) {}
                         vdUiInFlight = false
                     }
                     vdPendingBmp = frame
@@ -1593,10 +1594,11 @@ class GuardService : Service() {
                                 }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                            val y0 = if (prefs.inverted) (bmp.height - halfH).coerceAtLeast(0) else 0
-                            val blur = bakeGlassBlur(bmp, halfH.coerceIn(8, bmp.height), y0)
+                            val frostH = (halfH * GlassCore.FROST_SPAN).toInt().coerceIn(8, halfH.coerceAtLeast(8))
+                            val y0 = if (prefs.inverted) (bmp.height - frostH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, frostH, y0)
                             if (blur != null) main.post {
-                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, halfH) } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, frostH) } catch (_: Throwable) {}
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
@@ -1963,30 +1965,36 @@ class GuardService : Service() {
     // v28.13-19 实证：本机 RenderEffect 三种层形态均输出 alpha=0（红块探针），GPU 层管线弃用。
     // v28.20 的 68px 被用户判质量不合格，升档至 1/4 屏宽。
     private val bakeBilinear = Paint(Paint.FILTER_BITMAP_FLAG)
+    /**
+     * v29.1 磨砂底图烘焙（虚拟屏玻璃专用）：
+     *  - 只烘焙磨砂跨度 k<FROST_SPAN（0.68）：衔接带以下由着色器直接采实时帧，像素级对齐、零延迟鬼影；
+     *  - 1/2 采样（用户上限，弃用 1/4+×2 上采样）；
+     *  - 剖面映射进裁剪内：hold=0.5/span，烘焙底半径=R(span)≈16px——底图内永不出锐，杜绝延迟锐利内容。
+     */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int): Bitmap? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
-            val density = resources.displayMetrics.density
             val dw = resources.displayMetrics.widthPixels
-            val w = (dw / 4).coerceAtLeast(64)
+            val w = (dw / 2).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(8)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),
                 android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
             val px = IntArray(w * h)
             work.getPixels(px, 0, w, 0, 0, w, h)
-            val rMaxWork = GlassCore.R_MAX_REF * (w / 1080f)
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
+            val s = w / 1080f
+            val rMaxWork = GlassCore.R_MAX_REF * s
+            val rEndFull = GlassCore.R_MAX_REF *
+                (1f - (GlassCore.FROST_SPAN - GlassCore.BLUR_HOLD) / (GlassCore.BLUR_END - GlassCore.BLUR_HOLD))
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
+                GlassCore.BLUR_HOLD / GlassCore.FROST_SPAN, 1f, rEndFull * s)
             work.setPixels(px, 0, w, 0, 0, w, h)
-            val out = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
-            Canvas(out).drawBitmap(work, null, android.graphics.RectF(0f, 0f, out.width.toFloat(), out.height.toFloat()), bakeBilinear)
-            try { work.recycle() } catch (_: Throwable) {}
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)
-                android.util.Log.i("GlassPanel", "微图烘焙 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + out.width + "x" + out.height)
-            out
+                android.util.Log.i("GlassPanel", "磨砂烘焙 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
+            work
         } catch (t: Throwable) {
-            android.util.Log.w("GlassPanel", "微图烘焙异常: " + t.message)
+            android.util.Log.w("GlassPanel", "磨砂烘焙异常: " + t.message)
             null
         }
     }
