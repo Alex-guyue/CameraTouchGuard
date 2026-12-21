@@ -1524,7 +1524,7 @@ class GuardService : Service() {
                                                 // 自适应节流：烘焙耗时计入周期（目标 16ms≈60fps 磨砂层）
                                                 val dur = android.os.SystemClock.elapsedRealtime() - bt0
                                                 ensureVdGlassHandler().postDelayed({ vdBakeQueued = false },
-                                                    max(4L, VD_BAKE_TARGET_MS - dur))
+                                                    Math.max(4L, VD_BAKE_TARGET_MS - dur))
                                                 try { sw.recycle() } catch (_: Throwable) {}
                                             }
                                         }
@@ -1698,7 +1698,7 @@ class GuardService : Service() {
                             // v0.2.8 自适应节流：烘焙耗时计入周期（无论成败/提前返回都放行）
                             val dur = android.os.SystemClock.elapsedRealtime() - bt0
                             ensureVdGlassHandler().postDelayed({ vdBakeQueued = false },
-                                max(4L, VD_BAKE_TARGET_MS - dur))
+                                Math.max(4L, VD_BAKE_TARGET_MS - dur))
                         }
                         }
                     }
