@@ -86,10 +86,11 @@ object GlassCore {
         boxBlurPass(tmp, dst, w, h, r, false)
     }
 
-    /** 渐进式逐行高斯：12 级模糊 + 逐行插值（等价 GPU 连续半径采样），就地写回 argb。
+    /** 渐进式逐行高斯：多级模糊 + 逐行插值（等价 GPU 连续半径采样），就地写回 argb。
      *  rEnd=终止半径（默认 0=完全清晰；磨砂跨度烘焙时传面板 k=span 处的实际半径） */
     fun progressiveGaussian(argb: IntArray, w: Int, h: Int, rMax: Float, hold: Float, end: Float, rEnd: Float = 0f) {
-        val L = 12
+        // v0.2.8：12→6 级——行间线性插值保证连续，26px 模糊下级差不可见；烘焙耗时减半（60fps 磨砂区的前提）
+        val L = 6
         val lv = Array(L) { IntArray(0) }
         val tmp = IntArray(w * h)
         lv[0] = argb.clone()

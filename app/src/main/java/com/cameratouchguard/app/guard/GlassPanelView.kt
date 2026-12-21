@@ -172,6 +172,15 @@ half4 main(float2 p) {
         glassView.invalidate()
     }
 
+    // ---- v0.2.8 提帧率：着色器/矩阵按位图引用缓存，绘制路径零分配 ----
+    // 原先每帧 new 2 个 BitmapShader + 2 个 Matrix（120Hz 下 ~480 次分配/秒 + GPU shader 重绑）
+    private var blurShader: android.graphics.BitmapShader? = null
+    private var blurShaderKey: Bitmap? = null
+    private var rawShader: android.graphics.BitmapShader? = null
+    private var rawShaderKey: Bitmap? = null
+    private val mxBlur = android.graphics.Matrix()
+    private val mxRaw = android.graphics.Matrix()
+
     private val shader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
         try {
             RuntimeShader(SHADER_AGSL.trimIndent()).also {
@@ -217,17 +226,25 @@ half4 main(float2 p) {
                 getLocationOnScreen(loc)
                 val bw = blur.width.toFloat(); val bh = blur.height.toFloat()
                 val mapTop = if (inverted) screenH - blurBaseH else 0
-                val bsBlur = android.graphics.BitmapShader(blur, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                val mx = android.graphics.Matrix()
-                mx.setScale(screenW / bw, blurBaseH / bh)
-                mx.postTranslate(-loc[0].toFloat(), (mapTop - loc[1]).toFloat())
-                bsBlur.setLocalMatrix(mx)
+                if (blurShaderKey !== blur) {
+                    blurShader = android.graphics.BitmapShader(blur, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    blurShaderKey = blur
+                }
+                val bsBlur = blurShader!!
+                mxBlur.reset()
+                mxBlur.setScale(screenW / bw, blurBaseH / bh)
+                mxBlur.postTranslate(-loc[0].toFloat(), (mapTop - loc[1]).toFloat())
+                bsBlur.setLocalMatrix(mxBlur)
                 rs.setInputBuffer("uBlur", bsBlur)
-                // uRaw：原样拷贝层=全屏镜像 1:1（每帧新鲜，零拷贝）
-                val bsRaw = android.graphics.BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                val mxR = android.graphics.Matrix()
-                mxR.setTranslate(-loc[0].toFloat(), -loc[1].toFloat())
-                bsRaw.setLocalMatrix(mxR)
+                // uRaw：原样拷贝层=全屏镜像 1:1（每帧新鲜，零拷贝）；硬件位图引用每帧变化→shader 仅换引用
+                if (rawShaderKey !== raw) {
+                    rawShader = android.graphics.BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    rawShaderKey = raw
+                }
+                val bsRaw = rawShader!!
+                mxRaw.reset()
+                mxRaw.setTranslate(-loc[0].toFloat(), -loc[1].toFloat())
+                bsRaw.setLocalMatrix(mxRaw)
                 rs.setInputBuffer("uRaw", bsRaw)
                 // 过渡带用面板空间 k（视图可能是胶囊/子区域，不能按自身高度算，否则会误切）
                 val panelTop = if (inverted) screenH - halfH else 0

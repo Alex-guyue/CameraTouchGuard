@@ -186,9 +186,10 @@ class GuardService : Service() {
     // v28.20：最新帧优先（任一时刻最多一个排队微图烘焙，延迟=单次烘焙耗时≈几 ms）
     @Volatile private var vdPendingBmp: Bitmap? = null
     @Volatile private var vdBakeQueued = false
-    /** v0.2.6 磨砂烘焙缓冲节流：烘焙完成后延迟再放行下一帧（latest-wins），
-     *  把磨砂层更新率压到 ~8fps，为采集/渲染让路；用户定案允许 50~200ms 帧延迟 */
-    private val VD_BAKE_INTERVAL_MS = 120L
+    /** v0.2.8 磨砂烘焙目标周期：按烘焙实际耗时自适应补偿（release=max(4, 16-耗时)），
+     *  磨砂层 ~60fps（CPU 物理上限；120 帧需 GPU 离屏管线，本机 RenderEffect 有设备级 bug）。
+     *  26px 模糊下 60fps 与 120fps 视觉无差；原样层/镜像仍跟满设备刷新率 */
+    private val VD_BAKE_TARGET_MS = 16L
     /** v0.2.7 GPU 路径：img 延迟 2 帧关闭环形槽（渲染与玻璃采样完成前缓冲必须存活），
      *  maxImages=4 → 生产者仍有 2 槽可用不阻塞 */
     private val vdImgRing = arrayOfNulls<android.media.Image>(2)
@@ -1456,7 +1457,8 @@ class GuardService : Service() {
                 var hwPath = false
                 try {
                     val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - vdLastDecode < 8) return@setOnImageAvailableListener  // 8ms≈全帧处理；acquireLatestImage 天然去重
+                    // v0.2.8：8→4ms——120Hz vsync 周期 8.33ms，8ms 阈值会偶发丢 vsync；acquireLatestImage 天然去重
+                    if (now - vdLastDecode < 4) return@setOnImageAvailableListener
                     vdLastDecode = now
                     // ===== 硬件缓冲路径（首选）：GPU 按缓冲区自带格式解读 → 零拷贝/零字节序假设（修概率性偏色）=====
                     // ===== GPU 路径（v0.2.7，用户定案：采集渲染全 GPU 化提帧率）=====
@@ -1510,6 +1512,7 @@ class GuardService : Service() {
                                             android.graphics.RectF(0f, 0f, sw.width.toFloat(), cropH.toFloat()), p)
                                         vdBakeQueued = true
                                         ensureVdGlassHandler().post {
+                                            val bt0 = android.os.SystemClock.elapsedRealtime()
                                             try {
                                                 val blur = bakeGlassBlur(sw, cropH, 0, GlassCore.BLUR_CROP)
                                                 if (blur != null) main.post {
@@ -1518,7 +1521,10 @@ class GuardService : Service() {
                                             } catch (t: Throwable) {
                                                 android.util.Log.w("GlassPanel", "GPU烘焙失败: " + t.message)
                                             } finally {
-                                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
+                                                // 自适应节流：烘焙耗时计入周期（目标 16ms≈60fps 磨砂层）
+                                                val dur = android.os.SystemClock.elapsedRealtime() - bt0
+                                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false },
+                                                    max(4L, VD_BAKE_TARGET_MS - dur))
                                                 try { sw.recycle() } catch (_: Throwable) {}
                                             }
                                         }
@@ -1627,12 +1633,13 @@ class GuardService : Service() {
                             val bmp = vdPendingBmp
                             vdPendingBmp = null
                             if (bmp == null) {
-                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
+                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_TARGET_MS)
                                 return@post
                             }
+                            val bt0 = android.os.SystemClock.elapsedRealtime()
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
-                            if (now - vdGlassLastSoftMs < 33) return@post
+                            if (now - vdGlassLastSoftMs < 16) return@post
                             vdGlassLastSoftMs = now
                             vdGlassFrames++
                             if (vdGlassFrames <= 5 || (vdGlassFrames <= 120 && vdGlassFrames % 10 == 0) || vdGlassFrames % 300 == 0) {
@@ -1688,8 +1695,10 @@ class GuardService : Service() {
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
                         } finally {
-                            // v0.2.6 缓冲节流：无论烘焙成败/提前返回，延迟放行下一帧
-                            ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, VD_BAKE_INTERVAL_MS)
+                            // v0.2.8 自适应节流：烘焙耗时计入周期（无论成败/提前返回都放行）
+                            val dur = android.os.SystemClock.elapsedRealtime() - bt0
+                            ensureVdGlassHandler().postDelayed({ vdBakeQueued = false },
+                                max(4L, VD_BAKE_TARGET_MS - dur))
                         }
                         }
                     }
@@ -2066,7 +2075,7 @@ class GuardService : Service() {
      *  - 原样拷贝层不在此烘焙——GPU 路径直接引用每帧硬件位图（setRawFrame），零拷贝；
      *  - 融合：着色器在磨砂半径 6.9px→0px 段（面板 k 0.46→0.499）把两层混合，
      *    色散偏移采样融合后内容 → 色散全高连续；
-     *  - 节流：烘焙 120ms 缓冲（VD_BAKE_INTERVAL_MS），latest-wins，不阻塞采集；
+     *  - 节流：自适应烘焙周期（VD_BAKE_TARGET_MS=16ms≈60fps 磨砂区），latest-wins，不阻塞采集；
      *  - GPU 路径：烘焙源=采集线程当帧读回的小裁剪（延迟读回会撞生产者覆写）。
      */
     private fun bakeGlassBlur(soft: Bitmap, cropH: Int, y0: Int, span: Float = 1f): Bitmap? {
