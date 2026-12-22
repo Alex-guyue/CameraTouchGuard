@@ -666,14 +666,19 @@ class GuardService : Service() {
                         ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
                         return@Thread
                     }
-                    // v0.2.8g 用户实测定案：相机进程已在运行（主屏残留）时拉入 VD 必黑屏——
-                    // 预览引擎/Surface 绑死原 display，任务搬移后不重新出画（触摸有震动=活着但不渲染）。
-                    // 先 force-stop 保证冷启动上 VD；未运行则此命令无副作用。
-                    try {
-                        ShellRunner.exec("am force-stop $pkg")
-                        ErrorLog.log("VD", "已停止 $pkg 旧进程（确保VD冷启动出画）")
-                    } catch (_: Throwable) {}
-                    try { Thread.sleep(150) } catch (_: Throwable) {}
+                    // v0.2.8i 条件化清进程（用户实证修正 0.2.8g）：
+                    //  - 相机进程从未运行 → 直接冷启动拉入 VD，历史上 2~7s 出画，绝不多此一举；
+                    //  - 相机进程已在运行（主屏残留）→ 拉入 VD 必黑屏（预览 Surface 绑死原 display），
+                    //    此时才 force-stop，并等 500ms 让 AMS 清完任务记录再拉（150ms 太急，Flyme
+                    //    相机引擎被杀后重启初始化极慢，是"冷启动长时间黑屏"的元凶）。
+                    val pidOut = try { ShellRunner.exec("pidof $pkg")?.trim() ?: "" } catch (_: Throwable) { "" }
+                    if (pidOut.isNotBlank()) {
+                        try {
+                            ShellRunner.exec("am force-stop $pkg")
+                            ErrorLog.log("VD", "相机进程在运行(pid=$pidOut)→force-stop 后冷启动上VD")
+                        } catch (_: Throwable) {}
+                        try { Thread.sleep(500) } catch (_: Throwable) {}
+                    }
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
                     val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
                     if (!comp.contains("/")) {
