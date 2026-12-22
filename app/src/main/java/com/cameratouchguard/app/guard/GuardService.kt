@@ -639,10 +639,12 @@ class GuardService : Service() {
                 releaseProjection()
                 vdLaunching = true
                 Thread {
-                    // v0.2.8c 串行拆旧：上一场会话必须先完全拆除（含 force-stop 旧应用）再建新屏/直启——
-                    // 否则旧会话的 force-stop 落在新直启之后，把刚拉起的相机杀掉（"点开即闪退"根因之一）
-                    if (vdActive || vdDisplayId > 0) teardownVirtualDisplay()
-                    setupVirtualDisplay(moveCurrent = false)
+                    // v0.2.8f 持生命周期锁：先完全拆旧（含 force-stop 旧应用、releaseVirtualDisplay）
+                    // 再建新屏/直启——拆建互斥，杜绝"旧释放落在新创建之后"的竞争
+                    synchronized(vdLifecycleLock) {
+                        if (vdActive || vdDisplayId > 0) teardownVirtualDisplayLocked()
+                        setupVirtualDisplay(moveCurrent = false)
+                    }
                     if (!vdActive) {
                         vdLaunching = false
                         ErrorLog.warn("VD", "虚拟屏启动失败：建屏未就绪（见上方建屏诊断）")
@@ -1842,7 +1844,16 @@ class GuardService : Service() {
         }
     }
 
-    private fun teardownVirtualDisplay() {
+    /** v0.2.8f 生命周期串行锁：teardown 与 setup 必须互斥——并行时旧 teardown 的
+     *  releaseVirtualDisplay/vdOwned.release() 可能落在新 setup 的 createVirtualDisplay
+     *  之后，把新屏杀掉（"渲染几秒后卡死/黑屏，相机还活着"的竞争根因） */
+    private val vdLifecycleLock = Any()
+
+    private fun teardownVirtualDisplay() = synchronized(vdLifecycleLock) {
+        teardownVirtualDisplayLocked()
+    }
+
+    private fun teardownVirtualDisplayLocked() {
         android.util.Log.i("GlassPanel", "拆解虚拟屏开始 state=" + state + " vdTaskId=" + vdTaskId + " vdAppPkg=" + vdAppPkg)
         stopVdAppWatch()
         try {
@@ -1914,10 +1925,15 @@ class GuardService : Service() {
         }, 1200)
     }
 
+    /** v0.2.8f 存活宿主判定：finishing/destroyed 的 instance 不算数——退出后立刻重开时
+     *  旧实例尚未 onDestroy，若据此跳过拉起，新会话将没有镜像宿主（重开必黑屏根因） */
+    private fun liveVdHost(): VDGuardActivity? =
+        VDGuardActivity.instance?.takeIf { !it.isFinishing && !it.isDestroyed }
+
     /** 启动全屏透传宿主：镜像 SurfaceView + 流体云控件（Activity 内） */
     private fun launchVdGuard() {
         try {
-            if (VDGuardActivity.instance != null) {
+            if (liveVdHost() != null) {
                 ErrorLog.log("VD", "宿主 Activity 已在前台路径启动，跳过服务侧拉起")
             } else {
                 // 服务侧后台拉起：shell am start（Flyme 可能静默拦截，严格校验输出）
@@ -1938,7 +1954,7 @@ class GuardService : Service() {
             Thread {
                 var n = 0
                 var retried = false
-                while (VDGuardActivity.instance == null && n < 30) {
+                while (liveVdHost() == null && n < 30) {
                     Thread.sleep(100); n++
                     if (n == 15 && !retried && ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
                         retried = true
@@ -1947,7 +1963,7 @@ class GuardService : Service() {
                         ErrorLog.log("VD", "宿主补拉：am start 输出：" + out2.take(140).replace("\n", " | "))
                     }
                 }
-                val act = VDGuardActivity.instance
+                val act = liveVdHost()
                 if (act == null) {
                     ErrorLog.warn("VD", "宿主 Activity 未就绪（镜像可能不显示，触摸转发仍工作）")
                 }
@@ -2034,7 +2050,7 @@ class GuardService : Service() {
                             val topPkg = topRec?.let {
                                 Regex("([\\w.]+)/(?:[\\w.$]+)").find(it)?.groupValues?.get(1)
                             }
-                            if (!vdCamMovedOut && topPkg != null && vdAppPkg != null &&
+                            if (!vdCamMovedOut && vdAppEverOnVd && topPkg != null && vdAppPkg != null &&
                                 topPkg != vdAppPkg && topPkg != packageName && vdTaskId > 0) {
                                 vdCamMovedOut = true
                                 val back = ShellRunner.exec("am move-task $vdTaskId 0")
@@ -2214,6 +2230,8 @@ class GuardService : Service() {
             } catch (t: Throwable) {
                 ErrorLog.err("VD", "退出宿主后转主界面失败", t)
             }
+            // v0.2.8f：立即刷新主界面 FAB 工作状态（teardown 的空闲 stopSelf 有 1.2s 延迟）
+            GuardBus.notifyUi()
         }
     }
 
