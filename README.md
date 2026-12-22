@@ -1,8 +1,8 @@
 # 相机防误触 (CameraTouchGuard)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm_NC_1.0.0-blue.svg)](LICENSE)
-[![Commercial Use: Requires Author's Permission](https://img.shields.io/badge/商用-需作者书面授权-red.svg)](LICENSE)
-[![Authorized Commercial: AGPL-3.0 Open Source Required](https://img.shields.io/badge/授权商用-强制AGPL--3.0开源-green.svg)](LICENSE)
+[![Commercial Use: Requires Author's Permission](https://img.shields.io/badge/Commercial_Use-Requires_Permission-red.svg)](LICENSE)
+[![Authorized Commercial: AGPL-3.0 Open Source Required](https://img.shields.io/badge/Authorized_Commercial-AGPL--3.0_Required-green.svg)](LICENSE)
 [![CI](https://github.com/Alex-guyue/CameraTouchGuard/actions/workflows/build.yml/badge.svg)](https://github.com/Alex-guyue/CameraTouchGuard/actions/workflows/build.yml)
 
 手掌盖住上半屏时自动屏蔽触摸、防止相机误触的 Android 应用。**仅面向 Android 16（API 36）**，使用 Material 3 设计语言，界面默认中文。
