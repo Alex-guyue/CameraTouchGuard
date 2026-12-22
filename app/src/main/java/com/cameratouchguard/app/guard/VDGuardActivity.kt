@@ -65,31 +65,9 @@ class VDGuardActivity : Activity() {
         }
         setContentView(root)
         instance = this
-        probeScreenCorner()
-    }
-
-    /** v28.26：屏幕物理圆角三级探测——系统 RoundedCorner insets > dumpsys display(shell) > 7mm 估算（GlassPanelView 默认） */
-    private fun probeScreenCorner() {
-        Thread {
-            var r = -1f
-            var src = "none"
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= 31) {
-                    val rc = window.decorView.rootWindowInsets
-                        .getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)
-                    if (rc != null && rc.radius > 0) { r = rc.radius.toFloat(); src = "insets" }
-                }
-            } catch (_: Throwable) {}
-            if (r <= 0) try {
-                // VD 窗口的 insets 可能不含物理屏圆角——shell 直接问显示服务（Shizuku/Root 可用时）
-                val out = ShellRunner.exec("dumpsys display | grep -i corner")
-                val m = Regex("cornerRadiusTopLeft\\D*(\\d+)").find(out ?: "")
-                    ?: Regex("roundedCornerRadius\\D*(\\d+)").find(out ?: "")
-                if (m != null && m.groupValues[1].toFloat() > 0) { r = m.groupValues[1].toFloat(); src = "dumpsys" }
-            } catch (_: Throwable) {}
-            android.util.Log.i("GlassPanel", "屏幕圆角来源=$src r=" + if (r > 0) "${r}px" else "未获取→用估算值")
-            if (r > 0) runOnUiThread { try { vdGlass.setScreenCornerPx(r) } catch (_: Throwable) {} }
-        }.start()
+        // v0.2.8d 用户定案：屏幕圆角不再运行时估算/注入（三级探测曾输出"来源=none→估算值"，
+        // 动态值与面板内部圆角不同心 1~3px）——直接写死估算值 108px，见 GlassPanelView.screenCornerPx
+        android.util.Log.i("GlassPanel", "屏幕圆角=写死108px（用户定案，不做运行时估算）")
     }
 
     private var mirrorLogged = false
@@ -257,6 +235,15 @@ class VDGuardActivity : Activity() {
         // HOME/切换应用 => 守护解除（与悬浮窗版"前台不在名单即退出"语义一致）
         if (isFinishing) return
         GuardService.instance?.onVdGuardClosed()
+    }
+
+    /** v0.2.8c 用户主动退出（返回手势/返回键；拉入后台多任务不算）：
+     *  先杀虚拟屏内应用（防"退出很久之后闪入相机"）+ 拆会话，再转 APP 主界面 */
+    override fun onBackPressed() {
+        try {
+            if (GuardService.instance != null) GuardService.instance?.onUserExitVd()
+        } catch (_: Throwable) {}
+        super.onBackPressed()
     }
 
     override fun onDestroy() {

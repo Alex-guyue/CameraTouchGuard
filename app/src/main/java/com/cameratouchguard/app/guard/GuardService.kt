@@ -633,13 +633,15 @@ class GuardService : Service() {
                 }
             }
             ACTION_VD_LAUNCH -> {
-                // v0.2.3.6：虚拟屏 = 独立业务（按钮唯一入口，与守护服务武装无关，不需要前台检测）。
-                // 先收掉浮动守护与投影实时模糊流（两业务互斥：VD 期间只允许 VD 采集流，杜绝双流卡顿），
-                // 不进守护状态机（state 保持 IDLE），只建 VD + 宿主 + 玻璃胶囊。
+                // v0.2.8c 会话代际：新会话建立即递增，作废旧会话的一切在途监测/回调
+                vdSessionGen++
                 if (state != STATE_IDLE) disarmAll()
                 releaseProjection()
                 vdLaunching = true
                 Thread {
+                    // v0.2.8c 串行拆旧：上一场会话必须先完全拆除（含 force-stop 旧应用）再建新屏/直启——
+                    // 否则旧会话的 force-stop 落在新直启之后，把刚拉起的相机杀掉（"点开即闪退"根因之一）
+                    if (vdActive || vdDisplayId > 0) teardownVirtualDisplay()
                     setupVirtualDisplay(moveCurrent = false)
                     if (!vdActive) {
                         vdLaunching = false
@@ -1997,24 +1999,56 @@ class GuardService : Service() {
     private var vdAppEverOnVd = false
     private var vdExitReported = false
     private var vdRelaunchCount = 0
+    // v0.2.8c 会话代际守卫（修"点开即闪退/首次黑屏/胶囊无模糊"三合一根因）：
+    // 监测线程是裸 Thread，removeCallbacks 终止不了已起飞的线程——旧会话的监测线程
+    // 跑到新会话头上，拿着旧 vdAppEverOnVd=true 误判"应用已退出"→ 自动重拉/拆解
+    // 与新会话竞态。一切监测动作必须先校验代际+displayId。
+    @Volatile private var vdWatchGen = 0
+    @Volatile private var vdSessionGen = 0
+    @Volatile private var vdCamMovedOut = false
 
     private fun startVdAppWatch() {
+        vdWatchGen++
+        val gen = vdWatchGen
+        val disp = vdDisplayId
+        val launchMs = android.os.SystemClock.elapsedRealtime()
         vdAppEverOnVd = false
         vdExitReported = false
+        vdRelaunchCount = 0
+        vdCamMovedOut = false
         val r = object : Runnable {
             override fun run() {
-                if (!vdActive || vdDisplayId <= 0) return
+                if (gen != vdWatchGen || !vdActive || vdDisplayId <= 0 || vdDisplayId != disp) return
                 Thread {
                     try {
                         val dump = ShellRunner.exec("dumpsys activity activities") ?: ""
+                        // dumpsys 回来时可能已换会话——先校验再行动
+                        if (gen != vdWatchGen || !vdActive || vdDisplayId != disp) return@Thread
                         val sec = Regex("Display #" + vdDisplayId + " .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL)
                             .find(dump)?.value ?: ""
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
                         if (hasTask) {
+                            // v0.2.8c 相机内启动其他应用：镜像本就跟随 VD 内容显示其他应用；
+                            // 把相机任务移出虚拟屏（move-task 到主屏后台，不杀进程），腾清 VD 栈
+                            val topRec = Regex("ActivityRecord\\{[^}]*\\}").find(sec)?.value
+                            val topPkg = topRec?.let {
+                                Regex("([\\w.]+)/(?:[\\w.$]+)").find(it)?.groupValues?.get(1)
+                            }
+                            if (!vdCamMovedOut && topPkg != null && vdAppPkg != null &&
+                                topPkg != vdAppPkg && topPkg != packageName && vdTaskId > 0) {
+                                vdCamMovedOut = true
+                                val back = ShellRunner.exec("am move-task $vdTaskId 0")
+                                ErrorLog.log("VD", "相机启动了其他应用($topPkg)→相机任务移出虚拟屏 " +
+                                    (if (back.isNotBlank()) "OK" else "命令失败"))
+                                return@Thread
+                            }
                             if (!vdAppEverOnVd) android.util.Log.i("GlassPanel", "VD应用在位: " + vdAppPkg)
                             vdAppEverOnVd = true
                             vdExitReported = false
                         } else if (vdAppEverOnVd && !vdExitReported) {
+                            // v0.2.8c 启动宽限窗：会话建立后 6s 内的"退出"大概率是建屏/直启未完成，
+                            // 直接忽略（旧逻辑此时误判→重拉→与真实启动竞态→黑屏/闪退）
+                            if (android.os.SystemClock.elapsedRealtime() - launchMs < 6000) return@Thread
                             vdExitReported = true
                             android.util.Log.i("GlassPanel", "VD应用已退出虚拟屏 state=" + state)
                             val dbg = "虚拟屏内应用已退出\n\n" +
@@ -2031,6 +2065,8 @@ class GuardService : Service() {
                                 android.util.Log.i("GlassPanel", "VD应用退出→自动重拉(第" + vdRelaunchCount + "次)")
                                 Thread {
                                     try {
+                                        // 代际校验：重拉执行时若已换会话/拆除，放弃（防止杀/拉竞态）
+                                        if (gen != vdWatchGen || !vdActive || vdDisplayId != disp) return@Thread
                                         val out = ShellRunner.exec("cmd package resolve-activity --brief " + pkg) ?: ""
                                         val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
                                         if (comp.contains("/")) {
@@ -2042,6 +2078,7 @@ class GuardService : Service() {
                                 vdWatchHandler.postDelayed({
                                     Thread {
                                         try {
+                                            if (gen != vdWatchGen || !vdActive || vdDisplayId != disp) return@Thread
                                             val dump2 = ShellRunner.exec("dumpsys activity activities") ?: ""
                                             val sec2 = Regex("Display #" + vdDisplayId + " .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL).find(dump2)?.value ?: ""
                                             if (sec2.contains("TaskRecord") || sec2.contains("ActivityRecord")) {
@@ -2062,7 +2099,7 @@ class GuardService : Service() {
         android.util.Log.i("GlassPanel", "VD应用监测启动 displayId=" + vdDisplayId)
     }
 
-    private fun stopVdAppWatch() { vdWatchHandler.removeCallbacksAndMessages(null) }
+    private fun stopVdAppWatch() { vdWatchGen++; vdWatchHandler.removeCallbacksAndMessages(null) }
 
     // v28.21：级联烘焙——270px 工作图高斯（≈79K 像素，10-25ms，latest-wins 锁延迟）→ 540px 双线性上采样；放大到视图尺寸由 GPU 完成。
     // v28.13-19 实证：本机 RenderEffect 三种层形态均输出 alpha=0（红块探针），GPU 层管线弃用。
@@ -2154,6 +2191,29 @@ class GuardService : Service() {
             }
             releaseProjection()
             GuardBus.notifyUi()
+        }
+    }
+
+    /** v0.2.8c 用户主动退出宿主（返回手势/返回键；多任务/Home 走 onStop 不算）：
+     *  1) 立即经 Shizuku 杀掉虚拟屏内应用进程（teardown 内 force-stop）——否则相机滞留
+     *     虚拟屏后台，稍后自动释放时闪回前台（用户实测"退出很久之后闪入相机"）；
+     *  2) 拆解虚拟屏会话；
+     *  3) 宿主 Activity 不滞留后台，转换成 APP 主界面。 */
+    fun onUserExitVd() {
+        val pkg = vdAppPkg
+        ErrorLog.log("VD", "用户主动退出宿主→杀掉 $pkg + 拆解会话 + 转APP主界面")
+        if (vdActive || vdLaunching || vdDisplayId > 0) {
+            Thread { teardownVirtualDisplay() }.start()
+        }
+        main.post {
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+            } catch (t: Throwable) {
+                ErrorLog.err("VD", "退出宿主后转主界面失败", t)
+            }
         }
     }
 

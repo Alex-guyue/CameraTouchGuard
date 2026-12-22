@@ -124,8 +124,10 @@ half4 main(float2 p) {
     var lensDepthPx = 140f
     var cornerRadiusPx = 34f * dp
 
-    /** 手机物理屏幕圆角（px）。默认 7mm 估算；setScreenCornerPx 注入实测值（insets/dumpsys） */
-    var screenCornerPx = 7.0f / 25.4f * context.resources.displayMetrics.xdpi
+    /** 手机物理屏幕圆角（px）。v0.2.8d 写死 108px；setScreenCornerPx 保留兼容但不再被调用 */
+    // v0.2.8d 用户定案：写死本机估算值（原式 7/25.4*xdpi≈107.99981，取整 108），
+    // 不再运行时估算/注入——动态值与面板内部圆角不同心（四角 1~3px 偏差）
+    var screenCornerPx = 108f
         private set
     fun setScreenCornerPx(px: Float) {
         if (px <= 0) return
@@ -212,7 +214,13 @@ half4 main(float2 p) {
             // 与玻璃帧交替=组件闪烁；v29 着色器开销低(~12次SDF+5次采样)，每帧全绘
             val gw = width; val gh = height
             if (gw <= 0 || gh <= 0) return
-            if (gw != glassCurW || gh != glassCurH) { post { requestLayout() }; return }
+            if (gw != glassCurW || gh != glassCurH) {
+                post { requestLayout() }
+                // v0.2.8c 布局不变则系统不会主动重绘——必须排一帧动画重绘，否则模糊到位后
+                // 停在早退分支，胶囊永不渲染（触摸才会触发下一次 invalidate 的根因之一）
+                postInvalidateOnAnimation()
+                return
+            }
             val blur = blurBmp
             val raw = rawBmp
             val rs = shader
