@@ -1,5 +1,10 @@
 # 相机防误触 (CameraTouchGuard)
 
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm_NC_1.0.0-blue.svg)](LICENSE)
+[![Commercial Use: Requires Author's Permission](https://img.shields.io/badge/商用-需作者书面授权-red.svg)](LICENSE)
+[![Authorized Commercial: AGPL-3.0 Open Source Required](https://img.shields.io/badge/授权商用-强制AGPL--3.0开源-green.svg)](LICENSE)
+[![CI](https://github.com/Alex-guyue/CameraTouchGuard/actions/workflows/build.yml/badge.svg)](https://github.com/Alex-guyue/CameraTouchGuard/actions/workflows/build.yml)
+
 手掌盖住上半屏时自动屏蔽触摸、防止相机误触的 Android 应用。**仅面向 Android 16（API 36）**，使用 Material 3 设计语言，界面默认中文。
 
 ![logo](app/src/main/res/drawable/ic_app_logo.xml)
@@ -72,3 +77,10 @@ app/src/main/java/com/cameratouchguard/app/
 │   └── ForegroundAccessibilityService.kt
 └── overlay/DynamicIslandView.kt  # 灵动岛动画
 ```
+
+## 许可 License
+
+本项目采用双许可模式（详见 [LICENSE](LICENSE)）：
+
+- **非商业使用**：PolyForm Noncommercial 1.0.0 —— 自由使用、修改、分发；
+- **商业使用**：须经作者书面授权，且授权后的商用版本必须以 **AGPL-3.0** 开源（含服务端源码），保留原版权声明。
