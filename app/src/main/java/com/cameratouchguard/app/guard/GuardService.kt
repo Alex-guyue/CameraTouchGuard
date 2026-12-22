@@ -658,6 +658,14 @@ class GuardService : Service() {
                         ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
                         return@Thread
                     }
+                    // v0.2.8g 用户实测定案：相机进程已在运行（主屏残留）时拉入 VD 必黑屏——
+                    // 预览引擎/Surface 绑死原 display，任务搬移后不重新出画（触摸有震动=活着但不渲染）。
+                    // 先 force-stop 保证冷启动上 VD；未运行则此命令无副作用。
+                    try {
+                        ShellRunner.exec("am force-stop $pkg")
+                        ErrorLog.log("VD", "已停止 $pkg 旧进程（确保VD冷启动出画）")
+                    } catch (_: Throwable) {}
+                    try { Thread.sleep(150) } catch (_: Throwable) {}
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
                     val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
                     if (!comp.contains("/")) {
@@ -2042,6 +2050,17 @@ class GuardService : Service() {
                         if (gen != vdWatchGen || !vdActive || vdDisplayId != disp) return@Thread
                         val sec = Regex("Display #" + vdDisplayId + " .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL)
                             .find(dump)?.value ?: ""
+                        // v0.2.8g 相机"长时间不操作→点击唤醒相机"窗口会跳回主屏覆盖用户界面：
+                        // 检测到相机任务出现在主屏(display 0)顶部 → force-stop，随后由退出检测自动重拉回 VD
+                        val sec0 = Regex("Display #0 .*?(?=\\nDisplay #|\\z)", RegexOption.DOT_MATCHES_ALL)
+                            .find(dump)?.value ?: ""
+                        val pkg0 = Regex("ActivityRecord\\{[^}]*\\}").find(sec0)?.value
+                            ?.let { Regex("([\\w.]+)/(?:[\\w.$]+)").find(it)?.groupValues?.get(1) }
+                        if (vdAppEverOnVd && pkg0 != null && pkg0 == vdAppPkg && vdAppPkg != packageName) {
+                            ShellRunner.exec("am force-stop " + vdAppPkg)
+                            ErrorLog.log("VD", "相机任务跳回主屏顶部→force-stop（防覆盖主屏，稍后自动重拉回VD）")
+                            return@Thread
+                        }
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
                         if (hasTask) {
                             // v0.2.8c 相机内启动其他应用：镜像本就跟随 VD 内容显示其他应用；
