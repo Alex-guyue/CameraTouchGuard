@@ -633,6 +633,14 @@ class GuardService : Service() {
                 }
             }
             ACTION_VD_LAUNCH -> {
+                // v0.2.8h 防抖：黑屏期用户连点会堆叠多轮 teardown+setup+直启（"系统跳转三四道、
+                // 相机与虚拟屏反复拉扯"）。2.5s 内的重复请求直接忽略。
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (nowMs - lastVdLaunchMs < 2500) {
+                    ErrorLog.log("VD", "防抖：忽略 2.5s 内重复的虚拟屏启动请求")
+                    return START_STICKY
+                }
+                lastVdLaunchMs = nowMs
                 // v0.2.8c 会话代际：新会话建立即递增，作废旧会话的一切在途监测/回调
                 vdSessionGen++
                 if (state != STATE_IDLE) disarmAll()
@@ -1651,7 +1659,14 @@ class GuardService : Service() {
                             val bt0 = android.os.SystemClock.elapsedRealtime()
                         try {
                             val now = android.os.SystemClock.elapsedRealtime()
-                            if (now - vdGlassLastSoftMs < 16) return@post
+                            if (now - vdGlassLastSoftMs < 16) {
+                                // v0.2.8h 关键修复：节流早退必须放行 vdBakeQueued！
+                                // 旧代码 return@post 跳过了 finally 的复位——烘焙链从此永久卡死：
+                                // 磨砂不再更新（糊住启动时的黑帧）、探针停摆（探针只在烘焙路径打印）、
+                                // 胶囊模糊要靠触摸的偶发复位才"活过来"。放行后下一帧重新排队。
+                                ensureVdGlassHandler().postDelayed({ vdBakeQueued = false }, 8)
+                                return@post
+                            }
                             vdGlassLastSoftMs = now
                             vdGlassFrames++
                             if (vdGlassFrames <= 5 || (vdGlassFrames <= 120 && vdGlassFrames % 10 == 0) || vdGlassFrames % 300 == 0) {
@@ -2030,6 +2045,7 @@ class GuardService : Service() {
     @Volatile private var vdWatchGen = 0
     @Volatile private var vdSessionGen = 0
     @Volatile private var vdCamMovedOut = false
+    @Volatile private var lastVdLaunchMs = 0L
 
     private fun startVdAppWatch() {
         vdWatchGen++
