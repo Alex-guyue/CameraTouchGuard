@@ -1,5 +1,21 @@
 Copyright (c) 2026 Alex-guyue
 
+# 开源许可 License
+
+版权所有 © 2026 Alex-guyue (https://github.com/Alex-guyue)
+
+本项目采用**双许可模式**：默认非商业许可，商业使用须经作者授权且强制开源。
+
+## 一、默认许可：非商业使用 —— PolyForm Noncommercial 1.0.0
+
+任何人可以**自由地**使用、复制、修改本项目，并再分发其源码或二进制，只要用途是**非商业目的**——
+个人学习、研究、爱好项目、慈善/教育/公共安全/环保/政府机构使用等均属允许范围，无需付费、无需征得同意，
+但分发时必须随附本许可文本（或上方官方 URL）。
+
+以下为该许可的英文法律原文（SPDX 官方文本，与 https://polyformproject.org/licenses/noncommercial/1.0.0 一致）：
+
+```
+
 # PolyForm Noncommercial License 1.0.0
 
 <https://polyformproject.org/licenses/noncommercial/1.0.0>
@@ -131,3 +147,30 @@ software under these terms.
 
 **Use** means anything you do with the software requiring one
 of your licenses.
+```
+
+## 二、商业使用许可（Commercial License）
+
+未经作者**事先书面授权**，禁止任何以商业利益或金钱补偿为主要目的的使用（"商业使用"，
+包括但不限于：出售、付费服务、集成进商业产品、闭源商业部署）。
+
+获得作者书面授权后的商业使用，附带以下**强制性开源条款**（承袭 GNU AGPL-3.0）：
+
+1. 基于本项目的一切商用衍生版本（含修改、二次开发、作为组件集成），必须以
+   **GNU AGPL-3.0 或更高版本**向其全部用户公开完整对应源代码——
+   通过网络提供服务时，服务端的修改源码同样必须公开；
+2. 必须保留原始版权声明（Copyright © 2026 Alex-guyue）及本许可说明；
+3. 不得以任何其他协议对上述部分闭源或施加额外限制。
+
+商业授权咨询：GitHub Issues 或 @Alex-guyue。
+
+## 三、English Summary
+
+- **Default license**: PolyForm Noncommercial 1.0.0 — free to use, modify and
+  redistribute for any noncommercial purpose, with notice.
+- **Commercial use** requires prior written permission from the author.
+- **Authorized commercial use** MUST be released under **GNU AGPL-3.0 or later**
+  (including source of server-side modifications), retaining the original notices.
+
+> 说明：若本中文说明与 PolyForm Noncommercial 1.0.0 英文原文存在歧义，以英文原文为准。
+> 中文部分仅约束"商业使用授权"条款，属于作者保留权利的授权政策，不改变 PolyForm 原文授予的权利。
