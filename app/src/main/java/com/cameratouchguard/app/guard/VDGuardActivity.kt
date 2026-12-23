@@ -84,16 +84,107 @@ class VDGuardActivity : Activity() {
     private var backCb: android.window.OnBackInvokedCallback? = null
 
     private fun registerBackExit() {
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            try {
+                // v0.2.8j 预测性返回动画：OnBackAnimationCallback 拿到手势进度，
+                // 活动被系统收缩的同时叠一层"松手归还相机到主屏"提示（透明度跟随进度）
+                val cb = object : android.window.OnBackInvokedCallback,
+                    android.window.OnBackAnimationCallback {
+                    override fun onBackStarted(backEvent: android.window.BackEvent) {
+                        setBackHintProgress(0f)
+                    }
+                    override fun onBackProgress(backEvent: android.window.BackEvent) {
+                        setBackHintProgress(backEvent.progress)
+                    }
+                    override fun onBackInvoked() { handleUserBackExit() }
+                    override fun onBackCancelled() { setBackHintProgress(-1f) }
+                }
+                backCb = cb
+                onBackInvokedDispatcher?.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+            } catch (t: Throwable) {
+                android.util.Log.w("GlassPanel", "预测性返回注册失败: " + t.message)
+            }
+        } else if (android.os.Build.VERSION.SDK_INT == 33) {
             try {
                 val cb = android.window.OnBackInvokedCallback { handleUserBackExit() }
                 backCb = cb
                 onBackInvokedDispatcher?.registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
-            } catch (t: Throwable) {
-                android.util.Log.w("GlassPanel", "OnBackInvokedCallback 注册失败: " + t.message)
-            }
+            } catch (_: Throwable) {}
         }
+    }
+
+    /** 返回手势提示层（图标+文案，明示"继续滑动=相机归还主屏"） */
+    private var backHint: android.view.View? = null
+
+    private fun ensureBackHint() {
+        if (backHint != null) return
+        val dp = resources.displayMetrics.density
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            setPadding(28 * dp.toInt(), 24 * dp.toInt(), 28 * dp.toInt(), 24 * dp.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xCC14161A.toInt())
+                cornerRadius = 22 * dp
+            }
+            addView(android.widget.ImageView(this@VDGuardActivity).apply {
+                setImageResource(android.R.drawable.ic_menu_camera)
+                colorFilter = android.graphics.PorterDuffColorFilter(
+                    0xFFFFFFFF.toInt(), android.graphics.PorterDuff.Mode.SRC_ATOP)
+                val lp = android.widget.LinearLayout.LayoutParams(56 * dp.toInt(), 56 * dp.toInt())
+                lp.gravity = android.view.Gravity.CENTER_HORIZONTAL
+                layoutParams = lp
+            })
+            addView(android.widget.TextView(this@VDGuardActivity).apply {
+                text = "松手 · 相机归还主屏"
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 16f
+                val lp = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT)
+                lp.topMargin = 12 * dp.toInt()
+                layoutParams = lp
+            })
+            addView(android.widget.TextView(this@VDGuardActivity).apply {
+                text = "继续滑动完成返回"
+                setTextColor(0xB3FFFFFF.toInt())
+                textSize = 12f
+                val lp = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT)
+                lp.topMargin = 4 * dp.toInt()
+                layoutParams = lp
+            })
+        }
+        val layer = android.widget.FrameLayout(this).apply {
+            gravity = android.view.Gravity.CENTER
+            isClickable = false
+            isFocusable = false
+            visibility = android.view.View.GONE
+            addView(box, android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        backHint = layer
+        rootLayout.addView(layer, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT))
+        layer.elevation = 40 * dp
+    }
+
+    /** p∈0..1 跟随手势；-1=取消隐藏 */
+    private fun setBackHintProgress(p: Float) {
+        try {
+            if (p < 0f) { backHint?.visibility = android.view.View.GONE; return }
+            ensureBackHint()
+            val v = backHint ?: return
+            v.alpha = (0.25f + 0.75f * p).coerceIn(0f, 1f)
+            v.scaleX = 0.86f + 0.14f * p
+            v.scaleY = 0.86f + 0.14f * p
+            v.visibility = android.view.View.VISIBLE
+        } catch (_: Throwable) {}
     }
 
     private fun unregisterBackExit() {

@@ -2052,7 +2052,7 @@ class GuardService : Service() {
     @Volatile private var vdCamMovedOut = false
     @Volatile private var lastVdLaunchMs = 0L
     // v0.2.8j 画面冻结自愈：相机任务在位但采集帧停止（Flyme 相机首启偶发冻结不出画）
-    @Volatile private var vdLastWatchHb = 0L
+    @Volatile private var vdLastWatchHb = 0
     @Volatile private var vdStallSince = 0L
     @Volatile private var vdStallHealed = false
 
