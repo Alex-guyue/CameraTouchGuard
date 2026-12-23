@@ -93,7 +93,7 @@ class VDGuardActivity : Activity() {
                     override fun onBackStarted(backEvent: android.window.BackEvent) {
                         setBackHintProgress(0f)
                     }
-                    override fun onBackProgress(backEvent: android.window.BackEvent) {
+                    override fun onBackProgressed(backEvent: android.window.BackEvent) {
                         setBackHintProgress(backEvent.progress)
                     }
                     override fun onBackInvoked() { handleUserBackExit() }
@@ -159,13 +159,13 @@ class VDGuardActivity : Activity() {
             })
         }
         val layer = android.widget.FrameLayout(this).apply {
-            gravity = android.view.Gravity.CENTER
             isClickable = false
             isFocusable = false
             visibility = android.view.View.GONE
             addView(box, android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT))
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER))
         }
         backHint = layer
         rootLayout.addView(layer, android.widget.FrameLayout.LayoutParams(
