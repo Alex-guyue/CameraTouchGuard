@@ -102,6 +102,8 @@ class VDGuardActivity : Activity() {
                 backCb = cb
                 onBackInvokedDispatcher?.registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+                // v0.2.8k 日志补盲：注册结果必须可见——否则"回调没armed"这种静默故障无法排查
+                android.util.Log.i("GlassPanel", "预测性返回回调已注册(API34+动画进度)")
             } catch (t: Throwable) {
                 android.util.Log.w("GlassPanel", "预测性返回注册失败: " + t.message)
             }
@@ -111,6 +113,7 @@ class VDGuardActivity : Activity() {
                 backCb = cb
                 onBackInvokedDispatcher?.registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+                android.util.Log.i("GlassPanel", "返回回调已注册(API33 无动画进度)")
             } catch (_: Throwable) {}
         }
     }

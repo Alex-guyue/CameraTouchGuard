@@ -90,6 +90,17 @@ object ErrorLog {
             } catch (_: Throwable) {
             }
         }
+        // v0.2.8k 架构修复：ErrorLog 此前只落内存环+文件，logcat 完全看不到——
+        // 用户 `logcat -s GlassPanel` 时直启/退出/自愈等关键消息全部缺失，历次误判来源。
+        // 现同步镜像到 logcat（logcat 里堆栈取首行+消息，文件里保留完整栈）。
+        try {
+            val pri = when (level) {
+                "W" -> android.util.Log.WARN
+                "E" -> android.util.Log.ERROR
+                else -> android.util.Log.INFO
+            }
+            android.util.Log.println(pri, tag, if (t != null) "$msg | ${t.javaClass.simpleName}: ${t.message ?: "?"}" else msg)
+        } catch (_: Throwable) {}
     }
 
     fun dump(): String = synchronized(lock) { buf.joinToString("\n") }

@@ -669,7 +669,10 @@ class GuardService : Service() {
                     // v0.2.8k 启动矩阵定案（09:12 三连测实证）：带 force-stop+500ms 静置的启动
                     // 全部成功；不杀（相机从未运行，i 版第 1 次）→ Flyme 相机冻结零帧黑屏；
                     // 150ms 静置（g 版）→ 黑屏。故无条件杀 + 600ms 静置再冷启动上 VD。
-                    try { ShellRunner.exec("am force-stop $pkg") } catch (_: Throwable) {}
+                    try {
+                        ShellRunner.exec("am force-stop $pkg")
+                        ErrorLog.log("VD", "已force-stop $pkg 并静置600ms→冷启动上VD")
+                    } catch (_: Throwable) {}
                     try { Thread.sleep(600) } catch (_: Throwable) {}
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
                     val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
@@ -1431,6 +1434,18 @@ class GuardService : Service() {
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
                 vdFrameHb++
                 if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) android.util.Log.i("GlassPanel", "VD监听心跳#" + vdFrameHb)
+                // v0.2.8k 烘焙链停滞看门狗：每300帧(≈5s)核对一次模糊底图交付计数——
+                // 帧流动但模糊停更（queued卡死/节流失放行）时输出完整管线状态，不再依赖探针沉默间接推断
+                if (vdFrameHb % 300 == 0) {
+                    val cp = vdBlurCheckpoint
+                    if (cp >= 0 && vdBlurArrived == cp) {
+                        android.util.Log.w("GlassPanel",
+                            "烘焙链停滞诊断: frames=$vdFrameHb blurArrives=$vdBlurArrived " +
+                            "queued=$vdBakeQueued gpuBroken=$vdGpuBroken calibHold=$vdCalibHold " +
+                            "swap=${vdSwapDecided != null} inFlight=$vdUiInFlight")
+                    }
+                    vdBlurCheckpoint = vdBlurArrived
+                }
                 // ===== v0.2.4.1 GPU 直采分支（路线一）：HARDWARE 零拷贝，永不读 planes（双访问互斥）=====
                 val hb = try { img.hardwareBuffer } catch (_: Throwable) { null }
                 val hwBmp = if (hb != null) try { Bitmap.wrapHardwareBuffer(hb, null) } catch (_: Throwable) { null } else null
@@ -1533,6 +1548,7 @@ class GuardService : Service() {
                                             try {
                                                 val blur = bakeGlassBlur(sw, cropH, 0, GlassCore.BLUR_CROP)
                                                 if (blur != null) main.post {
+                                                    vdBlurArrived++
                                                     try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
                                                 }
                                             } catch (t: Throwable) {
@@ -1714,6 +1730,7 @@ class GuardService : Service() {
                             val y0 = if (prefs.inverted) (bmp.height - cropH).coerceAtLeast(0) else 0
                             val blur = bakeGlassBlur(bmp, cropH, y0, GlassCore.BLUR_CROP)
                             if (blur != null) main.post {
+                                vdBlurArrived++
                                 try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
                             }
                         } catch (t: Throwable) {
@@ -2047,6 +2064,9 @@ class GuardService : Service() {
     @Volatile private var vdLastWatchHb = 0
     @Volatile private var vdStallSince = 0L
     @Volatile private var vdStallHealCount = 0
+    // v0.2.8k 烘焙链停滞看门狗：帧在流动但模糊底图停止更新（此前此类卡死只能靠探针沉默间接推断）
+    @Volatile private var vdBlurArrived = 0L
+    @Volatile private var vdBlurCheckpoint = -1L
 
     private fun startVdAppWatch() {
         vdWatchGen++
@@ -2060,6 +2080,7 @@ class GuardService : Service() {
         vdLastWatchHb = vdFrameHb
         vdStallSince = 0L
         vdStallHealCount = 0
+        vdBlurCheckpoint = -1L
         val r = object : Runnable {
             override fun run() {
                 if (gen != vdWatchGen || !vdActive || vdDisplayId <= 0 || vdDisplayId != disp) return

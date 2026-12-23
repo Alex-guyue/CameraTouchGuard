@@ -110,15 +110,21 @@ class ShellService : IShellService.Stub() {
     override fun releaseVirtualDisplay(): Boolean = synchronized(vdLock) { releaseVirtualDisplayInternal() }
 
     private fun releaseVirtualDisplayInternal(): Boolean {
+        val hadFallback = vdFallback != null
+        val hadToken = vdToken != null
         try { vdFallback?.release() } catch (_: Throwable) {}
         vdFallback = null
-        val token = vdToken ?: return false
+        val token = vdToken ?: run {
+            Log.i(TAG, "虚拟屏释放: 无持屏(兜底=$hadFallback token=$hadToken)")
+            return false
+        }
         return try {
             val cls = Class.forName("android.view.SurfaceControl")
             val destroy = cls.getDeclaredMethod("destroyDisplay", IBinder::class.java)
             destroy.isAccessible = true
             destroy.invoke(null, token)
             vdToken = null
+            Log.i(TAG, "虚拟屏已释放(SurfaceControl旧路径)")
             true
         } catch (t: Throwable) {
             Log.e(TAG, "releaseVirtualDisplay 失败", t)

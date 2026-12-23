@@ -207,6 +207,16 @@ half4 main(float2 p) {
         private var drawTick = 0L
         private var frameCount = 0L
         private var fpsLast = 0L
+        // v0.2.8k 日志补盲：早退分支静默曾是 halfH=0 胶囊无模糊 bug 潜伏数周的根源——
+        // 限频输出早退原因（每 500 次一条），确保渲染门控状态在 logcat 可见
+        private var earlySkipN = 0L
+
+        private fun logEarlySkip(reason: String) {
+            earlySkipN++
+            if (earlySkipN % 500 == 1L) {
+                Log.w(TAG, "玻璃早退#$earlySkipN 原因=$reason halfH=$halfH blur=${blurBmp != null} raw=${rawBmp != null} mode=$mode")
+            }
+        }
 
         override fun onDraw(canvas: Canvas) {
             val t0 = SystemClock.elapsedRealtime()
@@ -218,6 +228,7 @@ half4 main(float2 p) {
                 post { requestLayout() }
                 // v0.2.8c 布局不变则系统不会主动重绘——必须排一帧动画重绘，否则模糊到位后
                 // 停在早退分支，胶囊永不渲染（触摸才会触发下一次 invalidate 的根因之一）
+                logEarlySkip("几何不匹配 gw=$gw glassCurW=$glassCurW gh=$gh glassCurH=$glassCurH")
                 postInvalidateOnAnimation()
                 return
             }
@@ -230,9 +241,13 @@ half4 main(float2 p) {
                 if (raw != null && !raw.isRecycled && halfH > 0) {
                     canvas.drawColor(0x8C101318.toInt())
                 }
+                logEarlySkip(if (rs == null) "无AGSL着色器" else "模糊底图未到达")
                 return
             }
-            if (raw == null || raw.isRecycled || halfH <= 0) return
+            if (raw == null || raw.isRecycled || halfH <= 0) {
+                logEarlySkip(if (halfH <= 0) "halfH=$halfH(未初始化!)" else "raw缺失")
+                return
+            }
             try {
                 // uBlur：磨砂图（覆盖 screenY ∈ mapTop..mapTop+blurBaseH，宽=全屏）
                 // BitmapShader 局部矩阵是"位图→画布"方向（采样取 M⁻¹）：
