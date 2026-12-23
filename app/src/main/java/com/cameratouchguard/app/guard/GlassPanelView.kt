@@ -224,7 +224,14 @@ half4 main(float2 p) {
             val blur = blurBmp
             val raw = rawBmp
             val rs = shader
-            if (blur == null || blur.isRecycled || blurBaseH <= 0 || rs == null) return
+            if (blur == null || blur.isRecycled || blurBaseH <= 0 || rs == null) {
+                // v0.2.8j 首帧行为：模糊底图未到达时画暗色磨砂底，不再透出锐利镜像
+                //（玻璃视图已 clipToOutline，画布自动裁剪成胶囊/面板形体）
+                if (raw != null && !raw.isRecycled && halfH > 0) {
+                    canvas.drawColor(0x8C101318.toInt())
+                }
+                return
+            }
             if (raw == null || raw.isRecycled || halfH <= 0) return
             try {
                 // uBlur：磨砂图（覆盖 screenY ∈ mapTop..mapTop+blurBaseH，宽=全屏）

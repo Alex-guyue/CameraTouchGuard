@@ -2051,6 +2051,10 @@ class GuardService : Service() {
     @Volatile private var vdSessionGen = 0
     @Volatile private var vdCamMovedOut = false
     @Volatile private var lastVdLaunchMs = 0L
+    // v0.2.8j 画面冻结自愈：相机任务在位但采集帧停止（Flyme 相机首启偶发冻结不出画）
+    @Volatile private var vdLastWatchHb = 0L
+    @Volatile private var vdStallSince = 0L
+    @Volatile private var vdStallHealed = false
 
     private fun startVdAppWatch() {
         vdWatchGen++
@@ -2061,6 +2065,9 @@ class GuardService : Service() {
         vdExitReported = false
         vdRelaunchCount = 0
         vdCamMovedOut = false
+        vdLastWatchHb = vdFrameHb
+        vdStallSince = 0L
+        vdStallHealed = false
         val r = object : Runnable {
             override fun run() {
                 if (gen != vdWatchGen || !vdActive || vdDisplayId <= 0 || vdDisplayId != disp) return
@@ -2083,6 +2090,31 @@ class GuardService : Service() {
                             return@Thread
                         }
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
+                        // v0.2.8j 画面冻结自愈：任务在位但 12s 无任何新帧（心跳计数不前进）→
+                        // 杀掉冻结的相机重拉一次（每会话最多 1 次）
+                        if (hasTask && vdAppEverOnVd) {
+                            val hbNow = vdFrameHb
+                            if (hbNow == vdLastWatchHb) {
+                                if (vdStallSince == 0L) vdStallSince = android.os.SystemClock.elapsedRealtime()
+                                else if (!vdStallHealed &&
+                                    android.os.SystemClock.elapsedRealtime() - vdStallSince > 12000 && vdAppPkg != null) {
+                                    vdStallHealed = true
+                                    ErrorLog.warn("VD", "相机在位但12s零帧(冻结)→自愈:force-stop重拉")
+                                    try {
+                                        ShellRunner.exec("am force-stop " + vdAppPkg)
+                                        Thread.sleep(500)
+                                        val outR = ShellRunner.exec("cmd package resolve-activity --brief " + vdAppPkg)
+                                        val compR = outR.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+                                        if (compR.contains("/")) {
+                                            ShellRunner.exec("am start --display $vdDisplayId -n $compR")
+                                        }
+                                    } catch (_: Throwable) {}
+                                }
+                            } else {
+                                vdStallSince = 0L
+                                vdLastWatchHb = hbNow
+                            }
+                        }
                         if (hasTask) {
                             // v0.2.8c 相机内启动其他应用：镜像本就跟随 VD 内容显示其他应用；
                             // 把相机任务移出虚拟屏（move-task 到主屏后台，不杀进程），腾清 VD 栈

@@ -68,6 +68,40 @@ class VDGuardActivity : Activity() {
         // v0.2.8d 用户定案：屏幕圆角不再运行时估算/注入（三级探测曾输出"来源=none→估算值"，
         // 动态值与面板内部圆角不同心 1~3px）——直接写死估算值 108px，见 GlassPanelView.screenCornerPx
         android.util.Log.i("GlassPanel", "屏幕圆角=写死108px（用户定案，不做运行时估算）")
+        registerBackExit()
+    }
+
+    /** v0.2.8i 关键修复：targetSdk>=33 且系统走预测性返回时 onBackPressed 永不触发——
+     *  返回键退出虚拟屏的逻辑必须注册 OnBackInvokedCallback（API 33+），双通道兜底 */
+    private var backExitHandled = false
+    private fun handleUserBackExit() {
+        if (backExitHandled) return
+        backExitHandled = true
+        try { if (GuardService.instance != null) GuardService.instance?.onUserExitVd() } catch (_: Throwable) {}
+        try { finish() } catch (_: Throwable) {}
+    }
+
+    private var backCb: android.window.OnBackInvokedCallback? = null
+
+    private fun registerBackExit() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                val cb = android.window.OnBackInvokedCallback { handleUserBackExit() }
+                backCb = cb
+                onBackInvokedDispatcher?.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+            } catch (t: Throwable) {
+                android.util.Log.w("GlassPanel", "OnBackInvokedCallback 注册失败: " + t.message)
+            }
+        }
+    }
+
+    private fun unregisterBackExit() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            val cb = backCb
+            backCb = null
+            try { cb?.let { onBackInvokedDispatcher?.unregisterOnBackInvokedCallback(it) } } catch (_: Throwable) {}
+        }
     }
 
     private var mirrorLogged = false
@@ -248,6 +282,7 @@ class VDGuardActivity : Activity() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        unregisterBackExit()
         super.onDestroy()
     }
 
