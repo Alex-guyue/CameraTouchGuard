@@ -320,6 +320,11 @@ half4 main(float2 p) {
         pillW = pw; pillH = ph
         inverted = GuardService.instance?.isInverted() ?: false
         progress = 0f
+        // v0.2.8k 关键修复（胶囊永无模糊的真凶）：halfH 只在 showPullPanel 里赋值，
+        // 全新会话的胶囊 halfH=0 → onDraw 在 `halfH<=0` 早退，玻璃永远不绘制，
+        // 胶囊区域露出锐利镜像；触摸触发下拉后 halfH 才被赋值 → "模糊要摸一下才出现"。
+        // 胶囊也要有面板空间 k：默认半屏高度（与面板 showPullPanel 的值一致）。
+        if (halfH <= 0) halfH = screenH / 2
         applyGeometry()
         visibility = View.VISIBLE
         alpha = 1f

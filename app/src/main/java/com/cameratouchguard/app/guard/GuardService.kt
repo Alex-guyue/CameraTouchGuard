@@ -666,19 +666,11 @@ class GuardService : Service() {
                         ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
                         return@Thread
                     }
-                    // v0.2.8i 条件化清进程（用户实证修正 0.2.8g）：
-                    //  - 相机进程从未运行 → 直接冷启动拉入 VD，历史上 2~7s 出画，绝不多此一举；
-                    //  - 相机进程已在运行（主屏残留）→ 拉入 VD 必黑屏（预览 Surface 绑死原 display），
-                    //    此时才 force-stop，并等 500ms 让 AMS 清完任务记录再拉（150ms 太急，Flyme
-                    //    相机引擎被杀后重启初始化极慢，是"冷启动长时间黑屏"的元凶）。
-                    val pidOut = try { ShellRunner.exec("pidof $pkg")?.trim() ?: "" } catch (_: Throwable) { "" }
-                    if (pidOut.isNotBlank()) {
-                        try {
-                            ShellRunner.exec("am force-stop $pkg")
-                            ErrorLog.log("VD", "相机进程在运行(pid=$pidOut)→force-stop 后冷启动上VD")
-                        } catch (_: Throwable) {}
-                        try { Thread.sleep(500) } catch (_: Throwable) {}
-                    }
+                    // v0.2.8k 启动矩阵定案（09:12 三连测实证）：带 force-stop+500ms 静置的启动
+                    // 全部成功；不杀（相机从未运行，i 版第 1 次）→ Flyme 相机冻结零帧黑屏；
+                    // 150ms 静置（g 版）→ 黑屏。故无条件杀 + 600ms 静置再冷启动上 VD。
+                    try { ShellRunner.exec("am force-stop $pkg") } catch (_: Throwable) {}
+                    try { Thread.sleep(600) } catch (_: Throwable) {}
                     val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
                     val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
                     if (!comp.contains("/")) {
@@ -2054,7 +2046,7 @@ class GuardService : Service() {
     // v0.2.8j 画面冻结自愈：相机任务在位但采集帧停止（Flyme 相机首启偶发冻结不出画）
     @Volatile private var vdLastWatchHb = 0
     @Volatile private var vdStallSince = 0L
-    @Volatile private var vdStallHealed = false
+    @Volatile private var vdStallHealCount = 0
 
     private fun startVdAppWatch() {
         vdWatchGen++
@@ -2067,7 +2059,7 @@ class GuardService : Service() {
         vdCamMovedOut = false
         vdLastWatchHb = vdFrameHb
         vdStallSince = 0L
-        vdStallHealed = false
+        vdStallHealCount = 0
         val r = object : Runnable {
             override fun run() {
                 if (gen != vdWatchGen || !vdActive || vdDisplayId <= 0 || vdDisplayId != disp) return
@@ -2090,16 +2082,16 @@ class GuardService : Service() {
                             return@Thread
                         }
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
-                        // v0.2.8j 画面冻结自愈：任务在位但 12s 无任何新帧（心跳计数不前进）→
-                        // 杀掉冻结的相机重拉一次（每会话最多 1 次）
+                        // v0.2.8k 画面冻结自愈（阈值 12s→8s，每会话最多 2 次——09:12 实测用户
+                        // 在 ~11s 即返回重试，12s 阈值恰好错过自愈窗口）
                         if (hasTask && vdAppEverOnVd) {
                             val hbNow = vdFrameHb
                             if (hbNow == vdLastWatchHb) {
                                 if (vdStallSince == 0L) vdStallSince = android.os.SystemClock.elapsedRealtime()
-                                else if (!vdStallHealed &&
-                                    android.os.SystemClock.elapsedRealtime() - vdStallSince > 12000 && vdAppPkg != null) {
-                                    vdStallHealed = true
-                                    ErrorLog.warn("VD", "相机在位但12s零帧(冻结)→自愈:force-stop重拉")
+                                else if (vdStallHealCount < 2 &&
+                                    android.os.SystemClock.elapsedRealtime() - vdStallSince > 8000 && vdAppPkg != null) {
+                                    vdStallHealCount++
+                                    ErrorLog.warn("VD", "相机在位但8s零帧(冻结)→自愈#$vdStallHealCount:force-stop重拉")
                                     try {
                                         ShellRunner.exec("am force-stop " + vdAppPkg)
                                         Thread.sleep(500)
