@@ -1905,7 +1905,7 @@ class GuardService : Service() {
                 host.startActivity(
                     android.content.Intent(android.content.Intent.ACTION_MAIN)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        .setComponent(cn), opts)
+                        .setComponent(cn), opts.toBundle())
                 started = true
                 ErrorLog.log("VD", "前台归因直启(应用侧) $comp → displayId=$vdDisplayId OK")
             } catch (t: Throwable) {
