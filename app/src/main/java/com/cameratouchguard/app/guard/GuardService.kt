@@ -643,56 +643,11 @@ class GuardService : Service() {
                 lastVdLaunchMs = nowMs
                 // v0.2.8c 会话代际：新会话建立即递增，作废旧会话的一切在途监测/回调
                 vdSessionGen++
+                vdStallHealCount = 0   // 手动启动重置自愈预算（重建式自愈不重置，防无限循环）
                 if (state != STATE_IDLE) disarmAll()
                 releaseProjection()
                 vdLaunching = true
-                Thread {
-                    // v0.2.8f 持生命周期锁：先完全拆旧（含 force-stop 旧应用、releaseVirtualDisplay）
-                    // 再建新屏/直启——拆建互斥，杜绝"旧释放落在新创建之后"的竞争
-                    synchronized(vdLifecycleLock) {
-                        if (vdActive || vdDisplayId > 0) teardownVirtualDisplayLocked()
-                        setupVirtualDisplay(moveCurrent = false)
-                    }
-                    if (!vdActive) {
-                        vdLaunching = false
-                        ErrorLog.warn("VD", "虚拟屏启动失败：建屏未就绪（见上方建屏诊断）")
-                        main.post { updateNotification(); GuardBus.notifyUi() }
-                        return@Thread
-                    }
-                    val pkg = prefs.whitelist.firstOrNull()
-                    if (pkg == null) {
-                        vdLaunching = false
-                        Thread { teardownVirtualDisplay() }.start()
-                        ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
-                        return@Thread
-                    }
-                    // v0.2.8k 启动矩阵定案（09:12 三连测实证）：带 force-stop+500ms 静置的启动
-                    // 全部成功；不杀（相机从未运行，i 版第 1 次）→ Flyme 相机冻结零帧黑屏；
-                    // 150ms 静置（g 版）→ 黑屏。故无条件杀 + 600ms 静置再冷启动上 VD。
-                    try {
-                        ShellRunner.exec("am force-stop $pkg")
-                        ErrorLog.log("VD", "已force-stop $pkg 并静置600ms→冷启动上VD")
-                    } catch (_: Throwable) {}
-                    try { Thread.sleep(600) } catch (_: Throwable) {}
-                    val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
-                    val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
-                    if (!comp.contains("/")) {
-                        vdLaunching = false
-                        Thread { teardownVirtualDisplay() }.start()
-                        ErrorLog.warn("VD", "虚拟屏启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
-                        return@Thread
-                    }
-                    val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
-                    val started = out2.isNotBlank() && !out2.contains("Error")
-                    vdAppPkg = comp.substringBefore("/")
-                    if (started) {
-                        // v0.2.8k 自愈基线：从直启时刻起算 8s 无帧即冻结
-                        vdDirectStartMs = android.os.SystemClock.elapsedRealtime()
-                        vdLastFrameAdvanceMs = vdDirectStartMs
-                    }
-                    ErrorLog.log("VD", "直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
-                    main.post { armVd() }
-                }.start()
+                Thread { startVdSessionInternal() }.start()
             }
             ACTION_VD_REFRESH -> {
                 // v0.2.3.6：虚拟屏独立业务——武装不再自动建屏（移除旧语义）；开关关=关闭进行中的 VD 会话
@@ -1892,6 +1847,56 @@ class GuardService : Service() {
      *  之后，把新屏杀掉（"渲染几秒后卡死/黑屏，相机还活着"的竞争根因） */
     private val vdLifecycleLock = Any()
 
+    /** v0.2.8l 启动会话主体（ACTION_VD_LAUNCH 与冻结自愈共用）：拆旧→建屏→杀相机→直启→武装。
+     *  调用前须已置 vdLaunching=true；全程持生命周期锁拆建互斥。 */
+    private fun startVdSessionInternal() {
+        // v0.2.8f 持生命周期锁：先完全拆旧（含 force-stop 旧应用、releaseVirtualDisplay）
+        // 再建新屏/直启——拆建互斥，杜绝"旧释放落在新创建之后"的竞争
+        synchronized(vdLifecycleLock) {
+            if (vdActive || vdDisplayId > 0) teardownVirtualDisplayLocked()
+            setupVirtualDisplay(moveCurrent = false)
+        }
+        if (!vdActive) {
+            vdLaunching = false
+            ErrorLog.warn("VD", "虚拟屏启动失败：建屏未就绪（见上方建屏诊断）")
+            main.post { updateNotification(); GuardBus.notifyUi() }
+            return
+        }
+        val pkg = prefs.whitelist.firstOrNull()
+        if (pkg == null) {
+            vdLaunching = false
+            Thread { teardownVirtualDisplay() }.start()
+            ErrorLog.warn("VD", "虚拟屏启动失败：白名单为空")
+            return
+        }
+        // v0.2.8k 启动矩阵定案（09:12 三连测实证）：带 force-stop+500ms 静置的启动
+        // 全部成功；不杀（相机从未运行，i 版第 1 次）→ Flyme 相机冻结零帧黑屏；
+        // 150ms 静置（g 版）→ 黑屏。故无条件杀 + 600ms 静置再冷启动上 VD。
+        try {
+            ShellRunner.exec("am force-stop $pkg")
+            ErrorLog.log("VD", "已force-stop $pkg 并静置600ms→冷启动上VD")
+        } catch (_: Throwable) {}
+        try { Thread.sleep(600) } catch (_: Throwable) {}
+        val out = ShellRunner.exec("cmd package resolve-activity --brief $pkg")
+        val comp = out.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+        if (!comp.contains("/")) {
+            vdLaunching = false
+            Thread { teardownVirtualDisplay() }.start()
+            ErrorLog.warn("VD", "虚拟屏启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
+            return
+        }
+        val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
+        val started = out2.isNotBlank() && !out2.contains("Error")
+        vdAppPkg = comp.substringBefore("/")
+        if (started) {
+            // v0.2.8l 自愈基线：从直启时刻起算无帧超时
+            vdDirectStartMs = android.os.SystemClock.elapsedRealtime()
+            vdLastFrameAdvanceMs = vdDirectStartMs
+        }
+        ErrorLog.log("VD", "直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
+        main.post { armVd() }
+    }
+
     private fun teardownVirtualDisplay() = synchronized(vdLifecycleLock) {
         teardownVirtualDisplayLocked()
     }
@@ -2092,7 +2097,6 @@ class GuardService : Service() {
         vdRelaunchCount = 0
         vdCamMovedOut = false
         vdLastFrameAdvanceMs = 0L
-        vdStallHealCount = 0
         vdDirectStartMs = 0L
         vdBlurCheckpoint = -1L
         val r = object : Runnable {
@@ -2117,25 +2121,20 @@ class GuardService : Service() {
                             return@Thread
                         }
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
-                        // v0.2.8k 自愈 v2：直启后距最后一次 VD 帧 >8s（含从未出画）→ 相机渲染器
-                        // 冻结（12-24 实证：splash 5帧后帧流死绝）→ force-stop+600ms+重拉。
-                        // 触发精确=末帧+8s（帧到达即打点），不再依赖任务在位/双轮询确认。
-                        if (vdDirectStartMs > 0 && vdStallHealCount < 2) {
+                        // v0.2.8l 自愈 v3（13:23 日志实证）：首启相机 splash 5 帧后冻结，同屏重拉
+                        // 两次均零帧（display surface 已废）——只有重建整会话（新屏+新 reader）才能救活。
+                        // 触发：距末帧 >8s；或首启签名（末帧 >4s 且总帧数≤12=splash 即冻）→ 立即重建。
+                        // 重建=拆旧屏+建新屏+杀相机+重拉（与手动重开等价，实证 0.1s 出画）。每手动会话最多 3 次。
+                        if (vdDirectStartMs > 0 && vdStallHealCount < 3) {
                             val sinceFrame = android.os.SystemClock.elapsedRealtime() - vdLastFrameAdvanceMs
-                            if (sinceFrame > 8000) {
+                            val earlyFrozen = sinceFrame > 4000 && vdFrameHb <= 12
+                            if (sinceFrame > 8000 || earlyFrozen) {
                                 vdStallHealCount++
-                                ErrorLog.warn("VD", "画面冻结自愈#$vdStallHealCount: 末帧距今${sinceFrame}ms → force-stop重拉")
-                                try {
-                                    ShellRunner.exec("am force-stop " + vdAppPkg)
-                                    Thread.sleep(600)
-                                    val outR = ShellRunner.exec("cmd package resolve-activity --brief " + vdAppPkg)
-                                    val compR = outR.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
-                                    if (compR.contains("/")) {
-                                        vdLastFrameAdvanceMs = android.os.SystemClock.elapsedRealtime()
-                                        ShellRunner.exec("am start --display $vdDisplayId -n $compR")
-                                        ErrorLog.log("VD", "自愈重拉 $compR → displayId=$vdDisplayId OK")
-                                    }
-                                } catch (_: Throwable) {}
+                                ErrorLog.warn("VD", "画面冻结自愈#$vdStallHealCount: 末帧距今${sinceFrame}ms frames=$vdFrameHb" +
+                                    (if (earlyFrozen) "（首启splash即冻签名）" else "") + " → 重建虚拟屏会话")
+                                vdLaunching = true
+                                Thread { startVdSessionInternal() }.start()
+                                return@Thread
                             }
                         }
                         if (hasTask) {
