@@ -10,12 +10,19 @@
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
+    <!-- v0.2.8n 包可见性：白名单为用户动态选择，静态 queries 无法穷举——
+         侧载自动授予（Play 政策不适用本应用），保证应用侧 startActivity 可解析目标组件 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <!-- 声明需要可见的启动器应用：否则 Android 11+ 包可见性过滤会让应用选择器只能看到系统应用 -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
         </intent>
     </queries>
 

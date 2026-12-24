@@ -1892,12 +1892,13 @@ class GuardService : Service() {
             ErrorLog.warn("VD", "虚拟屏启动失败：无法解析 $pkg 的入口 Activity（输出：" + out.take(120) + "）")
             return
         }
-        // v0.2.8n 前台归因直启（优先）：shell(uid2000) 发起的 am start 属"后台启动"，
-        // 疑似触发 Flyme 秒冻（首会话 splash 5 帧即冻三日复现）。改由前台宿主 Activity
-        // 直接 startActivity(setLaunchDisplayId)——归因到前台应用。失败/不可用时回退 shell。
+        // v0.2.8n 直启路由（用户实证修正）：
+        //  - 应用侧前台归因 startActivity 在 Flyme 上受"自启动管理"静默拦截（无弹窗、
+        //    ActivityNotFoundException/安全异常），仅保留为首次手动启动的一次性尝试；
+        //  - 重建路径(fromRebuild)一律走 shell（实证 0.1s 出画）。
         var started = false
         val host = VDGuardActivity.instance
-        if (host != null && !host.isFinishing) {
+        if (!fromRebuild && host != null && !host.isFinishing) {
             try {
                 val cn = android.content.ComponentName.unflattenFromString(comp)
                 val opts = android.app.ActivityOptions.makeBasic()
@@ -1907,9 +1908,9 @@ class GuardService : Service() {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         .setComponent(cn), opts.toBundle())
                 started = true
-                ErrorLog.log("VD", "前台归因直启(应用侧) $comp → displayId=$vdDisplayId OK")
+                ErrorLog.log("VD", "前台归因直启(应用侧) $comp → displayId=$vdDisplayId OK（若1.5s内无帧将由看门狗重建）")
             } catch (t: Throwable) {
-                ErrorLog.warn("VD", "应用侧直启失败退回shell: " + t.message)
+                ErrorLog.warn("VD", "应用侧直启被拒(" + t.javaClass.simpleName + ": " + t.message + ")退回shell——Flyme自启动管理静默拦截属预期")
             }
         }
         if (!started) {
@@ -1919,6 +1920,8 @@ class GuardService : Service() {
         }
         vdAppPkg = comp.substringBefore("/")
         if (started) {
+            // v0.2.8n 反冻结辅助：直启后立即把相机置为 ACTIVE 桶（规避分级待机限制；失败忽略）
+            try { ShellRunner.exec("am set-standby-bucket $pkg active") } catch (_: Throwable) {}
             // v0.2.8l 自愈基线：从直启时刻起算无帧超时
             vdDirectStartMs = android.os.SystemClock.elapsedRealtime()
             vdLastFrameAdvanceMs = vdDirectStartMs
