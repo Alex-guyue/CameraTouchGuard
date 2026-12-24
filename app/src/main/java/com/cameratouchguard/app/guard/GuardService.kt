@@ -685,6 +685,11 @@ class GuardService : Service() {
                     val out2 = ShellRunner.exec("am start --display $vdDisplayId -n $comp")
                     val started = out2.isNotBlank() && !out2.contains("Error")
                     vdAppPkg = comp.substringBefore("/")
+                    if (started) {
+                        // v0.2.8k 自愈基线：从直启时刻起算 8s 无帧即冻结
+                        vdDirectStartMs = android.os.SystemClock.elapsedRealtime()
+                        vdLastFrameAdvanceMs = vdDirectStartMs
+                    }
                     ErrorLog.log("VD", "直启 $comp → displayId=$vdDisplayId " + (if (started) "OK" else "失败：" + out2.take(160)))
                     main.post { armVd() }
                 }.start()
@@ -1433,6 +1438,7 @@ class GuardService : Service() {
             reader.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
                 vdFrameHb++
+                vdLastFrameAdvanceMs = android.os.SystemClock.elapsedRealtime()
                 if (vdFrameHb <= 5 || vdFrameHb % 300 == 0) android.util.Log.i("GlassPanel", "VD监听心跳#" + vdFrameHb)
                 // v0.2.8k 烘焙链停滞看门狗：每300帧(≈5s)核对一次模糊底图交付计数——
                 // 帧流动但模糊停更（queued卡死/节流失放行）时输出完整管线状态，不再依赖探针沉默间接推断
@@ -1939,6 +1945,11 @@ class GuardService : Service() {
         vdGlassHandler = null
         vdGlassFrames = 0
         vdProbeTick = 0
+        vdDirectStartMs = 0L
+        vdLastFrameAdvanceMs = 0L
+        vdStallHealCount = 0
+        vdFpsLast = 0L
+        vdHwCount = 0
         vdLastFrameMs = android.os.SystemClock.elapsedRealtime()
         vdLoggedFrames = false
         vdStrideLogged = false
@@ -2060,10 +2071,13 @@ class GuardService : Service() {
     @Volatile private var vdSessionGen = 0
     @Volatile private var vdCamMovedOut = false
     @Volatile private var lastVdLaunchMs = 0L
-    // v0.2.8j 画面冻结自愈：相机任务在位但采集帧停止（Flyme 相机首启偶发冻结不出画）
-    @Volatile private var vdLastWatchHb = 0
-    @Volatile private var vdStallSince = 0L
+    // v0.2.8k 自愈 v2：直启后距最后一次收到 VD 帧超过 8s → force-stop 重拉。
+    // 实证（12-24 10:17 日志）：首启相机画完 splash（5帧）后渲染器冻住，帧流死绝；
+    // 旧逻辑"连续两轮询无前进才开始计时"实际要 9~15s 才触发，用户等不到就退出。
+    // 帧到达时打点（vdLastFrameAdvanceMs），触发精确 = 末帧 + 8s，不再依赖任务在位。
+    @Volatile private var vdLastFrameAdvanceMs = 0L
     @Volatile private var vdStallHealCount = 0
+    @Volatile private var vdDirectStartMs = 0L
     // v0.2.8k 烘焙链停滞看门狗：帧在流动但模糊底图停止更新（此前此类卡死只能靠探针沉默间接推断）
     @Volatile private var vdBlurArrived = 0L
     @Volatile private var vdBlurCheckpoint = -1L
@@ -2077,9 +2091,9 @@ class GuardService : Service() {
         vdExitReported = false
         vdRelaunchCount = 0
         vdCamMovedOut = false
-        vdLastWatchHb = vdFrameHb
-        vdStallSince = 0L
+        vdLastFrameAdvanceMs = 0L
         vdStallHealCount = 0
+        vdDirectStartMs = 0L
         vdBlurCheckpoint = -1L
         val r = object : Runnable {
             override fun run() {
@@ -2103,29 +2117,25 @@ class GuardService : Service() {
                             return@Thread
                         }
                         val hasTask = sec.contains("TaskRecord") || sec.contains("ActivityRecord")
-                        // v0.2.8k 画面冻结自愈（阈值 12s→8s，每会话最多 2 次——09:12 实测用户
-                        // 在 ~11s 即返回重试，12s 阈值恰好错过自愈窗口）
-                        if (hasTask && vdAppEverOnVd) {
-                            val hbNow = vdFrameHb
-                            if (hbNow == vdLastWatchHb) {
-                                if (vdStallSince == 0L) vdStallSince = android.os.SystemClock.elapsedRealtime()
-                                else if (vdStallHealCount < 2 &&
-                                    android.os.SystemClock.elapsedRealtime() - vdStallSince > 8000 && vdAppPkg != null) {
-                                    vdStallHealCount++
-                                    ErrorLog.warn("VD", "相机在位但8s零帧(冻结)→自愈#$vdStallHealCount:force-stop重拉")
-                                    try {
-                                        ShellRunner.exec("am force-stop " + vdAppPkg)
-                                        Thread.sleep(500)
-                                        val outR = ShellRunner.exec("cmd package resolve-activity --brief " + vdAppPkg)
-                                        val compR = outR.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
-                                        if (compR.contains("/")) {
-                                            ShellRunner.exec("am start --display $vdDisplayId -n $compR")
-                                        }
-                                    } catch (_: Throwable) {}
-                                }
-                            } else {
-                                vdStallSince = 0L
-                                vdLastWatchHb = hbNow
+                        // v0.2.8k 自愈 v2：直启后距最后一次 VD 帧 >8s（含从未出画）→ 相机渲染器
+                        // 冻结（12-24 实证：splash 5帧后帧流死绝）→ force-stop+600ms+重拉。
+                        // 触发精确=末帧+8s（帧到达即打点），不再依赖任务在位/双轮询确认。
+                        if (vdDirectStartMs > 0 && vdStallHealCount < 2) {
+                            val sinceFrame = android.os.SystemClock.elapsedRealtime() - vdLastFrameAdvanceMs
+                            if (sinceFrame > 8000) {
+                                vdStallHealCount++
+                                ErrorLog.warn("VD", "画面冻结自愈#$vdStallHealCount: 末帧距今${sinceFrame}ms → force-stop重拉")
+                                try {
+                                    ShellRunner.exec("am force-stop " + vdAppPkg)
+                                    Thread.sleep(600)
+                                    val outR = ShellRunner.exec("cmd package resolve-activity --brief " + vdAppPkg)
+                                    val compR = outR.trim().lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+                                    if (compR.contains("/")) {
+                                        vdLastFrameAdvanceMs = android.os.SystemClock.elapsedRealtime()
+                                        ShellRunner.exec("am start --display $vdDisplayId -n $compR")
+                                        ErrorLog.log("VD", "自愈重拉 $compR → displayId=$vdDisplayId OK")
+                                    }
+                                } catch (_: Throwable) {}
                             }
                         }
                         if (hasTask) {
