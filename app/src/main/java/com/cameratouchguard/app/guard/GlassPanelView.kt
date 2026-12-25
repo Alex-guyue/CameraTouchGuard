@@ -46,6 +46,9 @@ class GlassPanelView(context: Context) : FrameLayout(context), PullTarget {
     companion object {
         private const val TAG = "GlassPanel"
 
+        // v0.2.8o 描边线框开关：false=只保留着色器衍射/TIR 边缘（当前生效），true=恢复三重描边线框
+        private const val EDGE_STROKE_ENABLED = false
+
         // AGSL v2：与 scripts/glass_liquid_lens_v2.agsl 同一物理模型（向内采样版）
         // v0.2.6 双层架构（用户定案）：uBlur=磨砂层（1/4采样烘焙，剖面26→0），uRaw=原样拷贝层
         // （每帧新鲜的镜像引用）。融合进色散管线：fm 按面板空间 k 计算（视图可能是胶囊，
@@ -284,8 +287,12 @@ half4 main(float2 p) {
                 val gwv = gw.toFloat(); val ghv = gh.toFloat()
                 rs.setFloatUniform("uSize", gwv, ghv)
                 rs.setFloatUniform("uInv", if (inverted) 1f else 0f)
-                rs.setFloatUniform("uScreenR", glassCurTopR)
-                rs.setFloatUniform("uCornerR", glassCurR)
+                // v0.2.8o 圆角取向修正（此前与裁剪路径接反=四角1~3px分层根因）：
+                // sdPanel 在 q.y=0 端用 uCornerR（uInv 翻转后 q.y=0 恒为近屏端）→
+                // 近屏端应喂屏幕物理圆角 glassCurTopR(108)，远端喂玻璃圆角 glassCurR(86)。
+                // 回滚：两行还原为 (uScreenR=glassCurTopR, uCornerR=glassCurR)。
+                rs.setFloatUniform("uScreenR", glassCurR)
+                rs.setFloatUniform("uCornerR", glassCurTopR)
                 rs.setFloatUniform("uBand", edgeBandPx)
                 rs.setFloatUniform("uDepth", lensDepthPx)
                 glassPaint.shader = rs
@@ -531,16 +538,20 @@ half4 main(float2 p) {
             canvas.clipPath(buildOutline(0f, 0f, w, h, glassCurR, glassCurTopR, progress < 0.5f))
             if (!noiseReady) { noisePaint.shader = makeNoise(); noiseReady = true }
             canvas.drawRect(0f, 0f, w, h, noisePaint)
-            val caps = progress < 0.5f
-            val dG = edgeGlowPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dG, dG, w - 2f * dG, h - 2f * dG,
-                Math.max(0f, glassCurR - dG), Math.max(0f, glassCurTopR - dG), caps), edgeGlowPaint)
-            val dD = edgeDarkPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dD, dD, w - 2f * dD, h - 2f * dD,
-                Math.max(0f, glassCurR - dD), Math.max(0f, glassCurTopR - dD), caps), edgeDarkPaint)
-            val dL = edgeLightPaint.strokeWidth * 0.5f
-            canvas.drawPath(buildOutline(dL, dL, w - 2f * dL, h - 2f * dL,
-                Math.max(0f, glassCurR - dL), Math.max(0f, glassCurTopR - dL), caps), edgeLightPaint)
+            // v0.2.8o 用户定案：暂禁描边线框（与色散边缘圆角不同心产生"分层"观感），
+            // 只保留着色器的衍射/TIR 亮边。代码保留——EDGE_STROKE_ENABLED 改 true 即回滚。
+            if (EDGE_STROKE_ENABLED) {
+                val caps = progress < 0.5f
+                val dG = edgeGlowPaint.strokeWidth * 0.5f
+                canvas.drawPath(buildOutline(dG, dG, w - 2f * dG, h - 2f * dG,
+                    Math.max(0f, glassCurR - dG), Math.max(0f, glassCurTopR - dG), caps), edgeGlowPaint)
+                val dD = edgeDarkPaint.strokeWidth * 0.5f
+                canvas.drawPath(buildOutline(dD, dD, w - 2f * dD, h - 2f * dD,
+                    Math.max(0f, glassCurR - dD), Math.max(0f, glassCurTopR - dD), caps), edgeDarkPaint)
+                val dL = edgeLightPaint.strokeWidth * 0.5f
+                canvas.drawPath(buildOutline(dL, dL, w - 2f * dL, h - 2f * dL,
+                    Math.max(0f, glassCurR - dL), Math.max(0f, glassCurTopR - dL), caps), edgeLightPaint)
+            }
             if (mode == 1) {
                 canvas.drawText(context.getString(R.string.island_pill_text), w / 2f, h - 7f * dp, pillPaint)
                 canvas.restore()

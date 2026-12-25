@@ -1855,7 +1855,7 @@ class GuardService : Service() {
         // v0.2.8f 持生命周期锁：先完全拆旧（含 force-stop 旧应用、releaseVirtualDisplay）
         // 再建新屏/直启——拆建互斥，杜绝"旧释放落在新创建之后"的竞争
         synchronized(vdLifecycleLock) {
-            if (vdActive || vdDisplayId > 0) teardownVirtualDisplayLocked()
+            if (vdActive || vdDisplayId > 0) teardownVirtualDisplayLocked(fromRebuild)
             setupVirtualDisplay(moveCurrent = false)
         }
         if (!vdActive) {
@@ -1929,11 +1929,13 @@ class GuardService : Service() {
         main.post { armVd() }
     }
 
-    private fun teardownVirtualDisplay() = synchronized(vdLifecycleLock) {
-        teardownVirtualDisplayLocked()
+    /** v0.2.8o 无感重建：keepHost=true 时保留宿主 Activity（镜像冻结 ~1.8s 后续流），
+     *  不走 finish+重拉 → 无 Activity 转场动画。仅重建式自愈使用；真实退出仍关闭宿主。 */
+    private fun teardownVirtualDisplay(keepHost: Boolean = false) = synchronized(vdLifecycleLock) {
+        teardownVirtualDisplayLocked(keepHost)
     }
 
-    private fun teardownVirtualDisplayLocked() {
+    private fun teardownVirtualDisplayLocked(keepHost: Boolean = false) {
         android.util.Log.i("GlassPanel", "拆解虚拟屏开始 state=" + state + " vdTaskId=" + vdTaskId + " vdAppPkg=" + vdAppPkg)
         stopVdAppWatch()
         main.removeCallbacks(vdFrameWatchdogRun)
@@ -1963,7 +1965,9 @@ class GuardService : Service() {
         }
         vdTaskId = -1
         vdActive = false
-        main.post { closeVdGuard() }
+        // v0.2.8o 无感重建：keepHost=true 时不关宿主（finishVd/hideHostUi 都跳过），
+        // 重建后 launchVdGuard 依 liveVdHost() 判活自动跳过拉起 → 无转场动画
+        if (!keepHost) main.post { closeVdGuard() }
         try { vdHwPendingImg?.close() } catch (_: Throwable) {}
         vdHwPendingImg = null
         try { vdReader?.close() } catch (_: Throwable) {}
@@ -1996,11 +2000,12 @@ class GuardService : Service() {
         vdBakeQueued = false
         vdPendingBmp = null
         stopBarPoll()
-        main.post {
+        // v0.2.8o 无感重建：keepHost=true 时宿主保持原样（镜像短暂冻结后续流）
+        if (!keepHost) main.post {
             try { VDGuardActivity.instance?.hideHostUi() } catch (_: Throwable) {}
             try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
         }
-        ErrorLog.log("VD", "虚拟屏已释放")
+        ErrorLog.log("VD", if (keepHost) "虚拟屏已释放（宿主保留，无感重建）" else "虚拟屏已释放")
         // v0.2.3.6：守护未启用且 VD 已结束 => 服务无进行中业务，空闲退出（主开关与 VD 是两个业务）
         main.postDelayed({
             if (state == STATE_IDLE && !prefs.guardEnabled && !vdActive && !vdLaunching && vdDisplayId <= 0) {
