@@ -1486,9 +1486,11 @@ class GuardService : Service() {
                                 // 延迟读回会撞上生产者覆写缓冲，必须在本帧缓冲存活期内完成
                                 if (!vdBakeQueued) {
                                     val halfHp = if (halfHeightPx > 0) halfHeightPx else hb.height / 2
-                                    val cropH = (halfHp * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfHp.coerceAtLeast(8))
-                                    val y0 = if (prefs.inverted) (hb.height - cropH).coerceAtLeast(0) else 0
-                                    val sw = Bitmap.createBitmap(hwBmp.width, cropH, Bitmap.Config.ARGB_8888)
+                                    // v0.2.8o 模糊=0（纯衍射）：拷贝铺满整个面板（bakeH=面板全高，span=1）
+                                    val sharpMode = prefs.blurRadiusDp <= 0.5f
+                                    val bakeH = if (sharpMode) halfHp else (halfHp * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfHp.coerceAtLeast(8))
+                                    val y0 = if (prefs.inverted) (hb.height - bakeH).coerceAtLeast(0) else 0
+                                    val sw = Bitmap.createBitmap(hwBmp.width, bakeH, Bitmap.Config.ARGB_8888)
                                     try {
                                         val p = if (swapDecided) {
                                             vdSwizzlePaint ?: android.graphics.Paint().also {
@@ -1502,16 +1504,17 @@ class GuardService : Service() {
                                             }
                                         } else bakeBilinear
                                         android.graphics.Canvas(sw).drawBitmap(hwBmp,
-                                            android.graphics.Rect(0, y0, hwBmp.width, (y0 + cropH).coerceAtMost(hb.height)),
-                                            android.graphics.RectF(0f, 0f, sw.width.toFloat(), cropH.toFloat()), p)
+                                            android.graphics.Rect(0, y0, hwBmp.width, (y0 + bakeH).coerceAtMost(hb.height)),
+                                            android.graphics.RectF(0f, 0f, sw.width.toFloat(), bakeH.toFloat()), p)
                                         vdBakeQueued = true
                                         ensureVdGlassHandler().post {
                                             val bt0 = android.os.SystemClock.elapsedRealtime()
                                             try {
-                                                val blur = bakeGlassBlur(sw, cropH, 0, GlassCore.BLUR_CROP)
+                                                val blur = bakeGlassBlur(sw, bakeH, 0, if (sharpMode) 1f else GlassCore.BLUR_CROP)
+                                                val baseH = if (sharpMode) halfHp else bakeH
                                                 if (blur != null) main.post {
                                                     vdBlurArrived++
-                                                    try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
+                                                    try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, baseH) } catch (_: Throwable) {}
                                                 }
                                             } catch (t: Throwable) {
                                                 android.util.Log.w("GlassPanel", "GPU烘焙失败: " + t.message)
@@ -1688,12 +1691,15 @@ class GuardService : Service() {
                                 }
                             }
                             val halfH = if (halfHeightPx > 0) halfHeightPx else resources.displayMetrics.heightPixels / 2
-                            val cropH = (halfH * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfH.coerceAtLeast(8))
-                            val y0 = if (prefs.inverted) (bmp.height - cropH).coerceAtLeast(0) else 0
-                            val blur = bakeGlassBlur(bmp, cropH, y0, GlassCore.BLUR_CROP)
+                            // v0.2.8o 模糊=0（纯衍射）：1:1 全分辨率拷贝铺满整个面板
+                            val sharpMode = prefs.blurRadiusDp <= 0.5f
+                            val bakeH = if (sharpMode) halfH else (halfH * GlassCore.BLUR_CROP).toInt().coerceIn(8, halfH.coerceAtLeast(8))
+                            val y0 = if (prefs.inverted) (bmp.height - bakeH).coerceAtLeast(0) else 0
+                            val blur = bakeGlassBlur(bmp, bakeH, y0, if (sharpMode) 1f else GlassCore.BLUR_CROP)
+                            val baseH = if (sharpMode) halfH else bakeH
                             if (blur != null) main.post {
                                 vdBlurArrived++
-                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, cropH) } catch (_: Throwable) {}
+                                try { VDGuardActivity.instance?.vdGlass?.setBlurFrame(blur, baseH) } catch (_: Throwable) {}
                             }
                         } catch (t: Throwable) {
                             android.util.Log.w("GlassPanel", "采集探针失败: " + t.message)
@@ -2283,23 +2289,29 @@ class GuardService : Service() {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val dw = resources.displayMetrics.widthPixels
-            // v0.2.7 双层架构：磨砂层 1/4 采样；裁剪只覆盖磨砂跨度（panel k 0..span，
-            // 剖面映射进裁剪：hold=0.35/span，end=0.50/span→裁剪底部半径归零），
-            // 过渡带以下的清晰内容由原样拷贝层承担（每帧新鲜的镜像引用，着色器融合）
-            val w = (dw / 4).coerceAtLeast(64)
+            // v0.2.8o 模糊强度=0（用户定案）：纯衍射色散模式——1:1 全分辨率拷贝源、
+            // 不降采样、不做模糊，清晰区域铺满整个面板（调用方以面板全高为 baseH 交付）
+            val sharpMode = prefs.blurRadiusDp <= 0.5f
+            val w = if (sharpMode) dw else (dw / 4).coerceAtLeast(64)
             val h = (cropH * w / dw).coerceAtLeast(8)
             val work = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             Canvas(work).drawBitmap(soft, android.graphics.Rect(0, y0, dw, (y0 + cropH).coerceAtMost(soft.height)),
                 android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), bakeBilinear)
-            val px = IntArray(w * h)
-            work.getPixels(px, 0, w, 0, 0, w, h)
-            val rMaxWork = GlassCore.R_MAX_REF * (w / 1080f)
-            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
-                GlassCore.BLUR_HOLD / span, GlassCore.BLUR_END / span)
-            work.setPixels(px, 0, w, 0, 0, w, h)
+            if (!sharpMode) {
+                val px = IntArray(w * h)
+                work.getPixels(px, 0, w, 0, 0, w, h)
+                // 模糊强度接上设置页滑块（原 R_MAX_REF=26 写死未接）：blurRadiusDp 即 1080 参考系
+                // 下的最大模糊半径 px（默认 26≈原值，0=纯衍射）
+                val rRef = prefs.blurRadiusDp.coerceIn(0f, 64f)
+                val rMaxWork = rRef * (w / 1080f)
+                GlassCore.progressiveGaussian(px, w, h, rMaxWork,
+                    GlassCore.BLUR_HOLD / span, GlassCore.BLUR_END / span)
+                work.setPixels(px, 0, w, 0, 0, w, h)
+            }
             bakeCount++
             if (bakeCount <= 3 || bakeCount % 150 == 0)
-                android.util.Log.i("GlassPanel", "磨砂烘焙 " + (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
+                android.util.Log.i("GlassPanel", "磨砂烘焙" + (if (sharpMode) "(全清晰1:1)" else "") + " " +
+                    (android.os.SystemClock.elapsedRealtime() - t0) + "ms " + w + "x" + h)
             work
         } catch (t: Throwable) {
             android.util.Log.w("GlassPanel", "磨砂烘焙异常: " + t.message)
@@ -2332,6 +2344,12 @@ class GuardService : Service() {
 
     // ===== 供 VDGuardActivity 调用的桥 =====
     fun currentBlurAmount(): Float = prefs.blurAmount
+
+    /** v0.2.8o 设置页滑块实时生效：重设手掌判定阈值（原仅武装时 configure 一次） */
+    fun reconfigurePalm() {
+        try { rawJudge.configure(prefs.sensitivity) } catch (_: Throwable) {}
+    }
+
     fun isInverted(): Boolean = prefs.inverted
     fun screenH(): Int = screenHPx
     fun isEngaged(): Boolean = state == STATE_ENGAGED

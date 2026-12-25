@@ -35,7 +35,8 @@ class Prefs(context: Context) {
     /** 最大模糊半径（dp）：设置页输入框，理论上限 64dp、下限 2dp（防崩溃收敛） */
     var blurRadiusDp: Float
         get() = sp.getFloat(KEY_BLUR_RADIUS, 12f)
-        set(v) = sp.edit().putFloat(KEY_BLUR_RADIUS, v.coerceIn(2f, 64f)).apply()
+        // v0.2.8o 下限 2→0：0=纯衍射色散（1:1 全清晰拷贝铺满面板）
+        set(v) = sp.edit().putFloat(KEY_BLUR_RADIUS, v.coerceIn(0f, 64f)).apply()
 
     /** 顶部传感条高度（dp） */
     var stripHeightDp: Int

@@ -1,8 +1,15 @@
 package com.cameratouchguard.app
 
 import android.content.Intent
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.cameratouchguard.app.guard.GuardService
@@ -16,6 +23,10 @@ import com.google.android.material.materialswitch.MaterialSwitch
  * 1) 实时模糊背景：MediaProjection 屏幕采集（需系统投屏授权，会话期间系统有投屏提示），
  *    防误触期间以低分辨率(1/6)持续采集底层画面，帽区模糊实时流转。
  *    所有检测模式可用（不依赖 Shizuku）；关闭即停止采集。
+ *
+ * v0.2.8o 列表组件重构：卡片 XML 仅保留空容器，所有子选项视图一律经 [addOption]
+ * 统一加入（行结构/分隔线/字号/边距由单一来源生成）——杜绝手写 XML 重复块导致的
+ * 孤儿选项与嵌套错位问题。
  */
 class LabActivity : AppCompatActivity() {
 
@@ -40,16 +51,23 @@ class LabActivity : AppCompatActivity() {
     }
 
     private lateinit var sw: MaterialSwitch
-    private lateinit var swVd: MaterialSwitch
+
+    private val dpf get() = resources.displayMetrics.density
+    private fun dp(v: Int) = (v * dpf).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_lab)
         setTitle(R.string.lab_title)
 
-        sw = findViewById(R.id.switchRealtimeBlur)
-        sw.isChecked = prefs.realtimeBlur
-        sw.setOnCheckedChangeListener { _, checked ->
+        val labListBlur = findViewById<LinearLayout>(R.id.labListBlur)
+        val labListVd = findViewById<LinearLayout>(R.id.labListVd)
+
+        // ===== 卡片一：实时模糊背景 =====
+        sw = addOption(labListBlur,
+            getString(R.string.lab_realtime_blur),
+            getString(R.string.lab_realtime_blur_desc),
+            prefs.realtimeBlur, titleBig = true) { _, checked ->
             if (checked) {
                 // 每次开启都需要一次投屏授权（MediaProjection 令牌一次性）
                 val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -60,44 +78,99 @@ class LabActivity : AppCompatActivity() {
             }
         }
 
-        // 虚拟屏模式（实验性）：未显式设置过时仅 Shizuku 模式默认开启
-        swVd = findViewById(R.id.switchVirtualDisplay)
-        val shizukuActive = ShellRunner.channel == ShellRunner.Channel.SHIZUKU
-        swVd.isChecked = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode else shizukuActive
-        swVd.setOnCheckedChangeListener { _, checked ->
+        // ===== 卡片二：虚拟屏相关 =====
+        addOption(labListVd,
+            getString(R.string.lab_vd_title),
+            getString(R.string.lab_vd_desc),
+            if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode else ShellRunner.channel == ShellRunner.Channel.SHIZUKU,
+            titleBig = true) { _, checked ->
             prefs.virtualDisplayMode = checked
             ErrorLog.log("Lab", "虚拟屏模式已" + (if (checked) "开启" else "关闭") + "（武装中即时生效）")
-            startService(
-                Intent(this, GuardService::class.java)
-                    .setAction(GuardService.ACTION_VD_REFRESH)
-            )
+            startService(Intent(this, GuardService::class.java).setAction(GuardService.ACTION_VD_REFRESH))
         }
 
-        // 镜像红蓝互换手动覆盖：开=强制对调（写持久化，服务端下帧生效）；关=回到自动自检
-        // v0.2.4.7：调试探针落盘开关（自设置页迁入实验室）
-        val swProbe = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchProbeDump)
-        swProbe.isChecked = prefs.probeDump
-        swProbe.setOnCheckedChangeListener { _, checked -> prefs.probeDump = checked }
-
-        // v0.2.4.10:玻璃管线 A/B（开=库，关=内置 AGSL）
-        val swGlass = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchGlassLib)
-        swGlass.isChecked = prefs.libGlassOn
-        swGlass.setOnCheckedChangeListener { _, checked -> prefs.libGlassOn = checked }
-
-        // v0.2.4.16:采集软解二分
-        val swSoft = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchSoftDecode)
-        swSoft.isChecked = prefs.vdSoftDecode
-        swSoft.setOnCheckedChangeListener { _, checked -> prefs.vdSoftDecode = checked }
-
-        val swSwap = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switchVdSwap)
-        val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
-        swSwap.isChecked = sp.getBoolean("vd_swap_manual", false)
-        swSwap.setOnCheckedChangeListener { _, checked ->
+        addOption(labListVd,
+            "镜像红蓝互换",
+            "色彩异常时强制 R/B 通道对调；一般保持关闭（自动自检处理）",
+            getSharedPreferences("vd_color", MODE_PRIVATE).getBoolean("vd_swap_manual", false)) { _, checked ->
+            val sp = getSharedPreferences("vd_color", MODE_PRIVATE)
             sp.edit().putBoolean("vd_swap_manual", checked).commit()
             sp.edit().putBoolean("swap", checked).commit()
             ErrorLog.log("Lab", "镜像红蓝互换手动覆盖：" + (if (checked) "开（强制对调）" else "关（回到自动自检）"))
             GuardService.instance?.applyManualSwap(checked)
         }
+
+        addOption(labListVd,
+            "调试探针落盘（PNG）",
+            "VD 采集探针图片存入相册 Pictures/CTG（默认关）",
+            prefs.probeDump) { _, checked -> prefs.probeDump = checked }
+
+        addOption(labListVd,
+            "玻璃管线 A/B（开=开源库）",
+            "关=内置 AGSL 链。切换后重启虚拟屏生效",
+            prefs.libGlassOn) { _, checked -> prefs.libGlassOn = checked }
+
+        addOption(labListVd,
+            "采集软解（CPU 烘焙链）",
+            "开=久经验证软解链（推荐）；关=GPU 直采实验链。重启虚拟屏生效",
+            prefs.vdSoftDecode) { _, checked -> prefs.vdSoftDecode = checked }
+    }
+
+    // ===== v0.2.8o 统一选项行构建（单一来源，禁止再手写 XML 重复块） =====
+
+    /** 追加一个"标题+描述+开关"选项行（容器内自动补分隔线），返回该开关便于外部改 isChecked */
+    private fun addOption(
+        container: LinearLayout,
+        title: String,
+        desc: String,
+        checked: Boolean,
+        titleBig: Boolean = false,
+        onChecked: (MaterialSwitch, Boolean) -> Unit
+    ): MaterialSwitch {
+        if (container.childCount > 0) container.addView(makeDivider())
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (titleBig) 16f else 14f)
+            typeface = if (titleBig) Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) else Typeface.SANS_SERIF
+        })
+        textCol.addView(TextView(this).apply {
+            text = desc
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0x8EFFFFFF.toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        })
+        row.addView(textCol)
+
+        val swRow = MaterialSwitch(this).apply { isChecked = checked }
+        row.addView(swRow)
+        container.addView(row)
+
+        swRow.setOnCheckedChangeListener { _, c -> onChecked(swRow, c) }
+        return swRow
+    }
+
+    private fun makeDivider(): View = View(this).apply {
+        val tv = TypedValue()
+        theme.resolveAttribute(android.R.attr.listDivider, tv, true)
+        if (tv.resourceId != 0) setBackgroundResource(tv.resourceId) else setBackgroundColor(0x1F888888)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
     }
 
     private val prefs by lazy { Prefs(this) }

@@ -52,7 +52,11 @@ class PalmRawJudge {
     private var lastFeed = 0L
 
     /** 灵敏度（prefs.sensitivity 0.05~0.60）全范围映射到各阈值 */
+    // v0.2.8o 去重：滑块拖动时高频 configure，值未变直接跳过（防日志刷屏）
+    @Volatile private var lastSens = -1f
     fun configure(sensitivity: Float) {
+        if (lastSens == sensitivity) return
+        lastSens = sensitivity
         val t = ((sensitivity - 0.05f) / 0.55f).coerceIn(0f, 1f)
         tripleMs = (320 - 250 * t).toLong()          // 320ms(低) → 70ms(高)
         singleMs = (1800 - 1500 * t).toLong()        // 1800ms → 300ms

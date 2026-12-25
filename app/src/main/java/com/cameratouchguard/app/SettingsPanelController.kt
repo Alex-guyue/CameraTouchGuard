@@ -41,6 +41,8 @@ class SettingsPanelController(private val activity: AppCompatActivity, root: Vie
         sliderSensitivity.addOnChangeListener { _, v, _ ->
             prefs.sensitivity = v
             tvSensitivity.text = currentSensitivityText(v)
+            // v0.2.8o 实时生效：原仅武装时 configure，运行中拖滑块无效
+            try { GuardService.instance?.reconfigurePalm() } catch (_: Throwable) {}
         }
         tvSensitivity.text = currentSensitivityText(prefs.sensitivity)
 
@@ -50,9 +52,9 @@ class SettingsPanelController(private val activity: AppCompatActivity, root: Vie
         fun trimNumS(v: Float): String =
             if (v == v.toInt().toFloat()) v.toInt().toString() else String.format("%.1f", v)
         fun blurStrengthText(): String =
-            "虚拟屏实时模糊强度\n当前：" + trimNumS(prefs.blurRadiusDp) + " dp（滑块范围 2~64）"
+            "虚拟屏实时模糊强度\n当前：" + trimNumS(prefs.blurRadiusDp) + " dp（0=纯衍射色散·全清晰铺满，范围 0~64）"
         if (shellOk) {
-            sliderOpacity.value = Math.round(((prefs.blurRadiusDp - 2f) / 62f).coerceIn(0f, 1f) * 100f) / 100f
+            sliderOpacity.value = Math.round((prefs.blurRadiusDp / 64f).coerceIn(0f, 1f) * 100f) / 100f
             tvOpacity.text = blurStrengthText()
         } else {
             sliderOpacity.value = prefs.blurAmount
@@ -60,7 +62,8 @@ class SettingsPanelController(private val activity: AppCompatActivity, root: Vie
         }
         sliderOpacity.addOnChangeListener { _, v, _ ->
             if (shellOk) {
-                prefs.blurRadiusDp = 2f + 62f * v
+                // v0.2.8o 映射改 0~64dp：0=纯衍射（1:1 全清晰拷贝铺满面板），64=最大磨砂
+                prefs.blurRadiusDp = 64f * v
                 tvOpacity.text = blurStrengthText()
             } else {
                 prefs.blurAmount = v
