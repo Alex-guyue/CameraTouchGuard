@@ -174,7 +174,7 @@ class ShellService : IShellService.Stub() {
             stopScreenStreamInternal()
             try {
                 val p = RUNTIME.exec(arrayOf("sh", "-c",
-                    "screenrecord --output-format=h264 --size ${sizeW}x${sizeH} --bit-rate ${bitRateKbps}000 --time-limit 180 -"))
+                    "screenrecord --output-format=h264 --size ${sizeW}x${sizeH} --bit-rate ${bitRateKbps}000 --time-limit 180 - 2>/data/local/tmp/ctg_sr_err.txt"))
                 // Process 的 stdout 管道 FD 经 dup 跨 binder 传给应用进程（读端）
                 val fos = p.outputStream as java.io.FileOutputStream
                 val pfd = ParcelFileDescriptor.dup(fos.fd)

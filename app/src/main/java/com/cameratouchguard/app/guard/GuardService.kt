@@ -102,6 +102,7 @@ class GuardService : Service() {
     private var shellLiveDecoder: android.media.MediaCodec? = null
     private var shellLiveReader: ImageReader? = null
     @Volatile private var shellLiveStop = false
+    @Volatile private var shellLiveFrameCount = 0
 
     private fun startShellLiveCapture() {
         if (shellLiveRunning) return
@@ -134,7 +135,13 @@ class GuardService : Service() {
                 try { pfd.close() } catch (_: Throwable) {}
                 try { svc.stopScreenStream() } catch (_: Throwable) {}
                 if (!shellLiveStop) {
-                    // screenrecord 180s 到上限/流断开 → 自动重启续流
+                    // v0.2.8o 流中断诊断：screenrecord 的报错走 stderr，落盘后回读
+                    val diag = try {
+                        ShellRunner.exec("cat /data/local/tmp/ctg_sr_err.txt 2>/dev/null").take(220)
+                    } catch (_: Throwable) { "" }
+                    ErrorLog.warn("Guard", "screenrecord 流中断（已解码 " + shellLiveFrameCount + " 帧）诊断：" +
+                        (if (diag.isBlank()) "无stderr记录" else diag))
+                    // 180s 到上限/流断开 → 自动重启续流
                     try { Thread.sleep(120) } catch (_: Throwable) {}
                 }
             }
@@ -185,6 +192,7 @@ class GuardService : Service() {
             try {
                 val bmp = imageToBitmap(img)
                 if (bmp != null) {
+                    shellLiveFrameCount++
                     if (!liveLogged) {
                         liveLogged = true
                         ErrorLog.log("Guard", "苏库录屏首帧 " + bmp.width + "x" + bmp.height)
@@ -198,6 +206,8 @@ class GuardService : Service() {
         }, cbHandler)
         val info = android.media.MediaCodec.BufferInfo()
         var eos = false
+        var lastFrames = 0
+        var lastWatch = android.os.SystemClock.elapsedRealtime()
         while (!shellLiveStop && !eos) {
             // 馈入
             val idx = codec.dequeueInputBuffer(10_000)
@@ -219,6 +229,16 @@ class GuardService : Service() {
                 else if (o == android.media.MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED ||
                     o == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
                 else break
+            }
+            // v0.2.8o 无帧看门狗：5s 无新帧 → 显性告警（本次"模糊未生效"定位用）
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastWatch >= 5000) {
+                if (shellLiveFrameCount == lastFrames) {
+                    ErrorLog.warn("Guard", "苏库录屏 5s 无新帧（累计 " + shellLiveFrameCount +
+                        "）——screenrecord/解码链路异常，底图将保持黑底显性降级")
+                }
+                lastFrames = shellLiveFrameCount
+                lastWatch = now
             }
         }
         try { codec.stop() } catch (_: Throwable) {}
@@ -2517,15 +2537,15 @@ class GuardService : Service() {
     }
 
     private fun captureBackdrop() {
-        // 虚拟屏模式门控：未开启（且未在 Shizuku 下默认开启）时完全不做屏幕读取，玻璃走拟态
+        // 底图可用性门控：无采集能力时不再"拟态回退"——显性失败（黑底+记录），用户定案
         val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
         else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
         if (!vdOn) {
             if (!vdLogged) {
                 vdLogged = true
-                ErrorLog.log("Guard", "虚拟屏模式关闭：跳过屏幕读取，玻璃使用拟态回退")
+                ErrorLog.err("Guard", "玻璃效果应用失败：采集能力不可用（通道/开关未就绪）→ 黑底显性降级")
             }
-            // v0.2.3.8：清陈旧底图（上一 Shizuku 会话可能残留），确保低权限模式走拟态黑渐变而非空 AGSL 分支
+            // v0.2.8o：清陈旧底图（上一会话可能残留），由绘制层做黑底显性降级
             main.post { islandView?.setGlassBackdrop(null, null) }
             return
         }
@@ -2533,7 +2553,7 @@ class GuardService : Service() {
             return  // v0.2.0 策略A：实时帧管线在跑（开关开启+投影已授权），静态快照让位
         }
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) {
-            // v0.2.3.8：同上——非 Shizuku 通道无截图能力，清陈旧底图回退拟态
+            // v0.2.8o：同上——非苏库通道无截图能力，显性失败而非拟态
             main.post { islandView?.setGlassBackdrop(null, null) }
             return
         }

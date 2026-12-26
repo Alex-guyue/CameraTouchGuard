@@ -320,7 +320,7 @@ half4 main(float2 fragCoord) {
             val sh = try {
                 RuntimeShader(agsl)
             } catch (t: Throwable) {
-                ErrorLog.err("Guard", "AGSL 液态玻璃着色器编译失败，回退拟态", t)
+                ErrorLog.err("Guard", "AGSL 液态玻璃着色器编译失败 → 黑底显性降级（无静默回退）", t)
                 null
             }
             glassShader = sh
@@ -390,13 +390,15 @@ half4 main(float2 fragCoord) {
                     canvas.drawRoundRect(r, radius, radius, paint)
                     paint.shader = null
                 } else {
+                    // v0.2.8o 用户定案：胶囊无底图 = 效果未应用（黑底是预期的显性降级形态，
+                    // 不再做任何拟态回退），只补失败记录
+                    if (!fallbackLogged) {
+                        fallbackLogged = true
+                        ErrorLog.err("Guard", "胶囊玻璃效果应用失败：底图缺失 → 黑底显性降级（无静默回退路径）")
+                    }
                     paint.shader = null
-                    // 胶囊完全不透明（无底图回退同样不透明，只是没有真模糊内容）
+                    // 胶囊完全不透明（黑底）
                     paint.color = applyAlpha(dark, 1f)
-                    canvas.drawRoundRect(r, radius, radius, paint)
-                    // 磨砂颗粒（胶囊态，仅无底图回退）
-                    paint.shader = noise()
-                    paint.color = applyAlpha(Color.WHITE, 0.05f)
                     canvas.drawRoundRect(r, radius, radius, paint)
                     paint.shader = null
                 }
@@ -461,88 +463,17 @@ half4 main(float2 fragCoord) {
                     ErrorLog.log("Guard", "AGSL 液态玻璃绘制中（HW画布，底图 " + gb.width + "x" + gb.height + "）")
                 }
             } else {
+                // v0.2.8o 用户定案：删除全部静默回退（拟态渐变/组合器染色/半透明遮罩/
+                // 位图直绘渐隐）——效果应用失败 = 不透明黑底 + 显性失败记录，绝不悄悄降级。
                 if (!fallbackLogged) {
                     fallbackLogged = true
-                    ErrorLog.log("Guard", "面板玻璃回退拟态：底图=" + (gb != null) + "/" + (rg != null) + " HW画布=" + canvas.isHardwareAccelerated)
-                }
-                val y0 = if (bottomAnchored) r.bottom else r.top
-                val y1 = if (bottomAnchored) r.top else r.bottom
-                if (gb != null && !gb.isRecycled && canvas.isHardwareAccelerated) {
-                    // 底图可用但 AGSL 不可用：位图直绘——顶部完全不透明（重模糊玻璃）→ 向下渐变透明，
-                    // 观感与 AGSL 一致，杜绝"半透明叠加可见"（此前回退是淡染色假玻璃）
-                    try {
-                        val bs = BitmapShader(gb, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                        val m = android.graphics.Matrix()
-                        m.setScale(r.width() / gb.width.toFloat(), r.height() / gb.height.toFloat())
-                        m.postTranslate(r.left, r.top)
-                        bs.setLocalMatrix(m)
-                        val fadeStart = if (bottomAnchored) r.bottom else r.top
-                        val fadeEnd = fadeStart + 56f * dp * 2.2f
-                        val sc = canvas.saveLayer(r.left, r.top, r.right, r.bottom, null)
-                        paint.shader = bs
-                        paint.color = Color.WHITE
-                        canvas.drawPath(path, paint)
-                        paint.shader = LinearGradient(
-                            0f, fadeStart, 0f, fadeEnd,
-                            intArrayOf(Color.WHITE, 0x00FFFFFF),
-                            floatArrayOf(0f, 1f),
-                            Shader.TileMode.CLAMP
-                        )
-                        paint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
-                        canvas.drawPath(path, paint)
-                        paint.xfermode = null
-                        paint.shader = null
-                        canvas.restoreToCount(sc)
-                        drawExitBar(canvas, r)
-                        paint.style = Paint.Style.STROKE
-                        paint.strokeWidth = 1f * dp
-                        paint.color = applyAlpha(Color.WHITE, 0.10f)
-                        canvas.drawPath(path, paint)
-                        paint.style = Paint.Style.FILL
-                        return
-                    } catch (_: Throwable) {}
-                }
-                try {
-                    if (compositorMode) {
-                        // 组合器在窗口背后实时模糊（自排除自身内容）：染色衬托真模糊
-                        paint.shader = LinearGradient(
-                            0f, y0, 0f, y1,
-                            intArrayOf(
-                                applyAlpha(dark, 0.42f * blurAmount.coerceAtLeast(0.35f)),
-                                applyAlpha(dark, 0.20f * blurAmount.coerceAtLeast(0.35f)),
-                                applyAlpha(dark, 0f)
-                            ),
-                            floatArrayOf(0f, 0.5f, 0.85f),
-                            Shader.TileMode.CLAMP
-                        )
-                    } else {
-                        // v0.2.0 策略C（无投屏授权且非 Shizuku）：简单半透明黑色渐变——
-                        // 模糊程度滑条此时语义=不透明程度（顶部 0.30~0.80 随滑条，向下渐隐）
-                        val op = 0.30f + 0.50f * blurAmount
-                        paint.shader = LinearGradient(
-                            0f, y0, 0f, y1,
-                            intArrayOf(
-                                applyAlpha(Color.BLACK, op),
-                                applyAlpha(Color.BLACK, op * 0.55f),
-                                applyAlpha(Color.BLACK, 0f)
-                            ),
-                            floatArrayOf(0f, 0.5f, 0.85f),
-                            Shader.TileMode.CLAMP
-                        )
-                    }
-                    canvas.drawPath(path, paint)
-                } catch (t: Throwable) {
-                    // v0.2.3.8：绘制异常降级纯色遮罩（此前此处抛错会直接崩掉悬浮窗进程）
-                    paint.shader = null
-                    paint.xfermode = null
-                    paint.color = applyAlpha(Color.BLACK, 0.45f)
-                    canvas.drawPath(path, paint)
-                    if (!fallbackLogged) {
-                        fallbackLogged = true
-                        ErrorLog.err("Guard", "面板渐变绘制异常，已降级纯色遮罩", t)
-                    }
+                    ErrorLog.err("Guard", "玻璃效果应用失败：底图=" + (gb != null) + "/" + (rg != null) +
+                        " HW画布=" + canvas.isHardwareAccelerated + " → 黑底显性降级（无静默回退路径）")
                 }
                 paint.shader = null
+                paint.xfermode = null
+                paint.color = applyAlpha(dark, 1f)
+                canvas.drawPath(path, paint)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f * dp
                 paint.color = applyAlpha(Color.WHITE, 0.10f)
