@@ -94,6 +94,164 @@ class GuardService : Service() {
     private var blurThread: HandlerThread? = null
     private var blurHandler: android.os.Handler? = null
 
+    // ===== v0.2.8o 苏库实时录屏管线（shell screenrecord 裸流→MediaCodec→帧回调）=====
+    // 不走用户态 MediaProjection：无授权弹窗、无跳转。仅 Shizuku/ROOT 通道可用；
+    // 无通道时回退旧授权流（实验室开关走系统弹窗）。
+    @Volatile private var shellLiveRunning = false
+    private var shellLiveThread: Thread? = null
+    private var shellLiveDecoder: android.media.MediaCodec? = null
+    private var shellLiveReader: ImageReader? = null
+    @Volatile private var shellLiveStop = false
+
+    private fun startShellLiveCapture() {
+        if (shellLiveRunning) return
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU && ShellRunner.channel != ShellRunner.Channel.ROOT) return
+        shellLiveRunning = true
+        shellLiveStop = false
+        ErrorLog.log("Guard", "苏库实时录屏管线启动（shell screenrecord，零授权）")
+        shellLiveThread = Thread {
+            val dw = resources.displayMetrics.widthPixels
+            val dh = screenHPx
+            val liveW = (dw / blurScale).coerceAtLeast(32)
+            val liveH = (dh / blurScale).coerceAtLeast(32)
+            while (!shellLiveStop) {
+                val svc = ShellRunner.remoteService()
+                if (svc == null) {
+                    try { Thread.sleep(1500) } catch (_: Throwable) {}
+                    continue
+                }
+                val pfd = try { svc.openScreenStream(liveW, liveH, 3500) } catch (t: Throwable) {
+                    ErrorLog.warn("Guard", "openScreenStream 失败: " + (t.message ?: "?"))
+                    null
+                }
+                if (pfd == null) {
+                    try { Thread.sleep(1500) } catch (_: Throwable) {}
+                    continue
+                }
+                try { decodeScreenStream(pfd, liveW, liveH) } catch (t: Throwable) {
+                    ErrorLog.warn("Guard", "screenrecord 解码流异常: " + (t.message ?: "?"))
+                }
+                try { pfd.close() } catch (_: Throwable) {}
+                try { svc.stopScreenStream() } catch (_: Throwable) {}
+                if (!shellLiveStop) {
+                    // screenrecord 180s 到上限/流断开 → 自动重启续流
+                    try { Thread.sleep(120) } catch (_: Throwable) {}
+                }
+            }
+            ErrorLog.log("Guard", "苏库实时录屏管线退出")
+        }.also { it.start() }
+    }
+
+    private fun stopShellLiveCapture() {
+        if (!shellLiveRunning) return
+        shellLiveStop = true
+        shellLiveRunning = false
+        try { shellLiveThread?.interrupt() } catch (_: Throwable) {}
+        shellLiveThread = null
+        try { shellLiveDecoder?.stop() } catch (_: Throwable) {}
+        try { shellLiveDecoder?.release() } catch (_: Throwable) {}
+        shellLiveDecoder = null
+        try { shellLiveReader?.close() } catch (_: Throwable) {}
+        shellLiveReader = null
+        try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
+    }
+
+    private var shellLiveCbHandler: android.os.Handler? = null
+
+    /** screenrecord H.264 裸流 → MediaCodec → ImageReader(RGBA) → 帧回调。
+     *  解码输出直接走 ImageReader Surface（零 YUV 转换）；SPS/PPS 随流带内馈入。 */
+    private fun decodeScreenStream(pfd: android.os.ParcelFileDescriptor, liveW: Int, liveH: Int) {
+        val reader = ImageReader.newInstance(liveW, liveH, PixelFormat.RGBA_8888, 3)
+        shellLiveReader = reader
+        val cbHandler = shellLiveCbHandler ?: run {
+            val th = HandlerThread("guard_shelllive").also { it.start() }
+            val h = android.os.Handler(th.looper)
+            shellLiveCbHandler = h
+            h
+        }
+        val fmt = android.media.MediaFormat.createVideoFormat("video/avc", liveW, liveH).apply {
+            setInteger(android.media.MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(android.media.MediaFormat.KEY_MAX_WIDTH, liveW)
+            setInteger(android.media.MediaFormat.KEY_MAX_HEIGHT, liveH)
+        }
+        val codec = android.media.MediaCodec.createDecoderByType("video/avc")
+        shellLiveDecoder = codec
+        codec.configure(fmt, reader.surface, null, 0)
+        codec.start()
+        val input = java.io.FileInputStream(pfd.fileDescriptor)
+        val buf = ByteArray(64 * 1024)
+        reader.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+            try {
+                val bmp = imageToBitmap(img)
+                if (bmp != null) {
+                    if (!liveLogged) {
+                        liveLogged = true
+                        ErrorLog.log("Guard", "苏库录屏首帧 " + bmp.width + "x" + bmp.height)
+                    }
+                    applyLiveBackdrop(bmp)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { img.close() } catch (_: Throwable) {}
+            }
+        }, cbHandler)
+        val info = android.media.MediaCodec.BufferInfo()
+        var eos = false
+        while (!shellLiveStop && !eos) {
+            // 馈入
+            val idx = codec.dequeueInputBuffer(10_000)
+            if (idx >= 0) {
+                val ib = codec.getInputBuffer(idx) ?: break
+                val n = input.read(buf)
+                if (n > 0) {
+                    ib.clear(); ib.put(buf, 0, n)
+                    codec.queueInputBuffer(idx, 0, n, 0, 0)
+                } else {
+                    codec.queueInputBuffer(idx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    eos = true
+                }
+            }
+            // 取出（解码直写 reader.surface，无需取字节）
+            while (true) {
+                val o = codec.dequeueOutputBuffer(info, 0)
+                if (o >= 0) codec.releaseOutputBuffer(o, true)
+                else if (o == android.media.MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED ||
+                    o == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+                else break
+            }
+        }
+        try { codec.stop() } catch (_: Throwable) {}
+        try { codec.release() } catch (_: Throwable) {}
+        try { input.close() } catch (_: Throwable) {}
+    }
+
+    private fun bmpW(b: android.graphics.Bitmap): String = b.width.toString() + "x" + b.height
+
+    /** v0.2.8o 采集源去自反馈：把自家玻璃覆盖区（展开面板=整宽半屏矩形）内的像素
+     *  用另一半屏真实内容做垂直镜像填充——面板区不再包含自己的渲染结果，
+     *  模糊/折射源纯净。仅改烘焙源位图，不动用户看到的画面。 */
+    private fun maskOutOwnGlass(raw: Bitmap) {
+        try {
+            val w = raw.width
+            val h = raw.height
+            val scale = w.toFloat() / resources.displayMetrics.widthPixels
+            val maskH = (halfHeightPx * scale).toInt().coerceIn(4, h / 2)
+            val top = if (prefs.inverted) h - maskH else 0
+            val px = IntArray(w * maskH)
+            raw.getPixels(px, 0, w, 0, top, w, maskH)
+            // 垂直镜像：以面板边界为轴，把另一侧半屏逐行翻转填入（顶部面板←下半屏，反之亦然）
+            val mirrored = IntArray(w * maskH)
+            for (y in 0 until maskH) {
+                val srcY = if (!prefs.inverted) 2 * maskH - 1 - y else maskH - 1 - y
+                val clamped = srcY.coerceIn(0, h - 1)
+                System.arraycopy(px, clamped * w, mirrored, y * w, w)
+            }
+            raw.setPixels(mirrored, 0, w, 0, top, w, maskH)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun startProjection(mp: MediaProjection) {
         releaseProjection()
         projection = mp
@@ -356,6 +514,9 @@ class GuardService : Service() {
         if (vdActive) return  // VD 模式：GlassPanelView GPU 着色器模糊，实时帧直达，无需软件底图
         if (state != STATE_ENGAGED) return  // 武装期用静态底图；仅面板展开时跑实时模糊管线（帧率）
         try {
+            // v0.2.8o 消除"玻璃套玻璃"递归：采集帧包含自家展开面板（半屏矩形），
+            // 该区域用边界外内容做镜像延展填充（用户可见内容不受影响，只改烘焙源）
+            maskOutOwnGlass(raw)
             // 半屏高度换算到底图分辨率：只做一次缩放（旧实现先钳制再二次缩放，
             // 面板底图只有 2/3 高度 → 纵向拉伸成色块）
             val panelH = (halfHeightPx * raw.height / screenHPx).coerceIn(8, raw.height)
@@ -469,10 +630,14 @@ class GuardService : Service() {
         }
     }
 
+    /** v0.2.8o 普通模式玻璃底图烘焙：算法与虚拟屏完全同源（GlassCore 渐进高斯，
+     *  radiusAt 剖面一致——"效果也复用"定案）。blurRadiusDp=0 → 纯衍射：1:1 全分辨率
+     *  拷贝、不降采样、不模糊（与虚拟屏 sharp 模式同语义）；色散折射由着色器承担。 */
     private fun buildGlassBackdrop(panel: Bitmap): Pair<Bitmap, Bitmap> {
+        val rRef = prefs.blurRadiusDp.coerceIn(0f, 64f)
+        val sharpMode = rRef <= 0.5f
         val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
-        val amount = prefs.blurAmount.coerceIn(0f, 1f)
-        val work = if (panel.width > targetW * 1.5f) {
+        val work = if (!sharpMode && panel.width > targetW * 1.5f) {
             val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
             Bitmap.createScaledBitmap(panel, targetW, nh, true)
         } else {
@@ -480,77 +645,18 @@ class GuardService : Service() {
         }
         val w = work.width
         val h = work.height
-
-        fun blur(src: Bitmap, f: Float): Bitmap = Bitmap.createScaledBitmap(
-            Bitmap.createScaledBitmap(src, (w * f).toInt().coerceAtLeast(4), (h * f).toInt().coerceAtLeast(4), true),
-            w, h, true
-        )
-        // 模糊半径（设置页输入框，dp）驱动：降采样因子 f = blurScale / (2·R_px)
-        //   滑块拉满 → R = 用户最大半径；滑块 0 → R 的 12.5%
-        //   双保险防崩：f 下界=4/workW（中间图最小 4px）；f 上界=0.45
-        val density = resources.displayMetrics.density
-        val rMaxPx = prefs.blurRadiusDp.coerceIn(2f, 64f) * density
-        val rPx = rMaxPx * lerpF(0.125f, 1f, amount)
-        val fHeavy = (blurScale / (2f * rPx)).coerceIn(4f / work.width, 0.45f)
-        val heavy = blur(work, fHeavy)
-        val medium = blur(work, (fHeavy * 4.7f).coerceAtMost(0.68f))
-        val light = blur(work, (fHeavy * 10f).coerceAtMost(0.85f))
-
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        // 基线：轻模糊铺满
-        c.drawBitmap(light, 0f, 0f, p)
-        // 顶部重模糊：自顶渐隐至 34% 高度
-        val sl1 = c.saveLayer(null, null)
-        c.drawBitmap(heavy, 0f, 0f, p)
-        p.shader = LinearGradient(
-            0f, 0f, 0f, h * 0.34f,
-            intArrayOf(Color.BLACK, Color.TRANSPARENT),
-            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-        )
-        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        c.drawRect(0f, 0f, w.toFloat(), h * 0.34f, p)
-        p.xfermode = null
-        p.shader = null
-        c.restoreToCount(sl1)
-        // 中层：28% 渐入、46% 峰值、72% 渐隐
-        val sl2 = c.saveLayer(null, null)
-        c.drawBitmap(medium, 0f, 0f, p)
-        p.shader = LinearGradient(
-            0f, 0f, 0f, h.toFloat(),
-            intArrayOf(Color.TRANSPARENT, 0xD9000000.toInt(), Color.TRANSPARENT),
-            floatArrayOf(0.28f, 0.46f, 0.72f), Shader.TileMode.CLAMP
-        )
-        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
-        p.xfermode = null
-        p.shader = null
-        c.restoreToCount(sl2)
-        // 染色（亚克力浓度）烘焙：顶部 -> 45% 渐无
-        p.shader = LinearGradient(
-            0f, 0f, 0f, h * 0.45f,
-            intArrayOf(
-                Color.argb((255 * lerpF(0.16f, 0.34f, amount)).toInt(), 24, 24, 28),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-        )
-        c.drawRect(0f, 0f, w.toFloat(), h * 0.45f, p)
-        p.shader = null
-        heavy.recycle()
-        medium.recycle()
-        light.recycle()
-        if (work !== panel) work.recycle()
-
-        // raw：轻平滑折射源（保持可辨细节）
-        val rawBmp = if (panel.width > targetW * 1.5f) {
-            val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
-            Bitmap.createScaledBitmap(panel, targetW, nh, true)
-        } else {
-            panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        if (!sharpMode) {
+            val px = IntArray(w * h)
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            // 与虚拟屏 bakeGlassBlur 同款映射：blurRadiusDp 即 1080 参考系最大半径
+            val rMaxWork = rRef * (w / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
+                GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
+            work.setPixels(px, 0, w, 0, 0, w, h)
         }
-        return Pair(out, rawBmp)
+        // raw：折射源 = 原样拷贝（与虚拟屏 uRaw 语义一致，sharp 帧直供）
+        val rawBmp = panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        return Pair(work, rawBmp)
     }
 
 
@@ -624,13 +730,19 @@ class GuardService : Service() {
                 if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
             }
             ACTION_PROJECTION_STOP -> {
-                // Shizuku 模式：实时模糊不受实验室开关约束，保持运行
-                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
-                    ErrorLog.log("Guard", "Shizuku 模式：忽略投影停止请求，实时模糊保持运行")
-                    if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
+                // v0.2.8o 苏库走 shell 录屏管线，旧投影语义仅无通道模式保留
+                stopShellLiveCapture()
+                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                    ShellRunner.channel == ShellRunner.Channel.ROOT) {
+                    ErrorLog.log("Guard", "苏库通道：投影停止请求即停止 shell 录屏管线")
                 } else {
                     releaseProjection()
                 }
+            }
+            ACTION_SHELL_LIVE -> {
+                // v0.2.8o 苏库录屏管线开关（实验室实时模糊 toggle）
+                val enable = intent?.getBooleanExtra("enable", true) ?: true
+                if (enable) startShellLiveCapture() else stopShellLiveCapture()
             }
             ACTION_VD_LAUNCH -> {
                 // v0.2.8h 防抖：黑屏期用户连点会堆叠多轮 teardown+setup+直启（"系统跳转三四道、
@@ -807,23 +919,22 @@ class GuardService : Service() {
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
-        // Shizuku 模式：无论实验室开关，实时模糊常开（逐帧 ~60fps 采样）。
-        // 先用 shell appops 静默授权 PROJECT_MEDIA（多数 ROM 跳过系统弹窗），
-        // 再拉起透明桥 Activity 完成 MediaProjection 令牌获取（令牌失效后下次武装自动重试）。
-        // v0.2.0：Shizuku + 实时模糊开关开启 → appops 静默授权 + 投影桥自动拉起
-        if (prefs.realtimeBlur && ShellRunner.channel == ShellRunner.Channel.SHIZUKU && projection == null && !projectionRequested) {
-            projectionRequested = true
-            try {
-                ShellRunner.exec("appops set $packageName PROJECT_MEDIA allow")
-            } catch (_: Throwable) {
-            }
-            try {
-                startActivity(
-                    Intent(this, ProjectionBridgeActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                )
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "拉起投影授权桥失败", t)
+        // v0.2.8o 苏库实时模糊走 shell screenrecord 裸流（READ_FRAME_BUFFER，零授权零弹窗
+        // 零跳转）；MediaProjection 授权桥仅无通道模式使用（用户明确定案）。
+        if (prefs.realtimeBlur) {
+            if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU || ShellRunner.channel == ShellRunner.Channel.ROOT) {
+                startShellLiveCapture()
+            } else if (projection == null && !projectionRequested) {
+                // 无通道回退：旧授权流（实验室开关手动授权）
+                projectionRequested = true
+                try {
+                    startActivity(
+                        Intent(this, ProjectionBridgeActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    )
+                } catch (t: Throwable) {
+                    ErrorLog.err("Guard", "拉起投影授权桥失败", t)
+                }
             }
         }
 
@@ -1126,6 +1237,8 @@ class GuardService : Service() {
         } else if (VDGuardActivity.instance != null) {
             main.post { closeVdGuard() }
         }
+        // v0.2.8o 苏库录屏管线随武装解除停止（VD 模式有独立管线，互不占用）
+        stopShellLiveCapture()
         detachWindows()
         state = STATE_IDLE
         streamActive = false
@@ -1858,6 +1971,8 @@ class GuardService : Service() {
      *  调用前须已置 vdLaunching=true；全程持生命周期锁拆建互斥。
      *  fromRebuild=true（自愈重建）：拆屏时相机已被 force-stop，跳过二次杀进程与静置，缩短恢复时间。 */
     private fun startVdSessionInternal(fromRebuild: Boolean = false) {
+        // v0.2.8o VD 有独立采集管线，苏库录屏让位（互不占用带宽/编码器）
+        stopShellLiveCapture()
         // v0.2.8f 持生命周期锁：先完全拆旧（含 force-stop 旧应用、releaseVirtualDisplay）
         // 再建新屏/直启——拆建互斥，杜绝"旧释放落在新创建之后"的竞争
         synchronized(vdLifecycleLock) {
@@ -2926,6 +3041,8 @@ class GuardService : Service() {
         const val ACTION_VD_REFRESH = "com.cameratouchguard.app.action.VD_REFRESH"
         const val ACTION_PROJECTION = "com.cameratouchguard.app.action.PROJECTION"
         const val ACTION_PROJECTION_STOP = "com.cameratouchguard.app.action.PROJECTION_STOP"
+        /** v0.2.8o 苏库 shell 录屏管线开关（enable: Boolean extra） */
+        const val ACTION_SHELL_LIVE = "com.cameratouchguard.app.action.SHELL_LIVE"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "guard_channel"

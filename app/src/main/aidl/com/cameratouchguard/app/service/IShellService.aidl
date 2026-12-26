@@ -1,6 +1,7 @@
 package com.cameratouchguard.app.service;
 
 import com.cameratouchguard.app.service.IShellTouchCallback;
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 import android.view.MotionEvent;
 
@@ -24,4 +25,10 @@ interface IShellService {
     boolean releaseVirtualDisplay();
     // 触摸注入：把物理屏事件转发到虚拟屏（shell 持 INJECT_EVENTS）
     boolean injectMotion(in MotionEvent ev, int displayId);
+
+    // ===== v0.2.8o shell 实时录屏（无需用户态 MediaProjection 授权）=====
+    // screenrecord --output-format=h264 经管道输出 H.264 裸流；返回读端 FD（失败 null）。
+    // shell uid 持 READ_FRAME_BUFFER，无授权弹窗、无跳转；180s 上限由应用侧自动重启续流。
+    ParcelFileDescriptor openScreenStream(int sizeW, int sizeH, int bitRateKbps);
+    void stopScreenStream();
 }

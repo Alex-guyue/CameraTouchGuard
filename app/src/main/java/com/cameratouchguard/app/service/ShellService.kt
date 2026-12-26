@@ -3,6 +3,7 @@ package com.cameratouchguard.app.service
 import android.graphics.Rect
 import android.hardware.input.InputManager
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
@@ -162,6 +163,37 @@ class ShellService : IShellService.Stub() {
         } catch (t: Throwable) {
             ""
         }
+    }
+
+    // ===== v0.2.8o shell 实时录屏：screenrecord 裸流经管道直供应用进程 =====
+    private val screenLock = Any()
+    private var screenStreamProc: Process? = null
+
+    override fun openScreenStream(sizeW: Int, sizeH: Int, bitRateKbps: Int): ParcelFileDescriptor? =
+        synchronized(screenLock) {
+            stopScreenStreamInternal()
+            try {
+                val p = RUNTIME.exec(arrayOf("sh", "-c",
+                    "screenrecord --output-format=h264 --size ${sizeW}x${sizeH} --bit-rate ${bitRateKbps}000 --time-limit 180 -"))
+                // Process 的 stdout 管道 FD 经 dup 跨 binder 传给应用进程（读端）
+                val fos = p.outputStream as java.io.FileOutputStream
+                val pfd = ParcelFileDescriptor.dup(fos.fd)
+                screenStreamProc = p
+                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps")
+                pfd
+            } catch (t: Throwable) {
+                Log.e(TAG, "openScreenStream 失败", t)
+                try { (screenStreamProc ?: return null).destroy() } catch (_: Throwable) {}
+                screenStreamProc = null
+                null
+            }
+        }
+
+    override fun stopScreenStream() = synchronized(screenLock) { stopScreenStreamInternal() }
+
+    private fun stopScreenStreamInternal() {
+        try { screenStreamProc?.destroy() } catch (_: Throwable) {}
+        screenStreamProc = null
     }
 
     override fun startTouchStream(cb: IShellTouchCallback?, screenW: Int, halfH: Int, inverted: Boolean) {

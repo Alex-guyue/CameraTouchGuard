@@ -69,11 +69,23 @@ class LabActivity : AppCompatActivity() {
             getString(R.string.lab_realtime_blur_desc),
             prefs.realtimeBlur, titleBig = true) { _, checked ->
             if (checked) {
-                // 每次开启都需要一次投屏授权（MediaProjection 令牌一次性）
-                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                // v0.2.8o 苏库/ROOT 通道：shell screenrecord 裸流，零授权零弹窗（用户定案）；
+                // 仅无通道时才走系统 MediaProjection 授权流
+                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                    ShellRunner.channel == ShellRunner.Channel.ROOT) {
+                    prefs.realtimeBlur = true
+                    ErrorLog.log("Lab", "苏库通道实时模糊：shell 录屏管线，无需授权")
+                    startService(Intent(this, GuardService::class.java)
+                        .setAction(GuardService.ACTION_SHELL_LIVE).putExtra("enable", true))
+                } else {
+                    // 每次开启都需要一次投屏授权（MediaProjection 令牌一次性）
+                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                }
             } else {
                 prefs.realtimeBlur = false
+                startService(Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_SHELL_LIVE).putExtra("enable", false))
                 startService(Intent(this, GuardService::class.java).setAction(GuardService.ACTION_PROJECTION_STOP))
             }
         }
@@ -149,7 +161,15 @@ class LabActivity : AppCompatActivity() {
         textCol.addView(TextView(this).apply {
             text = desc
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0x8EFFFFFF.toInt())
+            // v0.2.8o 动态 Material 取色（此前硬编码白色，浅色主题下不可读）
+            setTextColor(try {
+                com.google.android.material.color.MaterialColors.getColor(
+                    this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            } catch (_: Throwable) {
+                val tv = TypedValue()
+                theme.resolveAttribute(android.R.attr.textColorSecondary, tv, true)
+                tv.data
+            })
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4)
