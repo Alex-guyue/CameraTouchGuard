@@ -41,6 +41,10 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     private val text = TextViewLayer(context)
 
     private var blurAmount = 0.72f
+
+    // v0.2.8o 用户定案（临时，这几个版本生效）：面板恒定不透明——衬底+衰减带拉满，
+    // 透明部分将来由模糊算法提供；false 即回滚为原渐变透明面板
+    private val FORCE_OPAQUE_PANEL = true
     private var bottomAnchored = false
 
     /** 展开进度：0=胶囊，1=全幅面板 */
@@ -433,6 +437,20 @@ half4 main(float2 fragCoord) {
                 null
             }
             if (gb != null && rg != null && sh != null) {
+                // v0.2.8o 用户定案（临时）：面板恒定不透明——平台区/衰减带拉满全高
+                // （同胶囊手法），透明部分将来由模糊算法提供；改 false 即回滚
+                if (FORCE_OPAQUE_PANEL) {
+                    sh.setFloatUniform("uEdgeSideY", r.centerY())
+                    sh.setFloatUniform("uPlateau", r.height() * 10f)
+                    sh.setFloatUniform("uFade", r.height() * 10f)
+                    sh.setFloatUniform("uPresence", 1.0f)
+                }
+                // 恒定不透明衬底：着色器之下先铺不透明深色（shader 输出直接覆盖）
+                if (FORCE_OPAQUE_PANEL) {
+                    paint.shader = null
+                    paint.color = applyAlpha(dark, 1f)
+                    canvas.drawPath(path, paint)
+                }
                 sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
                 sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
                 sh.setFloatUniform(

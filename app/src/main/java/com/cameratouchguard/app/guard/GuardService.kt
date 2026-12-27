@@ -206,8 +206,32 @@ class GuardService : Service() {
         }, cbHandler)
         val info = android.media.MediaCodec.BufferInfo()
         var eos = false
-        var lastFrames = 0
-        var lastWatch = android.os.SystemClock.elapsedRealtime()
+        // 会话级结束标志（区别于全局 shellLiveStop：180s 到限正常续流时全局标志必须保持 false）
+        val sessionEnded = java.util.concurrent.atomic.AtomicBoolean(false)
+        // v0.2.8o 独立看门狗线程：读管道是阻塞式调用（不可中断），此前看门狗放在
+        // read 之后的循环里——read 卡死则永远走不到（本轮"模糊未生效"的排查盲区）。
+        // 现由外部线程监控：零帧超时主动 kill screenrecord 进程解锁阻塞 read。
+        val watchdog = Thread {
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            var last = 0
+            while (!sessionEnded.get()) {
+                try { Thread.sleep(5000) } catch (_: Throwable) { return@Thread }
+                if (sessionEnded.get() || shellLiveStop) break
+                val frames = shellLiveFrameCount
+                val el = android.os.SystemClock.elapsedRealtime() - t0
+                if (frames == last) {
+                    ErrorLog.warn("Guard", "苏库录屏 5s 无新帧（累计 " + frames + "，已运行 " +
+                        (el / 1000) + "s）诊断：" + readSrDiag().ifBlank { "无stderr记录" })
+                    if (frames == 0 && el >= 10000) {
+                        ErrorLog.warn("Guard", "苏库录屏 10s 零帧 → 主动终止 screenrecord 解锁阻塞读")
+                        try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
+                    }
+                }
+                last = frames
+            }
+        }
+        watchdog.start()
+        try {
         while (!shellLiveStop && !eos) {
             // 馈入
             val idx = codec.dequeueInputBuffer(10_000)
@@ -230,21 +254,18 @@ class GuardService : Service() {
                     o == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
                 else break
             }
-            // v0.2.8o 无帧看门狗：5s 无新帧 → 显性告警（本次"模糊未生效"定位用）
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (now - lastWatch >= 5000) {
-                if (shellLiveFrameCount == lastFrames) {
-                    ErrorLog.warn("Guard", "苏库录屏 5s 无新帧（累计 " + shellLiveFrameCount +
-                        "）——screenrecord/解码链路异常，底图将保持黑底显性降级")
-                }
-                lastFrames = shellLiveFrameCount
-                lastWatch = now
-            }
         }
-        try { codec.stop() } catch (_: Throwable) {}
-        try { codec.release() } catch (_: Throwable) {}
-        try { input.close() } catch (_: Throwable) {}
+        } finally {
+            sessionEnded.set(true)  // 看门狗线程退出（不动全局 shellLiveStop）
+            try { codec.stop() } catch (_: Throwable) {}
+            try { codec.release() } catch (_: Throwable) {}
+            try { input.close() } catch (_: Throwable) {}
+        }
     }
+
+    private fun readSrDiag(): String = try {
+        ShellRunner.exec("cat /data/local/tmp/ctg_sr_err.txt 2>/dev/null").take(220)
+    } catch (_: Throwable) { "" }
 
     private fun bmpW(b: android.graphics.Bitmap): String = b.width.toString() + "x" + b.height
 
@@ -1375,8 +1396,11 @@ class GuardService : Service() {
         // 延迟等待实时底图首帧（约 0.3s 到达）；确无底图（非 Shizuku/采集失败）才走 Shizuku 组合器反射
         main.postDelayed({
             if (state == STATE_ENGAGED && islandView?.hasGlassBackdrop() != true) {
-                compositorActive = tryCompositorBlurViaShizuku()
-                islandView?.setCompositorMode(compositorActive)
+                // v0.2.8o 组合器模糊停用：其绘制侧染色分支已随"回退路径全删除"移除
+                // （效果失败=黑底显性降级），且反射传参有误（ViewRootImpl≠SurfaceControl）。
+                // 未来重写为独立效果路径时再启用。compositorActive = tryCompositorBlurViaShizuku()
+                compositorActive = false
+                islandView?.setCompositorMode(false)
             }
         }, 700)
         ErrorLog.log("Guard", "防误触生效（$reason）")
@@ -2147,6 +2171,14 @@ class GuardService : Service() {
             try { VDGuardActivity.instance?.finish() } catch (_: Throwable) {}
         }
         ErrorLog.log("VD", if (keepHost) "虚拟屏已释放（宿主保留，无感重建）" else "虚拟屏已释放")
+        // v0.2.8o 业务互斥收尾：VD 会话结束 → 若守护开关开启则立即重新评估前台，
+        // 相机仍在前台则恢复悬浮窗武装（此前 VD 退出后无人触发评估，守护滞留解除态）
+        main.post {
+            if (state == STATE_IDLE && prefs.guardEnabled && vdActive == false && vdLaunching == false) {
+                ErrorLog.log("Guard", "VD 会话结束：重新评估前台 → 恢复悬浮窗守护（互斥解除）")
+                handleForeground(GuardBus.foregroundPkg)
+            }
+        }
         // v0.2.3.6：守护未启用且 VD 已结束 => 服务无进行中业务，空闲退出（主开关与 VD 是两个业务）
         main.postDelayed({
             if (state == STATE_IDLE && !prefs.guardEnabled && !vdActive && !vdLaunching && vdDisplayId <= 0) {
@@ -2537,25 +2569,17 @@ class GuardService : Service() {
     }
 
     private fun captureBackdrop() {
-        // 底图可用性门控：无采集能力时不再"拟态回退"——显性失败（黑底+记录），用户定案
-        val vdOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
-        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
-        if (!vdOn) {
-            if (!vdLogged) {
-                vdLogged = true
-                ErrorLog.err("Guard", "玻璃效果应用失败：采集能力不可用（通道/开关未就绪）→ 黑底显性降级")
-            }
-            // v0.2.8o：清陈旧底图（上一会话可能残留），由绘制层做黑底显性降级
+        // v0.2.8o 关键修复：采集能力与虚拟屏开关解耦（用户定案：两套业务完全独立）。
+        // 此前 vdOn 以"虚拟屏模式开关"为判据——开过一次 VD（virtualDisplayTouched=true）
+        // 且开关关闭时，悬浮窗玻璃采集被整体误杀（日志"采集能力不可用"）。
+        // 正确判据=shell 通道能力：screenrecord/screencap 均走 shell，与 VD 开关无关。
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
+            ShellRunner.channel != ShellRunner.Channel.ROOT) {
             main.post { islandView?.setGlassBackdrop(null, null) }
             return
         }
         if (projection != null && prefs.realtimeBlur) {
             return  // v0.2.0 策略A：实时帧管线在跑（开关开启+投影已授权），静态快照让位
-        }
-        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU) {
-            // v0.2.8o：同上——非苏库通道无截图能力，显性失败而非拟态
-            main.post { islandView?.setGlassBackdrop(null, null) }
-            return
         }
         Thread {
             var hidden: List<View> = emptyList()

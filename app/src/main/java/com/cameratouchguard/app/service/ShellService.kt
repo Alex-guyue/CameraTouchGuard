@@ -173,13 +173,22 @@ class ShellService : IShellService.Stub() {
         synchronized(screenLock) {
             stopScreenStreamInternal()
             try {
-                val p = RUNTIME.exec(arrayOf("sh", "-c",
-                    "screenrecord --output-format=h264 --size ${sizeW}x${sizeH} --bit-rate ${bitRateKbps}000 --time-limit 180 - 2>/data/local/tmp/ctg_sr_err.txt"))
+                // v0.2.8o 关键修复：直启 screenrecord（不经 sh -c）——此前 p.destroy() 只杀 sh
+                // 外壳，screenrecord 作为孤儿进程继续编码（180s），反复武装积累多个孤儿编码器
+                // → 系统全局掉帧（开发者选项的 GPU 合成调试项会放大损害），杀 Shizuku 才恢复。
+                // 直启后 destroy() 直接命中 screenrecord 本体；stderr 独立落盘供诊断。
+                val pb = ProcessBuilder(listOf(
+                    "screenrecord", "--output-format=h264",
+                    "--size", "${sizeW}x${sizeH}",
+                    "--bit-rate", "${bitRateKbps}000",
+                    "--time-limit", "180", "-"))
+                pb.redirectError(java.io.File("/data/local/tmp/ctg_sr_err.txt"))
+                val p = pb.start()
                 // Process 的 stdout 管道 FD 经 dup 跨 binder 传给应用进程（读端）
                 val fos = p.outputStream as java.io.FileOutputStream
                 val pfd = ParcelFileDescriptor.dup(fos.fd)
                 screenStreamProc = p
-                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps")
+                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps（直启）")
                 pfd
             } catch (t: Throwable) {
                 Log.e(TAG, "openScreenStream 失败", t)
