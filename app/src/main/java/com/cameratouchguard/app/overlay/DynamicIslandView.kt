@@ -125,20 +125,34 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
             }
         }
         clipToOutline = true
+        // v0.2.8o 框架级背景兜底：View background 由系统直接渲染（不经过任何自定义
+        // 绘制分支），自定义 onDraw 无论输出什么都无法让窗口整体不可见
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(Color.argb(255, 24, 24, 28))
+            cornerRadius = radiusPx.toFloat()
+        }
     }
 
     /** 出现：放大缩小 + 渐入（attach 后起动画，避免首帧透出终态） */
     fun showFluid() {
         animate().cancel()
-        alpha = 0f
-        scaleX = 0.78f
-        scaleY = 0.78f
+        // v0.2.8o 悬浮窗不可见排查：不再从 alpha=0 渐入——直接全可见（仅保留缩放弹性）。
+        // 若根视图 alpha 卡在 0（动画链路任何环节失效），窗口内容将整体不可见。
+        alpha = 1f
+        scaleX = 0.86f
+        scaleY = 0.86f
         post {
             animate()
-                .scaleX(1f).scaleY(1f).alpha(1f)
+                .scaleX(1f).scaleY(1f)
                 .setDuration(220L)
                 .setInterpolator(expandEase)
                 .start()
+        }
+        // v0.2.8o 取证：视图树可见性快照（定位"绘制了但屏幕上看不到"）
+        post {
+            ErrorLog.log("Guard", "流体云可见性快照: rootAlpha=$alpha rootVis=$visibility " +
+                "bodyVis=${body.visibility} body=${body.width}x${body.height} " +
+                "textVis=${text.visibility} attached=${body.isAttachedToWindow}")
         }
     }
 

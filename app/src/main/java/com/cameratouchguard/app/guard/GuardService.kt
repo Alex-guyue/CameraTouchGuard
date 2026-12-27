@@ -1069,7 +1069,9 @@ class GuardService : Service() {
         iv.showFluid()
         iv.onShownAsPill()
         pillView = iv
-        ErrorLog.log("Guard", "悬浮胶囊已挂载（${pillW}x$pillH @y=${lpP.y}）")
+        // v0.2.8o 取证：窗口参数全量记录（定位"挂载成功但屏幕上没有"）
+        ErrorLog.log("Guard", "悬浮胶囊已挂载（${pillW}x$pillH @x=${lpP.x},y=${lpP.y} " +
+            "flags=${lpP.flags} type=${lpP.type} fmt=${lpP.format} alpha=${lpP.alpha}）")
     }
 
     // ---------------- 流体云下拉手势（主动启动防误触，动画跟手） ----------------
