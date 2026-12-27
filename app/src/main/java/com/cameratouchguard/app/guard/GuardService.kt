@@ -842,6 +842,14 @@ class GuardService : Service() {
                 // v0.2.3.10：START_STICKY 系统重启（intent=null）且主开关未启用时仅待命——
                 // 此前会 ensureStarted → 相机任务回弹主屏（白名单）→ 自动 arm() → 守护"诡异复活"
                 if (intent == null && !prefs.guardEnabled) {
+                    // v0.2.8o 粘性重启闸门：无任何进行中业务（守护关+无VD）→ 彻底退出，
+                    // 杜绝"VD 退出空闲 stopSelf → 粘性复活 → 再退出"的循环churn（用户报的误启动）
+                    if (!vdActive && vdDisplayId <= 0 && !vdLaunching && state == STATE_IDLE) {
+                        ErrorLog.log("Guard", "粘性重启但无任何业务 → 彻底退出（START_NOT_STICKY）")
+                        stopForegroundCompat()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     ErrorLog.log("Guard", "系统重启服务但守护主开关未启用——仅待命")
                 } else {
                     ensureStarted()
@@ -962,21 +970,24 @@ class GuardService : Service() {
 
         // v0.2.8o 苏库实时模糊走 shell screenrecord 裸流（READ_FRAME_BUFFER，零授权零弹窗
         // 零跳转）；MediaProjection 授权桥仅无通道模式使用（用户明确定案）。
-        if (prefs.realtimeBlur) {
-            if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU || ShellRunner.channel == ShellRunner.Channel.ROOT) {
-                startShellLiveCapture()
-            } else if (projection == null && !projectionRequested) {
-                // 无通道回退：旧授权流（实验室开关手动授权）
-                projectionRequested = true
-                try {
-                    startActivity(
-                        Intent(this, ProjectionBridgeActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                    )
-                } catch (t: Throwable) {
-                    ErrorLog.err("Guard", "拉起投影授权桥失败", t)
-                }
+        // v0.2.8o 决策修订：screenrecord 镜像会话会让 SurfaceFlinger 每帧双合成，
+        // 叠加开发者选项的 GPU 合成调试项 → 全局掉帧（120→<30fps，第一轮即触发）。
+        // 实时管线改为仅实验室 ACTION_SHELL_LIVE 手动触发；武装期走静态截图底图
+        // （隐藏+截屏，已排除自身悬浮窗，无自反馈且开销一次性）。
+        if (prefs.realtimeBlur && ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
+            ShellRunner.channel != ShellRunner.Channel.ROOT && projection == null && !projectionRequested) {
+            // 无通道回退：旧授权流（实验室开关手动授权）
+            projectionRequested = true
+            try {
+                startActivity(
+                    Intent(this, ProjectionBridgeActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                )
+            } catch (t: Throwable) {
+                ErrorLog.err("Guard", "拉起投影授权桥失败", t)
             }
+        } else if (prefs.realtimeBlur && ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
+            ErrorLog.log("Guard", "实时录屏管线不在武装期自动启动（GPU 合成冲突待解）；静态底图路径运行")
         }
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
