@@ -367,6 +367,13 @@ half4 main(float2 fragCoord) {
                 val radius = lerp(r.height() / 2f, 28f * dp, progress / 0.5f)
                 val glow = (0.35f + 0.20f * breath) * alphaScale
                 val sg = screenGlass
+                // v0.2.8o 胶囊恒定不透明衬底（与面板同一策略）：先铺不透明深色再叠着色器，
+                // 着色器输出不可见时胶囊仍是显性黑底（悬浮窗"始终不出现"的兜底保证）
+                if (FORCE_OPAQUE_PANEL) {
+                    paint.shader = null
+                    paint.color = applyAlpha(dark, 1f)
+                    canvas.drawRoundRect(r, radius, radius, paint)
+                }
                 val shPill = if (sg != null && !sg.isRecycled && canvas.isHardwareAccelerated) {
                     ensureGlassShader()
                 } else {

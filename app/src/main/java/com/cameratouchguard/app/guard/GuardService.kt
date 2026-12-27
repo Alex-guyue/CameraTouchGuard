@@ -894,9 +894,16 @@ class GuardService : Service() {
                 disarmAll()
             } else if (inList && state == STATE_IDLE) {
                 // 复核发现其实还在相机里：重新武装（自愈）
-                GuardBus.foregroundPkg = fresh
-                ErrorLog.log("Guard", "迟滞复核：真实前台=$fresh 在名单，重新武装")
-                arm()
+                // v0.2.8o 业务隔离：VD 会话中禁用此自愈（vdActive && fresh==packageName 在
+                // VD 期间恒真 → 旧实现会在 VD 里把悬浮窗武装起来——"虚拟屏启动导致悬浮窗
+                // 守护跟随启动"的真正入口，handleForeground 的门控只挡了正面）
+                if (vdActive || vdLaunching) {
+                    ErrorLog.log("Guard", "VD 会话中：自愈武装跳过（业务隔离）")
+                } else {
+                    GuardBus.foregroundPkg = fresh
+                    ErrorLog.log("Guard", "迟滞复核：真实前台=$fresh 在名单，重新武装")
+                    arm()
+                }
             } else {
                 GuardBus.foregroundPkg = fresh
                 ErrorLog.log("Guard", "迟滞复核：真实前台=$fresh 在名单，保持防护")
@@ -920,7 +927,17 @@ class GuardService : Service() {
                 }
             }
             inList && state != STATE_IDLE -> {
-                // 已武装：保持常驻，不重复添加窗口（防闪烁）
+                // v0.2.8o 窗口丢失自愈：state 停留在 ARMED/ENGAGED 但胶囊与面板窗口均已
+                // 不存在（任何历史路径"拆窗未复位状态"都会走到这里）→ 旧实现"保持常驻"
+                // 永不重挂 → 悬浮窗永远不出现。现在检测到窗口全无即重新武装。
+                if (pillView == null && islandView == null && !vdActive && !vdLaunching) {
+                    ErrorLog.err("Guard", "状态=$state 但悬浮窗窗口全无 → 窗口丢失自愈（重新武装）")
+                    detachWindows()
+                    state = STATE_IDLE
+                    GuardBus.guardState = GuardBus.STATE_IDLE
+                    arm()
+                }
+                // 已武装且窗口在：保持常驻，不重复添加窗口（防闪烁）
             }
             !inList && state != STATE_IDLE -> {
                 // 迟滞：多任务/通知栏/桌面等过渡界面不立即退出

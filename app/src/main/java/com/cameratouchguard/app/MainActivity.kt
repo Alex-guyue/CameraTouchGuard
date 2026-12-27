@@ -328,9 +328,12 @@ class MainActivity : AppCompatActivity(), Shizuku.OnRequestPermissionResultListe
 
         // v0.2.0：FAB 工作状态 + 副按钮可见性实时评估（修复：虚拟屏策略变为可用后按钮不及时出现——
         // 旧实现仅在 onCreate 判定一次，Shizuku 后连接时按钮永远不出现）
-        // v0.2.3.9：VD 按钮 = Shizuku 曾就绪即常驻（服务停止时模式回调会把 channel 重置为 NONE，
-        // 但 Shizuku 权限本身仍有效——独立业务不应被守护生命周期影响）
-        val vdOn = shizukuReady || ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        // v0.2.8o：VD 按钮 = 通道可用 && 虚拟屏模式开关开启（用户定案：实验室关闭虚拟屏
+        // 模式后按钮应消失；此前只看通道可用性，开关语义丢失）。未触摸过开关时沿用默认
+        // （苏库通道=开），与 captureBackdrop 的默认语义一致。
+        val vdSwitchOn = if (prefs.virtualDisplayTouched) prefs.virtualDisplayMode
+        else ShellRunner.channel == ShellRunner.Channel.SHIZUKU
+        val vdOn = (shizukuReady || ShellRunner.channel == ShellRunner.Channel.SHIZUKU) && vdSwitchOn
         fabMain.setImageResource(if (running) R.drawable.ic_stop else R.drawable.ic_play)
         val tint = com.google.android.material.color.MaterialColors.getColor(
             fabMain,
