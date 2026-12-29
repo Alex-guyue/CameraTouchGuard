@@ -72,6 +72,10 @@ class GuardService : Service() {
     private var screenHPx = 0
 
     private var state = STATE_IDLE
+
+    /** v0.2.8o 武装代际：captureBackdrop 是异步的（截图≈1s），回调挂载胶囊前校验代际，
+     *  防止"解除/再武装发生在截图途中"时旧回调把胶囊挂回来（幽灵胶囊） */
+    @Volatile private var armGen = 0
     private var streamActive = false
     private var prevScore = 0f
     private var lockoutUntil = 0L
@@ -970,6 +974,7 @@ class GuardService : Service() {
     private fun arm() {
         val manager = wm ?: return
         if (pillView != null) return
+        val gen = ++armGen  // v0.2.8o 武装代际（截图完成回调校验用）
 
         val screenH = try {
             manager.currentWindowMetrics.bounds.height()
@@ -1009,36 +1014,45 @@ class GuardService : Service() {
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
         // 结构性保证透传：触摸原生直达相机，OEM 对 NOT_TOUCHABLE 的兼容差异不再可能影响透传。
-        // 关键顺序：先截图再挂胶囊 —— 胶囊未挂载时画面里没有它，底图天然干净（无自反馈白化）。
-        // v0.2.3.6：武装 = 纯悬浮窗模式（虚拟屏是独立业务，仅按钮 ACTION_VD_LAUNCH 进入，与武装无关）
-        captureBackdrop()
-        showPill()
-        if (pillView == null) return // 胶囊添加失败则不武装
+        // v0.2.8o 决定性修复：胶囊挂载移入"截图完成回调"——挂载时底图已就绪且胶囊
+        // 从未存在过（截图天然干净），此前"先挂后截→隐藏舞蹈→恢复成空操作"的
+        // 闭包捕获陷阱（恢复读到被重置的空列表）导致胶囊永久 INVISIBLE（rootVis=4）。
+        captureBackdrop {
+            if (gen != armGen || exiting) {
+                ErrorLog.log("Guard", "武装回调失效（代际变化/服务退出）——放弃挂载胶囊")
+                return@captureBackdrop
+            }
+            showPill()
+            if (pillView == null) {  // 胶囊添加失败则不武装
+                ErrorLog.err("Guard", "胶囊挂载失败，武装中止", null)
+                return@captureBackdrop
+            }
 
-        state = STATE_ARMED
-        GuardBus.guardState = GuardBus.STATE_ARMED
-        GuardBus.notifyUi()
-        ErrorLog.log("Guard", "武装完成（悬浮窗模式）")
+            state = STATE_ARMED
+            GuardBus.guardState = GuardBus.STATE_ARMED
+            GuardBus.notifyUi()
+            ErrorLog.log("Guard", "武装完成（悬浮窗模式）")
 
-        // 传感器辅助判定（距离/光线），需持续覆盖才触发
-        if (prefs.sensorAssist) {
-            sensorMonitor?.stop()
-            sensorMonitor = PalmSensorMonitor(this, prefs.sensorSensitivity) { covered ->
-                main.post { handleSensorCovered(covered) }
-            }.also { it.start() }
-        } else {
-            sensorMonitor?.stop()
-            sensorMonitor = null
+            // 传感器辅助判定（距离/光线），需持续覆盖才触发
+            if (prefs.sensorAssist) {
+                sensorMonitor?.stop()
+                sensorMonitor = PalmSensorMonitor(this, prefs.sensorSensitivity) { covered ->
+                    main.post { handleSensorCovered(covered) }
+                }.also { it.start() }
+            } else {
+                sensorMonitor?.stop()
+                sensorMonitor = null
+            }
+
+            // 灵敏度接线到原始流阈值 + 启动驱动级原始触摸流（带重试，防通道竞态）
+            rawJudge.configure(prefs.sensitivity)
+            rawFrames = 0
+            rawContacts = 0
+            rawLastFrameAt = 0
+            startRawStream()
+            main.removeCallbacks(rawHeartbeat)
+            main.postDelayed(rawHeartbeat, 3000)
         }
-
-        // 灵敏度接线到原始流阈值 + 启动驱动级原始触摸流（带重试，防通道竞态）
-        rawJudge.configure(prefs.sensitivity)
-        rawFrames = 0
-        rawContacts = 0
-        rawLastFrameAt = 0
-        startRawStream()
-        main.removeCallbacks(rawHeartbeat)
-        main.postDelayed(rawHeartbeat, 3000)
     }
 
     /**
@@ -1303,6 +1317,8 @@ class GuardService : Service() {
     }
 
     private fun disarmAll() {
+        // v0.2.8o 失效在途武装回调（截图途中解除 → 旧回调不得挂载胶囊）
+        armGen++
         if (vdActive || vdDisplayId > 0) {
             Thread { teardownVirtualDisplay() }.start()
         } else if (VDGuardActivity.instance != null) {
@@ -2598,37 +2614,57 @@ class GuardService : Service() {
         }
     }
 
-    private fun captureBackdrop() {
+    private fun captureBackdrop(onDone: (() -> Unit)? = null) {
         // v0.2.8o 关键修复：采集能力与虚拟屏开关解耦（用户定案：两套业务完全独立）。
         // 此前 vdOn 以"虚拟屏模式开关"为判据——开过一次 VD（virtualDisplayTouched=true）
         // 且开关关闭时，悬浮窗玻璃采集被整体误杀（日志"采集能力不可用"）。
         // 正确判据=shell 通道能力：screenrecord/screencap 均走 shell，与 VD 开关无关。
+        //
+        // v0.2.8o 永久INVISIBLE修复：恢复可见性的 lambda 执行时读到的捕获变量 hidden
+        // 已被采集线程重置为 emptyList()（Kotlin 闭包按 Ref 捕获 var，执行期取值）→
+        // 恢复成空操作 → 胶囊永久 INVISIBLE（rootVis=4 快照铁证）。
+        // 修复=隐藏列表装进"盒子"在主线程当场赋值，恢复读盒子快照；另加 latch 保证
+        // 隐藏确实生效后再截屏。onDone 回调让武装路径"截图完成后再挂胶囊"（挂载时
+        // 底图已就绪，胶囊从未被隐藏过）。
         if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
             ShellRunner.channel != ShellRunner.Channel.ROOT) {
-            main.post { islandView?.setGlassBackdrop(null, null) }
+            main.post {
+                islandView?.setGlassBackdrop(null, null)
+                onDone?.invoke()
+            }
             return
         }
         if (projection != null && prefs.realtimeBlur) {
-            return  // v0.2.0 策略A：实时帧管线在跑（开关开启+投影已授权），静态快照让位
+            onDone?.invoke()  // v0.2.0 策略A：实时帧管线在跑，静态快照让位，直接进入回调
+            return
         }
         Thread {
-            var hidden: List<View> = emptyList()
+            val hiddenBox = arrayOf<List<View>>(emptyList())
             try {
                 val path = "/data/local/tmp/guard_cap.png"
-                // 隐藏自身悬浮窗（防止把流体云自己拍进底图）→ 等一帧合成 → 截图 → 恢复
+                // 隐藏自身悬浮窗（防止把流体云自己拍进底图）→ latch 确认生效 → 截图 → 恢复
+                // 盒子快照：列表在主线程当场写入，恢复 lambda 只读盒子（不再依赖被重置的捕获变量）
+                val hidLatch = java.util.concurrent.CountDownLatch(1)
                 main.post {
-                    hidden = listOfNotNull(islandView, pillView)
+                    val list = listOfNotNull(islandView, pillView)
                         .filter { it.visibility == android.view.View.VISIBLE }
-                    hidden.forEach { it.visibility = android.view.View.INVISIBLE }
+                    list.forEach { it.visibility = android.view.View.INVISIBLE }
+                    hiddenBox[0] = list
+                    hidLatch.countDown()
                 }
-                Thread.sleep(140)
+                hidLatch.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(120)  // 留一帧合成时间：确保隐藏后的画面确实上屏
                 // shell 身份写入 /data/local/tmp（shell 可写），chmod 644 后应用可读
                 ShellRunner.exec("screencap -p $path && chmod 644 $path")
-                main.post { hidden.forEach { it.visibility = android.view.View.VISIBLE } }
-                hidden = emptyList()
+                // 恢复可见性（读盒子快照，非捕获变量）
+                main.post { hiddenBox[0].forEach { it.visibility = android.view.View.VISIBLE } }
                 val raw = FileInputStream(path).use { BitmapFactory.decodeStream(it) }
                     ?: run {
                         ErrorLog.log("Guard", "背景抓取：解码失败")
+                        main.post {
+                            islandView?.setGlassBackdrop(null, null)
+                            onDone?.invoke()
+                        }
                         return@Thread
                     }
                 val panelH = halfHeightPx.coerceIn(8, raw.height)
@@ -2647,6 +2683,8 @@ class GuardService : Service() {
                     raw.copy(raw.config ?: Bitmap.Config.ARGB_8888, false)
                 }
                 main.post {
+                    // v0.2.8o：先 onDone（挂载胶囊）再应用底图——胶囊挂载即有玻璃，无需隐藏舞蹈
+                    onDone?.invoke()
                     islandView?.setGlassBackdrop(blurBmp, rawBmp)
                     pillView?.setScreenGlass(
                         screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
@@ -2658,7 +2696,10 @@ class GuardService : Service() {
                 ErrorLog.log("Guard", "背景抓取成功：面板+胶囊液态玻璃底图已应用（已排除自身悬浮窗）")
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "背景抓取失败", t)
-                main.post { hidden.forEach { it.visibility = android.view.View.VISIBLE } }
+                main.post {
+                    hiddenBox[0].forEach { it.visibility = android.view.View.VISIBLE }
+                    onDone?.invoke()
+                }
             }
         }.start()
     }
