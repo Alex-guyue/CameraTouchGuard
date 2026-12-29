@@ -116,8 +116,15 @@ class GuardService : Service() {
     @Volatile private var shellLiveFrameCount = 0
 
     private fun startShellLiveCapture() {
-        if (shellLiveRunning) return
-        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU && ShellRunner.channel != ShellRunner.Channel.ROOT) return
+        // v0.2.8o 诊断显性化：此前两个静默 early-return 造成"实时模糊失效且无日志"排查盲区
+        if (shellLiveRunning) {
+            ErrorLog.warn("Guard", "实时管线已在运行，忽略重复启动请求")
+            return
+        }
+        if (ShellRunner.channel != ShellRunner.Channel.SHIZUKU && ShellRunner.channel != ShellRunner.Channel.ROOT) {
+            ErrorLog.warn("Guard", "实时管线启动被拒：通道=${ShellRunner.channel}（仅苏库/ROOT）")
+            return
+        }
         shellLiveRunning = true
         shellLiveStop = false
         ErrorLog.log("Guard", "苏库实时录屏管线启动（shell screenrecord，零授权）")
@@ -288,6 +295,18 @@ class GuardService : Service() {
             val w = raw.width
             val h = raw.height
             val scale = w.toFloat() / resources.displayMetrics.widthPixels
+            // v0.2.8o 胶囊矩形去自反馈：ARMED 态自家玻璃=小胶囊（截屏兜底移除后胶囊
+            // 底图来自实时帧，胶囊自身会出现在采集画面里 → 白化递归），镜像延展填充
+            val lp = lpPill
+            if (lp != null && pillView != null) {
+                mirrorFill(
+                    raw,
+                    (lp.x * scale).toInt().coerceIn(0, w - 1),
+                    (lp.y * scale).toInt().coerceIn(0, h - 1),
+                    (lp.width * scale).toInt().coerceAtLeast(1),
+                    (lp.height * scale).toInt().coerceAtLeast(1)
+                )
+            }
             val maskH = (halfHeightPx * scale).toInt().coerceIn(4, h / 2)
             val top = if (prefs.inverted) h - maskH else 0
             val px = IntArray(w * maskH)
@@ -300,6 +319,26 @@ class GuardService : Service() {
                 System.arraycopy(px, clamped * w, mirrored, y * w, w)
             }
             raw.setPixels(mirrored, 0, w, 0, top, w, maskH)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v0.2.8o 小矩形镜像填充：以矩形底边为轴，从矩形下方逐行取镜像源覆盖矩形内容 */
+    private fun mirrorFill(raw: Bitmap, x0: Int, y0: Int, fw: Int, fh: Int) {
+        try {
+            val w = raw.width
+            val h = raw.height
+            val fw2 = fw.coerceAtMost(w - x0)
+            val fh2 = fh.coerceAtMost(h - y0)
+            if (fw2 <= 0 || fh2 <= 0) return
+            val mirrored = IntArray(fw2 * fh2)
+            val srcRow = IntArray(fw2)
+            for (y in 0 until fh2) {
+                val srcY = (y0 + fh2 + (fh2 - y)).coerceIn(0, h - 1)
+                raw.getPixels(srcRow, 0, fw2, x0, srcY, fw2, 1)
+                System.arraycopy(srcRow, 0, mirrored, y * fw2, fw2)
+            }
+            raw.setPixels(mirrored, 0, fw2, x0, y0, fw2, fh2)
         } catch (_: Throwable) {
         }
     }
@@ -564,7 +603,10 @@ class GuardService : Service() {
     /** 实时帧：裁全面板 -> 帽区条带渐变模糊（亚克力帽）+ 主体轻平滑底图（液态玻璃折射源） */
     private fun applyLiveBackdrop(raw: Bitmap) {
         if (vdActive) return  // VD 模式：GlassPanelView GPU 着色器模糊，实时帧直达，无需软件底图
-        if (state != STATE_ENGAGED) return  // 武装期用静态底图；仅面板展开时跑实时模糊管线（帧率）
+        // v0.2.8o 用户定案：实时模糊开启时胶囊态（ARMED）也吃实时帧——此前只在 ENGAGED
+        // 生效（"武装期用静态底图"旧策略），截屏兜底移除后胶囊将永远无底图（显性失败黑底）。
+        // 实时帧同时喂胶囊（screenGlass）与面板（glassBackdrop）。
+        if (state != STATE_ARMED && state != STATE_ENGAGED) return
         try {
             // v0.2.8o 消除"玻璃套玻璃"递归：采集帧包含自家展开面板（半屏矩形），
             // 该区域用边界外内容做镜像延展填充（用户可见内容不受影响，只改烘焙源）
@@ -1001,6 +1043,8 @@ class GuardService : Service() {
         // 静态截图只作首帧/兜底。历史风险记录：screenrecord 镜像会话 + 开发者选项的
         // GPU 合成调试项曾致全局掉帧（用户当时已关闭调试项 + 我们暂缓管线双重缓解）；
         // 现按用户要求恢复自动启动，若再遇卡顿可关实验室"实时模糊背景"开关退回静态。
+        ErrorLog.log("Guard", "实时模糊开关=" + prefs.realtimeBlur +
+            " 通道=" + ShellRunner.channel + " 投影=" + (projection != null))
         if (prefs.realtimeBlur &&
             (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
                 ShellRunner.channel == ShellRunner.Channel.ROOT)) {
@@ -1089,6 +1133,12 @@ class GuardService : Service() {
         iv.setOnTouchListener(pillTouchListener)
         iv.showFluid()
         iv.onShownAsPill()
+        // v0.2.8o 防误触解除后重挂胶囊：喂缓存底图（实时帧会在百毫秒级接续刷新，
+        // 缓存消除空窗期的黑胶囊——用户实测"第二次收回再展开胶囊是黑色的"）
+        pillScreenCache?.let {
+            iv.setScreenGlass(it, lpP.x, lpP.y,
+                resources.displayMetrics.widthPixels, screenHPx)
+        }
         pillView = iv
         // v0.2.8o 取证：窗口参数全量记录（定位"挂载成功但屏幕上没有"）
         ErrorLog.log("Guard", "悬浮胶囊已挂载（${pillW}x$pillH @x=${lpP.x},y=${lpP.y} " +
@@ -1462,8 +1512,14 @@ class GuardService : Service() {
             if (panelBlurCache != null && panelRawCache != null && islandView != null) {
                 islandView?.setGlassBackdrop(panelBlurCache, panelRawCache)
                 ErrorLog.log("Guard", "面板玻璃底图复用缓存（无闪烁接管）")
+            } else if (prefs.realtimeBlur &&
+                (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                    ShellRunner.channel == ShellRunner.Channel.ROOT)) {
+                // v0.2.8o 用户定案：实时模糊开启时不截图兜底——显性失败样式，等实时帧
+                islandView?.setGlassBackdrop(null, null)
+                ErrorLog.err("Guard", "面板玻璃底图缺失（实时帧未到）→ 显性失败样式")
             } else {
-                captureBackdrop()  // 缓存缺失兜底（武装采集失败等）
+                captureBackdrop()  // 实时模糊关闭时才走截图
             }
         }
         liveLogged = false
@@ -2664,6 +2720,17 @@ class GuardService : Service() {
         }
         if (projection != null && prefs.realtimeBlur) {
             onDone?.invoke()  // v0.2.0 策略A：实时帧管线在跑，静态快照让位，直接进入回调
+            return
+        }
+        // v0.2.8o 用户定案（本轮）：实时模糊开启时**禁用截屏兜底**——渲染失败=显性黑底
+        // 样式（无静默退路/无拟态/无其他效果），"宁愿显示失败"。截屏仅在实时模糊
+        // 关闭时使用（关闭态的样式用户后续给新需求）。胶囊先挂载（黑底），实时帧
+        // 到达后由 applyLiveBackdrop 喂上玻璃。
+        if (prefs.realtimeBlur &&
+            (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                ShellRunner.channel == ShellRunner.Channel.ROOT)) {
+            ErrorLog.log("Guard", "实时模糊开启：跳过截屏兜底（渲染失败=显性黑底，等待实时帧）")
+            main.post { onDone?.invoke() }
             return
         }
         Thread {

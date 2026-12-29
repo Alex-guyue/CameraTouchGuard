@@ -69,11 +69,15 @@ class LabActivity : AppCompatActivity() {
             getString(R.string.lab_realtime_blur_desc),
             prefs.realtimeBlur, titleBig = true) { _, checked ->
             if (checked) {
-                // v0.2.8o 苏库/ROOT 通道：shell screenrecord 裸流，零授权零弹窗（用户定案）；
+                // v0.2.8o 关键修复：先落盘 true 再分流——此前仅在苏库/ROOT 分支落盘，
+                // 若开关时刻服务未跑（通道=NONE）走授权流且授权未完成，开关会被落盘
+                // 为 false（UI 显示开、实际关）→ 武装期永远不启动实时管线（用户实测
+                // "重开开关也没用"+日志截图路径仍在跑的元凶）
+                prefs.realtimeBlur = true
+                // 苏库/ROOT 通道：shell screenrecord 裸流，零授权零弹窗（用户定案）；
                 // 仅无通道时才走系统 MediaProjection 授权流
                 if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
                     ShellRunner.channel == ShellRunner.Channel.ROOT) {
-                    prefs.realtimeBlur = true
                     ErrorLog.log("Lab", "苏库通道实时模糊：shell 录屏管线，无需授权")
                     startService(Intent(this, GuardService::class.java)
                         .setAction(GuardService.ACTION_SHELL_LIVE).putExtra("enable", true))
