@@ -793,6 +793,13 @@ class GuardService : Service() {
         }
         when (intent?.action) {
             ACTION_STOP -> {
+                // v0.2.8o 用户定案：停止守护=无条件全面清扫（无论状态是否正常）——
+                // 兜底保险：孤儿编码器/残留镜像会话曾偶现全局卡顿且难复现，
+                // 停止即清扫，保证 shell 侧不残留任何我们的进程资源
+                try {
+                    if (state != STATE_IDLE) disarmAll() else detachWindows()
+                } catch (_: Throwable) {}
+                forceCleanupShellSide()
                 stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
@@ -1410,6 +1417,38 @@ class GuardService : Service() {
         streamActive = false
         GuardBus.guardState = GuardBus.STATE_IDLE
         GuardBus.notifyUi()
+    }
+
+    /** v0.2.8o 用户定案：停止守护时的无条件 shell 侧清扫——无论状态是否正常执行。
+     *  背景：孤儿 screenrecord 编码器/残留镜像会话曾偶现全局卡顿（难复现），停止即清扫。
+     *  清理对象：
+     *  - 实时管线/触摸流/投影/虚拟屏（各自有幂等停止函数）
+     *  - 孤儿 screenrecord：pkill 特征=我们独有的参数序 "screenrecord --output-format=h264"，
+     *    系统录屏不经 CLI screenrecord，不会误伤
+     *  - 孤儿 getevent：pkill 特征=带 /dev/input/event 路径的 getevent（ShellService 正常
+     *    停止流程已先行执行，此处只兜底异常残留） */
+    private fun forceCleanupShellSide() {
+        try { stopShellLiveCapture() } catch (_: Throwable) {}
+        try { stopRawStream() } catch (_: Throwable) {}
+        try { releaseProjection() } catch (_: Throwable) {}
+        try {
+            if (vdActive || vdLaunching || vdDisplayId > 0) {
+                Thread { teardownVirtualDisplay() }.start()
+            }
+        } catch (_: Throwable) {}
+        Thread {
+            try {
+                val out = ShellRunner.exec(
+                    "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; " +
+                        "pkill -f 'getevent.*dev/input/event' 2>/dev/null; " +
+                        "rm -f /data/local/tmp/guard_cap.png 2>/dev/null; echo CLEANED"
+                )
+                ErrorLog.log("Guard", "孤儿清扫已执行（screenrecord/getevent 特征清理+临时文件）" +
+                    if (out.contains("CLEANED")) "" else "（无通道，shell 清理跳过）")
+            } catch (t: Throwable) {
+                ErrorLog.warn("Guard", "孤儿清扫异常（无通道环境属预期）: " + t.message)
+            }
+        }.start()
     }
 
     private fun detachWindows() {
