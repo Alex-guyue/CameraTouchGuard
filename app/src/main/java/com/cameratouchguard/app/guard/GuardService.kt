@@ -1064,7 +1064,7 @@ class GuardService : Service() {
                 val hasShizuku = try { ShellRunner.probeShizuku() } catch (_: Throwable) { false }
                 val hasRoot = !hasShizuku && try { ShellRunner.probeRoot() } catch (_: Throwable) { false }
                 main.post {
-                    if (!prefs.realtimeBlur) return@main.post
+                    if (!prefs.realtimeBlur) return@post
                     if (hasShizuku || hasRoot) {
                         ShellRunner.channel = if (hasShizuku) ShellRunner.Channel.SHIZUKU
                         else ShellRunner.Channel.ROOT
