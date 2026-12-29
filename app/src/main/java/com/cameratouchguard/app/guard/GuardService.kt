@@ -76,6 +76,13 @@ class GuardService : Service() {
     /** v0.2.8o 武装代际：captureBackdrop 是异步的（截图≈1s），回调挂载胶囊前校验代际，
      *  防止"解除/再武装发生在截图途中"时旧回调把胶囊挂回来（幽灵胶囊） */
     @Volatile private var armGen = 0
+
+    /** v0.2.8o 面板玻璃底图缓存：武装采集成功即缓存，pull/engage 直接复用——
+     *  此前 engage 重新"隐藏-截图-恢复"（≈半秒 INVISIBLE）= 用户实测的展开闪烁。
+     *  生命周期：武装采集→缓存→跟手/接管续用→detachWindows 时回收 */
+    private var panelBlurCache: Bitmap? = null
+    private var panelRawCache: Bitmap? = null
+    private var pillScreenCache: Bitmap? = null
     private var streamActive = false
     private var prevScore = 0f
     private var lockoutUntil = 0L
@@ -990,13 +997,15 @@ class GuardService : Service() {
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
         ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted}")
 
-        // v0.2.8o 苏库实时模糊走 shell screenrecord 裸流（READ_FRAME_BUFFER，零授权零弹窗
-        // 零跳转）；MediaProjection 授权桥仅无通道模式使用（用户明确定案）。
-        // v0.2.8o 决策修订：screenrecord 镜像会话会让 SurfaceFlinger 每帧双合成，
-        // 叠加开发者选项的 GPU 合成调试项 → 全局掉帧（120→<30fps，第一轮即触发）。
-        // 实时管线改为仅实验室 ACTION_SHELL_LIVE 手动触发；武装期走静态截图底图
-        // （隐藏+截屏，已排除自身悬浮窗，无自反馈且开销一次性）。
-        if (prefs.realtimeBlur && ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
+        // v0.2.8o 用户定案（本轮）：默认动态模糊，武装期自动启动 shell 实时录屏管线，
+        // 静态截图只作首帧/兜底。历史风险记录：screenrecord 镜像会话 + 开发者选项的
+        // GPU 合成调试项曾致全局掉帧（用户当时已关闭调试项 + 我们暂缓管线双重缓解）；
+        // 现按用户要求恢复自动启动，若再遇卡顿可关实验室"实时模糊背景"开关退回静态。
+        if (prefs.realtimeBlur &&
+            (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                ShellRunner.channel == ShellRunner.Channel.ROOT)) {
+            startShellLiveCapture()
+        } else if (prefs.realtimeBlur && ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
             ShellRunner.channel != ShellRunner.Channel.ROOT && projection == null && !projectionRequested) {
             // 无通道回退：旧授权流（实验室开关手动授权）
             projectionRequested = true
@@ -1008,8 +1017,6 @@ class GuardService : Service() {
             } catch (t: Throwable) {
                 ErrorLog.err("Guard", "拉起投影授权桥失败", t)
             }
-        } else if (prefs.realtimeBlur && ShellRunner.channel == ShellRunner.Channel.SHIZUKU) {
-            ErrorLog.log("Guard", "实时录屏管线不在武装期自动启动（GPU 合成冲突待解）；静态底图路径运行")
         }
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
@@ -1151,6 +1158,12 @@ class GuardService : Service() {
         iv.setBlurAmount(prefs.blurAmount)
         iv.setBottomAnchored(prefs.inverted)
         pullPanel = iv
+        // v0.2.8o 跟手即玻璃：喂武装采集的缓存底图——下拉全程有玻璃效果，engage 接管无缝
+        pillScreenCache?.let {
+            iv.setScreenGlass(it, lpPill?.x ?: 0, lpPill?.y ?: 0,
+                resources.displayMetrics.widthPixels, screenHPx)
+        }
+        panelBlurCache?.let { b -> panelRawCache?.let { r -> iv.setGlassBackdrop(b, r) } }
         if (!attachWindow(iv, lp)) {
             pullPanel = null
             pullLp = null
@@ -1363,6 +1376,10 @@ class GuardService : Service() {
         lpIntercept = null
         lpIsland = null
         lpPill = null
+        // v0.2.8o 窗口全拆后底图缓存无人引用 → 回收（再武装会重新采集重建）
+        panelBlurCache?.recycle(); panelBlurCache = null
+        panelRawCache?.recycle(); panelRawCache = null
+        pillScreenCache?.recycle(); pillScreenCache = null
     }
 
     /**
@@ -1437,7 +1454,18 @@ class GuardService : Service() {
             }
         }
         removePill()
-        if (!vdActive) captureBackdrop()
+        if (!vdActive) {
+            // v0.2.8o 闪烁修复（用户实测"展开瞬间消失约半秒"）：engage 不再重新采集——
+            // 此前此处 captureBackdrop() 会把刚接管的跟手面板 INVISIBLE 半秒再恢复。
+            // 缓存底图在武装采集时已建、跟手期间已喂给面板 → 直接复用，无缝续展；
+            // 实时管线开着时 applyLiveBackdrop 会持续刷新底图（时效性由实时帧保证）。
+            if (panelBlurCache != null && panelRawCache != null && islandView != null) {
+                islandView?.setGlassBackdrop(panelBlurCache, panelRawCache)
+                ErrorLog.log("Guard", "面板玻璃底图复用缓存（无闪烁接管）")
+            } else {
+                captureBackdrop()  // 缓存缺失兜底（武装采集失败等）
+            }
+        }
         liveLogged = false
         // 延迟等待实时底图首帧（约 0.3s 到达）；确无底图（非 Shizuku/采集失败）才走 Shizuku 组合器反射
         main.postDelayed({
@@ -2690,6 +2718,13 @@ class GuardService : Service() {
                         screenBmp, lpPill?.x ?: 0, lpPill?.y ?: 0,
                         resources.displayMetrics.widthPixels, screenHPx
                     )
+                    // v0.2.8o 缓存面板底图：pull/engage 直接复用，跳过重新截图（防闪烁）
+                    panelBlurCache?.recycle()
+                    panelRawCache?.recycle()
+                    pillScreenCache?.recycle()
+                    panelBlurCache = blurBmp
+                    panelRawCache = rawBmp
+                    pillScreenCache = screenBmp
                 }
                 src.recycle()
                 raw.recycle()
