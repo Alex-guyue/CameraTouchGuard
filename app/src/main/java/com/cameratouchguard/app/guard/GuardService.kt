@@ -1049,18 +1049,34 @@ class GuardService : Service() {
             (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
                 ShellRunner.channel == ShellRunner.Channel.ROOT)) {
             startShellLiveCapture()
-        } else if (prefs.realtimeBlur && ShellRunner.channel != ShellRunner.Channel.SHIZUKU &&
-            ShellRunner.channel != ShellRunner.Channel.ROOT && projection == null && !projectionRequested) {
-            // 无通道回退：旧授权流（实验室开关手动授权）
-            projectionRequested = true
-            try {
-                startActivity(
-                    Intent(this, ProjectionBridgeActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                )
-            } catch (t: Throwable) {
-                ErrorLog.err("Guard", "拉起投影授权桥失败", t)
-            }
+        } else if (prefs.realtimeBlur) {
+            // v0.2.8o 用户定案：MediaProjection 授权流绝不出现在高权限通道。此时通道必为
+            // NONE（枚举仅三种）——先 binder 级探测（不依赖服务/模式解析状态），Shizuku/Root
+            // 命中则直接零授权管线；确认无任何高权限通道才允许授权流兜底（真正无通道场景）。
+            Thread {
+                val hasShizuku = try { ShellRunner.probeShizuku() } catch (_: Throwable) { false }
+                val hasRoot = !hasShizuku && try { ShellRunner.probeRoot() } catch (_: Throwable) { false }
+                main.post {
+                    if (!prefs.realtimeBlur) return@main.post
+                    if (hasShizuku || hasRoot) {
+                        ShellRunner.channel = if (hasShizuku) ShellRunner.Channel.SHIZUKU
+                        else ShellRunner.Channel.ROOT
+                        ErrorLog.log("Guard", "通道探测命中（Shizuku=$hasShizuku Root=$hasRoot）→ 零授权管线（授权流跳过）")
+                        if (state == STATE_ARMED || state == STATE_ENGAGED) startShellLiveCapture()
+                    } else if (projection == null && !projectionRequested) {
+                        ErrorLog.log("Guard", "无任何高权限通道 → 授权流兜底（真实无通道场景）")
+                        projectionRequested = true
+                        try {
+                            startActivity(
+                                Intent(this, ProjectionBridgeActivity::class.java)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                            )
+                        } catch (t: Throwable) {
+                            ErrorLog.err("Guard", "拉起投影授权桥失败", t)
+                        }
+                    }
+                }
+            }.start()
         }
 
         // 待命态绝不添加覆盖半屏的窗口：只有一个小胶囊提示（不可触摸）。
@@ -1512,10 +1528,8 @@ class GuardService : Service() {
             if (panelBlurCache != null && panelRawCache != null && islandView != null) {
                 islandView?.setGlassBackdrop(panelBlurCache, panelRawCache)
                 ErrorLog.log("Guard", "面板玻璃底图复用缓存（无闪烁接管）")
-            } else if (prefs.realtimeBlur &&
-                (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
-                    ShellRunner.channel == ShellRunner.Channel.ROOT)) {
-                // v0.2.8o 用户定案：实时模糊开启时不截图兜底——显性失败样式，等实时帧
+            } else if (prefs.realtimeBlur) {
+                // v0.2.8o 用户定案：实时模糊开启时不截图兜底（无论通道）——显性失败样式，等实时帧
                 islandView?.setGlassBackdrop(null, null)
                 ErrorLog.err("Guard", "面板玻璃底图缺失（实时帧未到）→ 显性失败样式")
             } else {
@@ -2722,13 +2736,11 @@ class GuardService : Service() {
             onDone?.invoke()  // v0.2.0 策略A：实时帧管线在跑，静态快照让位，直接进入回调
             return
         }
-        // v0.2.8o 用户定案（本轮）：实时模糊开启时**禁用截屏兜底**——渲染失败=显性黑底
-        // 样式（无静默退路/无拟态/无其他效果），"宁愿显示失败"。截屏仅在实时模糊
+        // v0.2.8o 用户定案（本轮）：实时模糊开启时**禁用截屏兜底**（无论通道）——渲染失败=
+        // 显性黑底样式（无静默退路/无拟态/无其他效果），"宁愿显示失败"。截屏仅在实时模糊
         // 关闭时使用（关闭态的样式用户后续给新需求）。胶囊先挂载（黑底），实时帧
-        // 到达后由 applyLiveBackdrop 喂上玻璃。
-        if (prefs.realtimeBlur &&
-            (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
-                ShellRunner.channel == ShellRunner.Channel.ROOT)) {
+        // 到达后由 applyLiveBackdrop 喂上玻璃。通道=NONE 时管线起不来 → 持续显性黑底。
+        if (prefs.realtimeBlur) {
             ErrorLog.log("Guard", "实时模糊开启：跳过截屏兜底（渲染失败=显性黑底，等待实时帧）")
             main.post { onDone?.invoke() }
             return

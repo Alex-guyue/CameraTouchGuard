@@ -69,23 +69,20 @@ class LabActivity : AppCompatActivity() {
             getString(R.string.lab_realtime_blur_desc),
             prefs.realtimeBlur, titleBig = true) { _, checked ->
             if (checked) {
-                // v0.2.8o 关键修复：先落盘 true 再分流——此前仅在苏库/ROOT 分支落盘，
+                // v0.2.8o 关键修复：先落盘 true 再分流——此前仅在苏库分支落盘，
                 // 若开关时刻服务未跑（通道=NONE）走授权流且授权未完成，开关会被落盘
-                // 为 false（UI 显示开、实际关）→ 武装期永远不启动实时管线（用户实测
-                // "重开开关也没用"+日志截图路径仍在跑的元凶）
+                // 为 false（UI 显示开、实际关）→ 武装期永远不启动实时管线
                 prefs.realtimeBlur = true
-                // 苏库/ROOT 通道：shell screenrecord 裸流，零授权零弹窗（用户定案）；
-                // 仅无通道时才走系统 MediaProjection 授权流
-                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
-                    ShellRunner.channel == ShellRunner.Channel.ROOT) {
-                    ErrorLog.log("Lab", "苏库通道实时模糊：shell 录屏管线，无需授权")
-                    startService(Intent(this, GuardService::class.java)
-                        .setAction(GuardService.ACTION_SHELL_LIVE).putExtra("enable", true))
-                } else {
-                    // 每次开启都需要一次投屏授权（MediaProjection 令牌一次性）
-                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    projectionLauncher.launch(mpm.createScreenCaptureIntent())
-                }
+                // v0.2.8o 用户定案：MediaProjection 授权流彻底退出 Lab 开关路径——
+                // 高权限通道（Shizuku/ROOT）授权必须是静态/shell 方式，零弹窗零跳转。
+                // Lab 只表达意图（落盘 true）+ 唤醒服务 + 请求管线；通道判定与启动
+                // 全部由服务侧负责（arm 时 binder 级探测，见 GuardService.arm）。
+                // 仅当服务侧探测确认无任何高权限通道时，才会由服务侧发起授权流。
+                ErrorLog.log("Lab", "实时模糊开：意图落盘 + 唤醒服务按通道自启管线（零授权优先）")
+                startService(Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_START))
+                startService(Intent(this, GuardService::class.java)
+                    .setAction(GuardService.ACTION_SHELL_LIVE).putExtra("enable", true))
             } else {
                 prefs.realtimeBlur = false
                 startService(Intent(this, GuardService::class.java)
