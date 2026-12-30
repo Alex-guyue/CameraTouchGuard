@@ -108,7 +108,7 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
         "rootA=$alpha vis=$visibility bodyVis=${body.visibility} " +
         "body=${body.width}x${body.height} bodyA=${body.alpha} " +
         "layer=${body.layerType} scale=${body.scaleX}x${body.scaleY} " +
-        "bg=${background != null} clip=$clipToOutline prog=${body.progress} " +
+        "bg=${background != null} clip=$clipToOutline " +
         "textVis=${text.visibility} attached=${body.isAttachedToWindow}"
 
     /** 合成器模糊模式：无底图但组合器在面板背后实时模糊 => 半透明拟态 */
