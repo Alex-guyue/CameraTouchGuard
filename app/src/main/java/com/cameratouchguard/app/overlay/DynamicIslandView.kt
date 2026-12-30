@@ -103,6 +103,14 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     /** 底图是否已交付（面板+胶囊玻璃可用） */
     fun hasGlassBackdrop(): Boolean = body.glassBackdrop != null && body.rawGlass != null
 
+    /** v0.2.8o 组件属性取证快照（用户点名排查：展开后的属性值/动画状态） */
+    fun diagnosticSnapshot(): String =
+        "rootA=$alpha vis=$visibility bodyVis=${body.visibility} " +
+        "body=${body.width}x${body.height} bodyA=${body.alpha} " +
+        "layer=${body.layerType} scale=${body.scaleX}x${body.scaleY} " +
+        "bg=${background != null} clip=$clipToOutline prog=${body.progress} " +
+        "textVis=${text.visibility} attached=${body.isAttachedToWindow}"
+
     /** 合成器模糊模式：无底图但组合器在面板背后实时模糊 => 半透明拟态 */
     fun setCompositorMode(on: Boolean) {
         body.compositorMode = on
@@ -282,14 +290,6 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
         /** v0.2.8o 渲染失败显性详情（用户要求：失败原因直接显示在面板上） */
         var failHint: String? = null
         fun setFailHint(msg: String?) { failHint = msg; invalidate() }
-
-        /** v0.2.8o 组件属性取证快照（用户点名排查：展开后的属性值/动画状态） */
-        fun diagnosticSnapshot(): String =
-            "rootA=$alpha vis=$visibility bodyVis=${body.visibility} " +
-            "body=${body.width}x${body.height} bodyA=${body.alpha} " +
-            "layer=${body.layerType} scale=${body.scaleX}x${body.scaleY} " +
-            "bg=${background != null} clip=$clipToOutline prog=$progress " +
-            "textVis=${text.visibility} attached=${body.isAttachedToWindow}"
 
         /**
          * AGSL 融合液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
