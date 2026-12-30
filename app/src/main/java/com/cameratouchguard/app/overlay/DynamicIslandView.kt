@@ -274,6 +274,8 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
 
         private var glassLogged = false
         private var fallbackLogged = false
+        /** v0.2.8o 面板分支取证（每会话一次） */
+        private var panelBranchLogged = false
 
         /**
          * AGSL 融合液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
@@ -467,10 +469,13 @@ half4 main(float2 fragCoord) {
                     sh.setFloatUniform("uPresence", 1.0f)
                 }
                 // 恒定不透明衬底：着色器之下先铺不透明深色（shader 输出直接覆盖）
+                // v0.2.8o 修复：drawPath 换 drawRoundRect——用户真机实测面板 drawPath
+                // 衬底在展开瞬间不显示（退出条同帧可见、亮度量化=100%全透明），
+                // 胶囊的 drawRoundRect 衬底却始终有效；面板窗口即全宽圆角矩形，等价
                 if (FORCE_OPAQUE_PANEL) {
                     paint.shader = null
                     paint.color = applyAlpha(dark, 1f)
-                    canvas.drawPath(path, paint)
+                    canvas.drawRoundRect(r, radiusFar, radiusFar, paint)
                 }
                 sh.setFloatUniform("uHalf", r.width() / 2f, r.height() / 2f)
                 sh.setFloatUniform("uCenter", r.centerX(), r.centerY())
@@ -509,15 +514,22 @@ half4 main(float2 fragCoord) {
                     ErrorLog.err("Guard", "玻璃效果应用失败：底图=" + (gb != null) + "/" + (rg != null) +
                         " HW画布=" + canvas.isHardwareAccelerated + " → 黑底显性降级（无静默回退路径）")
                 }
+                // v0.2.8o 修复：drawPath 换 drawRoundRect（同衬底修复；面板窗口=全宽圆角矩形等价）
                 paint.shader = null
                 paint.xfermode = null
                 paint.color = applyAlpha(dark, 1f)
-                canvas.drawPath(path, paint)
+                canvas.drawRoundRect(r, radiusFar, radiusFar, paint)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f * dp
                 paint.color = applyAlpha(Color.WHITE, 0.10f)
-                canvas.drawPath(path, paint)
+                canvas.drawRoundRect(r, radiusFar, radiusFar, paint)
                 paint.style = Paint.Style.FILL
+            }
+            // v0.2.8o 分支取证（每会话一次）：面板走了哪条绘制路径+底图状态
+            if (!panelBranchLogged) {
+                panelBranchLogged = true
+                ErrorLog.log("Guard", "面板绘制分支: progress=$progress gb=${gb != null} rg=${rg != null} " +
+                    "sh=${sh != null} HW=${canvas.isHardwareAccelerated} r=${r.width()}x${r.height()}")
             }
 
             drawExitBar(canvas, r)

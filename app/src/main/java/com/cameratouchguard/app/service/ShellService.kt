@@ -198,9 +198,21 @@ class ShellService : IShellService.Stub() {
                 val pfd = ParcelFileDescriptor.dup(fos.fd)
                 screenStreamProc = p
                 Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps（直启）")
+                // v0.2.8o 启动后即刻确认进程活着（fork 后立即崩溃的场景 openScreenStream
+                // 看似成功，实际拿不到任何帧——用户日志"3 次启动失败"需要真因）
+                try { p.waitFor(150, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
+                if (!p.isAlive) {
+                    val code = try { p.exitValue() } catch (_: Throwable) { -1 }
+                    Log.e(TAG, "screenrecord 启动后立即退出 code=$code")
+                    writeOpenErr("启动后立即退出 code=$code (stderr见ctg_sr_err.txt)")
+                    try { pfd.close() } catch (_: Throwable) {}
+                    screenStreamProc = null
+                    return null
+                }
                 pfd
             } catch (t: Throwable) {
                 Log.e(TAG, "openScreenStream 失败", t)
+                writeOpenErr("openScreenStream 异常: ${t.javaClass.simpleName}: ${t.message}")
                 try { (screenStreamProc ?: return null).destroy() } catch (_: Throwable) {}
                 screenStreamProc = null
                 null
@@ -208,6 +220,17 @@ class ShellService : IShellService.Stub() {
         }
 
     override fun stopScreenStream() = synchronized(screenLock) { stopScreenStreamInternal() }
+
+    /** v0.2.8o 启动失败原因落盘（ShellService 是独立进程，Log 用户抓不到——
+     *  写 /data/local/tmp 供 app 侧 openScreenStream 返回 null 时回读打印） */
+    private fun writeOpenErr(msg: String) {
+        try {
+            val p = RUNTIME.exec(arrayOf("sh", "-c",
+                "echo '$msg' > /data/local/tmp/ctg_open_err.txt"))
+            p.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+            try { p.destroy() } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
+    }
 
     private fun stopScreenStreamInternal() {
         // v0.2.8o 强制终止链：destroy(SIGTERM) 可能被忙于编码的 screenrecord 忽略 →

@@ -146,6 +146,12 @@ class GuardService : Service() {
                     null
                 }
                 if (pfd == null) {
+                    // v0.2.8o 失败原因透传（ShellService 独立进程 Log 抓不到——回读落盘文件）
+                    val why = try {
+                        ShellRunner.exec("cat /data/local/tmp/ctg_open_err.txt 2>/dev/null").take(160)
+                    } catch (_: Throwable) { "" }
+                    ErrorLog.err("Guard", "openScreenStream 返回 null (#" + openFailStreak + ")：" +
+                        if (why.isBlank()) "无落盘原因（binder 层失败）" else why)
                     // v0.2.8o 熔断：连续 3 次启动失败 → 本会话停用管线（显性黑底），
                     // 杜绝 1.5s 无限重试叠加镜像会话拖垮系统合成
                     openFailStreak++
