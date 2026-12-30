@@ -171,6 +171,15 @@ class ShellService : IShellService.Stub() {
 
     override fun openScreenStream(sizeW: Int, sizeH: Int, bitRateKbps: Int): ParcelFileDescriptor? =
         synchronized(screenLock) {
+            // v0.2.8o 启动前清场（用户实测"重启 Shizuku 也不行"的根因）：上一会话的孤儿
+            // screenrecord（引用丢失/进程死亡时被 init 收养）继续持镜像 display →
+            // 新旧叠加 → SurfaceFlinger 多路合成 → 全局掉帧加重。特征=我们独有参数序。
+            try {
+                val pk = RUNTIME.exec(arrayOf("sh", "-c",
+                    "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K"))
+                pk.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                try { pk.destroy() } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
             stopScreenStreamInternal()
             try {
                 // v0.2.8o 关键修复：直启 screenrecord（不经 sh -c）——此前 p.destroy() 只杀 sh
@@ -201,8 +210,26 @@ class ShellService : IShellService.Stub() {
     override fun stopScreenStream() = synchronized(screenLock) { stopScreenStreamInternal() }
 
     private fun stopScreenStreamInternal() {
-        try { screenStreamProc?.destroy() } catch (_: Throwable) {}
+        // v0.2.8o 强制终止链：destroy(SIGTERM) 可能被忙于编码的 screenrecord 忽略 →
+        // 引用已置 null 后无从再杀 → 孤儿持镜像 display 直到 180s time-limit。
+        // destroy → waitFor 验证 → destroyForcibly(SIGKILL) → 特征 pkill 兜底（杀引用丢失的孤儿）
+        val p = screenStreamProc
         screenStreamProc = null
+        if (p != null) {
+            try { p.destroy() } catch (_: Throwable) {}
+            try {
+                if (!p.waitFor(400, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            } catch (_: Throwable) {}
+        }
+        try {
+            val pk = RUNTIME.exec(arrayOf("sh", "-c",
+                "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K"))
+            pk.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+            try { pk.destroy() } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
     }
 
     override fun startTouchStream(cb: IShellTouchCallback?, screenW: Int, halfH: Int, inverted: Boolean) {

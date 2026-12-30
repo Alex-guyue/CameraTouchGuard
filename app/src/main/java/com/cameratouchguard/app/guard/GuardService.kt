@@ -114,6 +114,8 @@ class GuardService : Service() {
     private var shellLiveReader: ImageReader? = null
     @Volatile private var shellLiveStop = false
     @Volatile private var shellLiveFrameCount = 0
+    /** v0.2.8o 熔断计数：连续启动失败次数（成功后清零） */
+    @Volatile private var openFailStreak = 0
 
     private fun startShellLiveCapture() {
         // v0.2.8o 诊断显性化：此前两个静默 early-return 造成"实时模糊失效且无日志"排查盲区
@@ -144,9 +146,19 @@ class GuardService : Service() {
                     null
                 }
                 if (pfd == null) {
+                    // v0.2.8o 熔断：连续 3 次启动失败 → 本会话停用管线（显性黑底），
+                    // 杜绝 1.5s 无限重试叠加镜像会话拖垮系统合成
+                    openFailStreak++
+                    if (openFailStreak >= 3) {
+                        shellLiveStop = true
+                        shellLiveRunning = false
+                        ErrorLog.err("Guard", "实时管线连续 3 次启动失败 → 本会话熔断停用（悬浮窗显性黑底；重进相机或重开实时模糊开关可恢复）")
+                        break
+                    }
                     try { Thread.sleep(1500) } catch (_: Throwable) {}
                     continue
                 }
+                openFailStreak = 0
                 try { decodeScreenStream(pfd, liveW, liveH) } catch (t: Throwable) {
                     ErrorLog.warn("Guard", "screenrecord 解码流异常: " + (t.message ?: "?"))
                 }
@@ -178,7 +190,16 @@ class GuardService : Service() {
         shellLiveDecoder = null
         try { shellLiveReader?.close() } catch (_: Throwable) {}
         shellLiveReader = null
+        // v0.2.8o 双保险终止：read 管道不可中断（线程会挂着直到进程死），remote null
+        // （Shizuku 抖动/服务死亡）时 binder 调不到 → 孤儿 screenrecord 继续持镜像
+        // display 拖垮全局合成（用户实测"关 Shizuku 服务也不行，关 USB 调试才恢复"）。
         try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
+        try {
+            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+            ErrorLog.log("Guard", "实时管线已停止（binder+特征pkill双保险）")
+        } catch (_: Throwable) {
+            ErrorLog.warn("Guard", "实时管线特征清理无通道可用（服务死亡时子进程由 180s time-limit 自愈）")
+        }
     }
 
     private var shellLiveCbHandler: android.os.Handler? = null
@@ -232,18 +253,39 @@ class GuardService : Service() {
         val watchdog = Thread {
             val t0 = android.os.SystemClock.elapsedRealtime()
             var last = 0
+            var zeroStreak = 0
             while (!sessionEnded.get()) {
                 try { Thread.sleep(5000) } catch (_: Throwable) { return@Thread }
                 if (sessionEnded.get() || shellLiveStop) break
                 val frames = shellLiveFrameCount
                 val el = android.os.SystemClock.elapsedRealtime() - t0
                 if (frames == last) {
+                    zeroStreak++
                     ErrorLog.warn("Guard", "苏库录屏 5s 无新帧（累计 " + frames + "，已运行 " +
                         (el / 1000) + "s）诊断：" + readSrDiag().ifBlank { "无stderr记录" })
                     if (frames == 0 && el >= 10000) {
-                        ErrorLog.warn("Guard", "苏库录屏 10s 零帧 → 主动终止 screenrecord 解锁阻塞读")
+                        ErrorLog.err("Guard", "苏库录屏 10s 零帧 → 主动终止 screenrecord 解锁阻塞读")
                         try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
+                        try {
+                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+                        } catch (_: Throwable) {}
                     }
+                    if (zeroStreak >= 3) {
+                        // v0.2.8o 熔断：连续 15s 零帧 → 本会话停用管线（显性黑底），
+                        // 防无限重启叠加镜像会话拖垮 SurfaceFlinger（偶现全局卡顿根源）
+                        shellLiveStop = true
+                        shellLiveRunning = false
+                        openFailStreak = 0
+                        ErrorLog.err("Guard", "实时管线连续 15s 零帧 → 本会话熔断停用（悬浮窗显性黑底；重进相机可恢复）")
+                        try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
+                        try {
+                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+                        } catch (_: Throwable) {}
+                        sessionEnded.set(true)
+                        break
+                    }
+                } else {
+                    zeroStreak = 0
                 }
                 last = frames
             }
@@ -1429,6 +1471,7 @@ class GuardService : Service() {
      *    停止流程已先行执行，此处只兜底异常残留） */
     private fun forceCleanupShellSide() {
         try { stopShellLiveCapture() } catch (_: Throwable) {}
+        try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
         try { stopRawStream() } catch (_: Throwable) {}
         try { releaseProjection() } catch (_: Throwable) {}
         try {
