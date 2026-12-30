@@ -95,6 +95,8 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     fun setGlassBackdrop(blurBmp: android.graphics.Bitmap?, rawBmp: android.graphics.Bitmap?) {
         body.glassBackdrop = blurBmp
         body.rawGlass = rawBmp
+        // v0.2.8o 失败详情联动：底图缺失 → 面板上直接显示失败原因（用户要求显性化）
+        body.failHint = if (blurBmp == null || rawBmp == null) "实时帧未到达（管线未启动/失败）" else null
         body.invalidate()
     }
 
@@ -277,6 +279,18 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
         /** v0.2.8o 面板分支取证（每会话一次） */
         private var panelBranchLogged = false
 
+        /** v0.2.8o 渲染失败显性详情（用户要求：失败原因直接显示在面板上） */
+        var failHint: String? = null
+        fun setFailHint(msg: String?) { failHint = msg; invalidate() }
+
+        /** v0.2.8o 组件属性取证快照（用户点名排查：展开后的属性值/动画状态） */
+        fun diagnosticSnapshot(): String =
+            "rootA=$alpha vis=$visibility bodyVis=${body.visibility} " +
+            "body=${body.width}x${body.height} bodyA=${body.alpha} " +
+            "layer=${body.layerType} scale=${body.scaleX}x${body.scaleY} " +
+            "bg=${background != null} clip=$clipToOutline prog=$progress " +
+            "textVis=${text.visibility} attached=${body.isAttachedToWindow}"
+
         /**
          * AGSL 融合液态玻璃（参考开源 Kyant0/AndroidLiquidGlass 的 SDF 折射方案）：
          * 整个面板是一条连续的玻璃——uBlur 为预烘焙"模糊渐变+染色"底图（顶部亚克力→底部无），
@@ -374,6 +388,11 @@ half4 main(float2 fragCoord) {
             val w = width
             val h = height
             if (w == 0 || h == 0) return
+            // v0.2.8o 终极状态污染防御：每帧从干净 paint 开始（style/alpha/shader/xfermode
+            // 全部归零）——任何前序绘制路径的残留都不可能影响后续分支
+            paint.reset()
+            paint.isAntiAlias = true
+            paint.style = Paint.Style.FILL
             val r = panelRect(w, h, progress)
             val dark = Color.argb(255, 24, 24, 28)
             val capH = r.height() / 3f
@@ -524,6 +543,15 @@ half4 main(float2 fragCoord) {
                 paint.color = applyAlpha(Color.WHITE, 0.10f)
                 canvas.drawRoundRect(r, radiusFar, radiusFar, paint)
                 paint.style = Paint.Style.FILL
+                // v0.2.8o 渲染失败详情直接显示在面板上（用户要求显性化）
+                failHint?.let { hint ->
+                    paint.color = applyAlpha(Color.argb(255, 240, 242, 248), 0.9f)
+                    paint.textSize = 13f * dp
+                    paint.textAlign = Paint.Align.CENTER
+                    canvas.drawText("玻璃渲染失败", r.centerX(), r.centerY() - 10f * dp, paint)
+                    canvas.drawText(hint, r.centerX(), r.centerY() + 12f * dp, paint)
+                    paint.textAlign = Paint.Align.LEFT
+                }
             }
             // v0.2.8o 分支取证（每会话一次）：面板走了哪条绘制路径+底图状态
             if (!panelBranchLogged) {

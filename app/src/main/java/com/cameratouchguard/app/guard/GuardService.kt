@@ -1279,6 +1279,11 @@ class GuardService : Service() {
         iv.setBlurAmount(prefs.blurAmount)
         iv.setBottomAnchored(prefs.inverted)
         pullPanel = iv
+        // v0.2.8o 决定性修复（用户截图对比定案）：面板窗口补上框架级背景兜底——
+        // 胶囊黑底始终可见的真正保证是 setRoundOutline 的 GradientDrawable 背景
+        // （系统渲染，不依赖任何自定义绘制分支）；面板窗口此前从未设置 → body 衬底
+        // 一旦失效即全透明透出取景器（用户实测的半透明深色覆盖）。
+        iv.setRoundOutline((34 * density).toInt())
         // v0.2.8o 跟手即玻璃：喂武装采集的缓存底图——下拉全程有玻璃效果，engage 接管无缝
         pillScreenCache?.let {
             iv.setScreenGlass(it, lpPill?.x ?: 0, lpPill?.y ?: 0,
@@ -1594,6 +1599,8 @@ class GuardService : Service() {
                 val iv = DynamicIslandView(this)
                 iv.setBlurAmount(prefs.blurAmount)
                 iv.setBottomAnchored(prefs.inverted)
+                // v0.2.8o 同 pullPanel：面板窗口框架级背景兜底（防 body 衬底失效全透明）
+                iv.setRoundOutline((34 * density).toInt())
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
                     iv.showFluid()
@@ -1625,6 +1632,14 @@ class GuardService : Service() {
             }
         }
         liveLogged = false
+        // v0.2.8o 组件属性+动画取证快照（用户点名排查方向：展开后的属性值）
+        main.postDelayed({
+            if (state == STATE_ENGAGED) {
+                islandView?.let {
+                    ErrorLog.log("Guard", "面板属性快照: ${it.diagnosticSnapshot()}")
+                }
+            }
+        }, 400)
         // 延迟等待实时底图首帧（约 0.3s 到达）；确无底图（非 Shizuku/采集失败）才走 Shizuku 组合器反射
         main.postDelayed({
             if (state == STATE_ENGAGED && islandView?.hasGlassBackdrop() != true) {
