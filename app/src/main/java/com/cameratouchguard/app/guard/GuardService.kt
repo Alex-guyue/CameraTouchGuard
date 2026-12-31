@@ -1288,7 +1288,7 @@ class GuardService : Service() {
         ErrorLog.log("Guard", "面板窗口已挂载（" + resources.displayMetrics.widthPixels + "x" +
             halfHeightPx + " fmt=" + lp.format + " opaque=true " +
             (if (lp.format == android.graphics.PixelFormat.OPAQUE) "OPAQUE生效" else "非OPAQUE!") + "）")
-        pillView?.animate().alpha(0f).setDuration(180L).start()  // v0.3.0 胶囊渐隐（通用 View 动画）
+        pillView?.animate()?.alpha(0f)?.setDuration(180L)?.start()  // v0.3.0 胶囊渐隐（通用 View 动画）
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
 

@@ -15,7 +15,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import com.cameratouchguard.app.guard.PullTarget
-import kotlin.math.lerp
 
 /**
  * v0.3.0 悬浮窗重构（用户定案）：删除全部玻璃/AGSL/底图管线样式代码，只保留核心形态。
@@ -53,6 +52,8 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
     private val expandEase = PathInterpolator(0.2f, 0f, 0f, 1f)
     private val collapseEase = PathInterpolator(0.4f, 0f, 0.2f, 1f)
     private val dp = resources.displayMetrics.density
+
+    private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
     /** 实时模糊占位：无流=黑；有流=GuardService 经 setLiveFrame 喂帧 */
     val blurSlot: ImageView = ImageView(context).apply {
