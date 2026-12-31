@@ -201,7 +201,7 @@ class GuardService : Service() {
         // display 拖垮全局合成（用户实测"关 Shizuku 服务也不行，关 USB 调试才恢复"）。
         try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
         try {
-            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+            ShellRunner.exec("pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; echo K")
             ErrorLog.log("Guard", "实时管线已停止（binder+特征pkill双保险）")
         } catch (_: Throwable) {
             ErrorLog.warn("Guard", "实时管线特征清理无通道可用（服务死亡时子进程由 180s time-limit 自愈）")
@@ -273,7 +273,7 @@ class GuardService : Service() {
                         ErrorLog.err("Guard", "苏库录屏 10s 零帧 → 主动终止 screenrecord 解锁阻塞读")
                         try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
                         try {
-                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; echo K")
                         } catch (_: Throwable) {}
                     }
                     if (zeroStreak >= 3) {
@@ -285,7 +285,7 @@ class GuardService : Service() {
                         ErrorLog.err("Guard", "实时管线连续 15s 零帧 → 本会话熔断停用（悬浮窗显性黑底；重进相机可恢复）")
                         try { ShellRunner.remoteService()?.stopScreenStream() } catch (_: Throwable) {}
                         try {
-                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K")
+                            ShellRunner.exec("pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; echo K")
                         } catch (_: Throwable) {}
                         sessionEnded.set(true)
                         break
@@ -298,6 +298,7 @@ class GuardService : Service() {
         }
         watchdog.start()
         try {
+        var eofStreak = 0
         while (!shellLiveStop && !eos) {
             // 馈入
             val idx = codec.dequeueInputBuffer(10_000)
@@ -307,9 +308,18 @@ class GuardService : Service() {
                 if (n > 0) {
                     ib.clear(); ib.put(buf, 0, n)
                     codec.queueInputBuffer(idx, 0, n, 0, 0)
+                    eofStreak = 0
                 } else {
-                    codec.queueInputBuffer(idx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    eos = true
+                    // v0.2.8o 文件中转模式：EOF=写到文件当前末尾（文件仍在增长）——
+                    // 短暂等待而非结束；连续 ~2.4s 无新数据才判本段结束（180s 到限/进程死亡）
+                    eofStreak++
+                    if (eofStreak > 160) {
+                        codec.queueInputBuffer(idx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        eos = true
+                    } else {
+                        codec.queueInputBuffer(idx, 0, 0, 0, 0)  // 归还空 buffer
+                        try { Thread.sleep(15) } catch (_: Throwable) {}
+                    }
                 }
             }
             // 取出（解码直写 reader.surface，无需取字节）
@@ -1272,7 +1282,7 @@ class GuardService : Service() {
         val manager = wm ?: return
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         // 局部变量承载 lp（类级可变字段不做智能转换，直接传参会是可空类型）
-        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false, opaque = true)
             .also { it.y = topY }
         pullLp = lp
         val iv = DynamicIslandView(this)
@@ -1283,7 +1293,7 @@ class GuardService : Service() {
         // 胶囊黑底始终可见的真正保证是 setRoundOutline 的 GradientDrawable 背景
         // （系统渲染，不依赖任何自定义绘制分支）；面板窗口此前从未设置 → body 衬底
         // 一旦失效即全透明透出取景器（用户实测的半透明深色覆盖）。
-        iv.setRoundOutline((34 * density).toInt())
+        iv.setRoundOutline((34 * density).toInt(), withBackground = false)
         // v0.2.8o 跟手即玻璃：喂武装采集的缓存底图——下拉全程有玻璃效果，engage 接管无缝
         pillScreenCache?.let {
             iv.setScreenGlass(it, lpPill?.x ?: 0, lpPill?.y ?: 0,
@@ -1493,7 +1503,7 @@ class GuardService : Service() {
         Thread {
             try {
                 val out = ShellRunner.exec(
-                    "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; " +
+                    "pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; " +
                         "pkill -f 'getevent.*dev/input/event' 2>/dev/null; " +
                         "rm -f /data/local/tmp/guard_cap.png 2>/dev/null; echo CLEANED"
                 )
@@ -1592,7 +1602,7 @@ class GuardService : Service() {
             pulledPanel.expand()
         } else {
             // 面板窗口本体不带模糊标志：模糊只属于帽区窗口
-            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false, opaque = true)
             lpW.y = topY
             lpIsland = lpW
             try {
@@ -1600,7 +1610,7 @@ class GuardService : Service() {
                 iv.setBlurAmount(prefs.blurAmount)
                 iv.setBottomAnchored(prefs.inverted)
                 // v0.2.8o 同 pullPanel：面板窗口框架级背景兜底（防 body 衬底失效全透明）
-                iv.setRoundOutline((34 * density).toInt())
+                iv.setRoundOutline((34 * density).toInt(), withBackground = false)
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
                     iv.showFluid()
@@ -3247,7 +3257,8 @@ class GuardService : Service() {
         h: Int,
         touchable: Boolean,
         blurBehind: Boolean = false,
-        blurRadiusDp: Int = 56
+        blurRadiusDp: Int = 56,
+        opaque: Boolean = false
     ): WindowManager.LayoutParams {
         val lp = WindowManager.LayoutParams(
             w, h,
@@ -3257,7 +3268,11 @@ class GuardService : Service() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
                 (if (!touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
-            PixelFormat.TRANSLUCENT
+            // v0.2.8o 面板终极不透明保证（用户多轮实测：任何 View 层兜底都会以某种方式
+            // 失效透出取景器）：PixelFormat.OPAQUE——系统合成器强制该 surface 不透明，
+            // 渲染内容缺失时显示 surface 初始色（黑），物理上不可能与底下内容混合。
+            // 顶/底贴边面板的 34dp 圆角黑角落在状态栏/导航栏区域，视觉无感知。
+            if (opaque) PixelFormat.OPAQUE else PixelFormat.TRANSLUCENT
         )
         if (blurBehind) {
             // 磨砂玻璃：模糊窗口"后面"的相机画面（Android 12+ 官方跨窗口模糊 API）。

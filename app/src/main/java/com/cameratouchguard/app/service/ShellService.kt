@@ -176,7 +176,7 @@ class ShellService : IShellService.Stub() {
             // 新旧叠加 → SurfaceFlinger 多路合成 → 全局掉帧加重。特征=我们独有参数序。
             try {
                 val pk = RUNTIME.exec(arrayOf("sh", "-c",
-                    "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K"))
+                    "pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; echo K"))
                 pk.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)
                 try { pk.destroy() } catch (_: Throwable) {}
             } catch (_: Throwable) {}
@@ -186,30 +186,41 @@ class ShellService : IShellService.Stub() {
                 // 外壳，screenrecord 作为孤儿进程继续编码（180s），反复武装积累多个孤儿编码器
                 // → 系统全局掉帧（开发者选项的 GPU 合成调试项会放大损害），杀 Shizuku 才恢复。
                 // 直启后 destroy() 直接命中 screenrecord 本体；stderr 独立落盘供诊断。
+                // v0.2.8o 决定性修复（用户日志：ClassCastException ProcessPipeOutputStream→
+                // FileOutputStream）：ART 上 Process 管道流不能 cast，且 p.outputStream 是
+                // 父进程写给子进程 stdin 的写端——方向从始至终就是错的（screenrecord 的
+                // H.264 数据在其 stdout=p.inputStream）。改用文件中转：stdout→文件，
+                // ShellService 打开只读 FD 经 binder 传给 app 侧尾随读取。
+                val srOut = java.io.File("/data/local/tmp/ctg_sr.h264")
+                try { srOut.delete() } catch (_: Throwable) {}
                 val pb = ProcessBuilder(listOf(
                     "screenrecord", "--output-format=h264",
                     "--size", "${sizeW}x${sizeH}",
                     "--bit-rate", "${bitRateKbps}000",
                     "--time-limit", "180", "-"))
+                pb.redirectOutput(srOut)
                 pb.redirectError(java.io.File("/data/local/tmp/ctg_sr_err.txt"))
                 val p = pb.start()
-                // Process 的 stdout 管道 FD 经 dup 跨 binder 传给应用进程（读端）
-                val fos = p.outputStream as java.io.FileOutputStream
-                val pfd = ParcelFileDescriptor.dup(fos.fd)
                 screenStreamProc = p
-                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps（直启）")
-                // v0.2.8o 启动后即刻确认进程活着（fork 后立即崩溃的场景 openScreenStream
-                // 看似成功，实际拿不到任何帧——用户日志"3 次启动失败"需要真因）
-                try { p.waitFor(150, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
-                if (!p.isAlive) {
-                    val code = try { p.exitValue() } catch (_: Throwable) { -1 }
-                    Log.e(TAG, "screenrecord 启动后立即退出 code=$code")
-                    writeOpenErr("启动后立即退出 code=$code (stderr见ctg_sr_err.txt)")
-                    try { pfd.close() } catch (_: Throwable) {}
+                // 启动验证：1.2s 内文件出现且 >2KB（确认编码器真正起播），否则判失败
+                var ok = false
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                while (android.os.SystemClock.elapsedRealtime() - t0 < 1200) {
+                    if (!p.isAlive) break
+                    if (srOut.exists() && srOut.length() > 2048) { ok = true; break }
+                    try { Thread.sleep(50) } catch (_: Throwable) {}
+                }
+                if (!ok) {
+                    val alive = try { p.isAlive } catch (_: Throwable) { false }
+                    Log.e(TAG, "screenrecord 1.2s 无编码输出 isAlive=$alive")
+                    writeOpenErr("1.2s 无编码输出 isAlive=$alive (stderr见ctg_sr_err.txt)")
+                    try { p.destroy() } catch (_: Throwable) {}
+                    try { p.destroyForcibly() } catch (_: Throwable) {}
                     screenStreamProc = null
                     return null
                 }
-                pfd
+                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps（文件中转）")
+                ParcelFileDescriptor.open(srOut, ParcelFileDescriptor.MODE_READ_ONLY)
             } catch (t: Throwable) {
                 Log.e(TAG, "openScreenStream 失败", t)
                 writeOpenErr("openScreenStream 异常: ${t.javaClass.simpleName}: ${t.message}")
@@ -248,8 +259,10 @@ class ShellService : IShellService.Stub() {
             } catch (_: Throwable) {}
         }
         try {
+            // h26[4] 技巧：正则匹配 h264 但不匹配命令行里的字面串 h26[4]，防 pkill 自杀式匹配 sh 宿主
             val pk = RUNTIME.exec(arrayOf("sh", "-c",
-                "pkill -f 'screenrecord --output-format=h264' 2>/dev/null; echo K"))
+                "pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; " +
+                    "rm -f /data/local/tmp/ctg_sr.h264 2>/dev/null; echo K"))
             pk.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)
             try { pk.destroy() } catch (_: Throwable) {}
         } catch (_: Throwable) {}

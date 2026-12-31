@@ -128,7 +128,7 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
     }
 
     /** 胶囊圆角轮廓裁剪（配合 FLAG_BLUR_BEHIND：模糊区域跟随胶囊形状） */
-    fun setRoundOutline(radiusPx: Int) {
+    fun setRoundOutline(radiusPx: Int, withBackground: Boolean = true) {
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 outline.setRoundRect(0, 0, view.width, view.height, radiusPx.toFloat())
@@ -136,10 +136,16 @@ class DynamicIslandView(context: Context) : FrameLayout(context), com.cameratouc
         }
         clipToOutline = true
         // v0.2.8o 框架级背景兜底：View background 由系统直接渲染（不经过任何自定义
-        // 绘制分支），自定义 onDraw 无论输出什么都无法让窗口整体不可见
-        background = android.graphics.drawable.GradientDrawable().apply {
-            setColor(Color.argb(255, 24, 24, 28))
-            cornerRadius = radiusPx.toFloat()
+        // 绘制分支）。v0.2.8o 后期：面板窗口改用 PixelFormat.OPAQUE surface 兜底
+        // （合成器级，更强），不再叠加 View 背景——避免"背景+body"双层重复绘制
+        //（用户实测两个重叠效果割裂），单层绘制结构更干净。
+        if (withBackground) {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.argb(255, 24, 24, 28))
+                cornerRadius = radiusPx.toFloat()
+            }
+        } else {
+            background = null
         }
     }
 
