@@ -675,7 +675,7 @@ class GuardService : Service() {
      * v28 渐变高斯玻璃底图（悬浮窗 Shizuku+实时模糊分支专用；其余路径保持原样式）。
      * 复用 GlassCore 同款算法（与虚拟屏 GlassPanelView/本地模拟器同源）：
      * 逐行半径剖面 radiusAt(k)=R*(1-smoothstep(0.24,0.72,k))，工作分辨率半径=R_dp*density/blurScale。
-     * 仅烘焙模糊剖面+染色（保持原半透明/渐变透明观感，透明剖面仍由 DynamicIslandView 着色器 presence 控制）。
+     * 仅烘焙模糊剖面+染色（透明剖面控制随玻璃管线移除）。
      * 失败（如硬件位图）回退旧管线。
      */
     private fun ensureStarted() {
@@ -916,7 +916,7 @@ class GuardService : Service() {
     private var pullProgress = 0f
     private var pullPanel: com.cameratouchguard.app.guard.PullTarget? = null
     private var pullLp: WindowManager.LayoutParams? = null
-    private var animIsland: DynamicIslandView? = null
+    private var animIsland: GuardOverlayView? = null
 
     /** 本次手势是否见过 DOWN（防止解除瞬间陈旧 MOVE 用旧 pillPullStartY 触发误下拉） */
     private var pillTouchDownSeen = false
@@ -1267,7 +1267,7 @@ class GuardService : Service() {
 
         if (pulledPanel != null) {
             // 下拉手势路径：进度已跟手，接管后展开到全屏（仅悬浮窗模式有窗口实体）
-            islandView = pulledPanel as? DynamicIslandView
+            islandView = pulledPanel as? GuardOverlayView
             lpIsland = pullLp
             pullLp = null
             pulledPanel.expand()
@@ -2415,7 +2415,6 @@ class GuardService : Service() {
                 act?.collapseHostPanel((230 * density).toInt(), (56 * density).toInt())
             }
         }
-        compositorBlurOff()
         if (state != STATE_ENGAGED) return
         state = STATE_ARMED
         GuardBus.guardState = GuardBus.STATE_ARMED
@@ -2639,7 +2638,7 @@ class GuardService : Service() {
     /**
      * 拦截层：仅 ENGAGED 态可触摸（拦截）。
      * 边缘拉出退出（唯一解除方式）：起手必须落在小横条附近的判定区
-     * （视觉条由 DynamicIslandView.drawExitBar 绘制在流体云底端边缘），
+     * （视觉条由悬浮窗视图绘制在流体云底端边缘），
      * 方向=往面板锚定的屏幕边框方向拉：顶部模式严格上滑（推回顶缘）、
      * 反转模式（面板在底部）严格下滑（按出底缘）。
      * 纵向位移 > 55dp、横向 < 40dp、全程 < 700ms，震动反馈后解除防误触。
