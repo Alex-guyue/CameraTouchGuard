@@ -73,7 +73,7 @@ class GuardService : Service() {
 
     private var state = STATE_IDLE
 
-    /** v0.2.8o 武装代际：异步操作（如截图类）挂载前校验代际，
+    /** v0.2.8o 武装代际：异步操作挂载前校验代际，
      *  防止"解除/再武装发生在截图途中"时旧回调把胶囊挂回来（幽灵胶囊） */
     @Volatile private var armGen = 0
 
@@ -369,6 +369,59 @@ class GuardService : Service() {
     /** v0.2.8o 采集源去自反馈：把自家玻璃覆盖区（展开面板=整宽半屏矩形）内的像素
      *  用另一半屏真实内容做垂直镜像填充——面板区不再包含自己的渲染结果，
      *  模糊/折射源纯净。仅改烘焙源位图，不动用户看到的画面。 */
+    private fun maskOutOwnGlass(raw: Bitmap) {
+        try {
+            val w = raw.width
+            val h = raw.height
+            val scale = w.toFloat() / resources.displayMetrics.widthPixels
+            // v0.2.8o 胶囊矩形去自反馈：ARMED 态自家玻璃=小胶囊（截屏兜底移除后胶囊
+            // 底图来自实时帧，胶囊自身会出现在采集画面里 → 白化递归），镜像延展填充
+            val lp = lpPill
+            if (lp != null && pillView != null) {
+                mirrorFill(
+                    raw,
+                    (lp.x * scale).toInt().coerceIn(0, w - 1),
+                    (lp.y * scale).toInt().coerceIn(0, h - 1),
+                    (lp.width * scale).toInt().coerceAtLeast(1),
+                    (lp.height * scale).toInt().coerceAtLeast(1)
+                )
+            }
+            val maskH = (halfHeightPx * scale).toInt().coerceIn(4, h / 2)
+            val top = if (prefs.inverted) h - maskH else 0
+            val px = IntArray(w * maskH)
+            raw.getPixels(px, 0, w, 0, top, w, maskH)
+            // 垂直镜像：以面板边界为轴，把另一侧半屏逐行翻转填入（顶部面板←下半屏，反之亦然）
+            val mirrored = IntArray(w * maskH)
+            for (y in 0 until maskH) {
+                val srcY = if (!prefs.inverted) 2 * maskH - 1 - y else maskH - 1 - y
+                val clamped = srcY.coerceIn(0, h - 1)
+                System.arraycopy(px, clamped * w, mirrored, y * w, w)
+            }
+            raw.setPixels(mirrored, 0, w, 0, top, w, maskH)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v0.2.8o 小矩形镜像填充：以矩形底边为轴，从矩形下方逐行取镜像源覆盖矩形内容 */
+    private fun mirrorFill(raw: Bitmap, x0: Int, y0: Int, fw: Int, fh: Int) {
+        try {
+            val w = raw.width
+            val h = raw.height
+            val fw2 = fw.coerceAtMost(w - x0)
+            val fh2 = fh.coerceAtMost(h - y0)
+            if (fw2 <= 0 || fh2 <= 0) return
+            val mirrored = IntArray(fw2 * fh2)
+            val srcRow = IntArray(fw2)
+            for (y in 0 until fh2) {
+                val srcY = (y0 + fh2 + (fh2 - y)).coerceIn(0, h - 1)
+                raw.getPixels(srcRow, 0, fw2, x0, srcY, fw2, 1)
+                System.arraycopy(srcRow, 0, mirrored, y * fw2, fw2)
+            }
+            raw.setPixels(mirrored, 0, fw2, x0, y0, fw2, fh2)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun startProjection(mp: MediaProjection) {
         releaseProjection()
         projection = mp
@@ -628,6 +681,7 @@ class GuardService : Service() {
 
     /** 实时帧：裁全面板 -> 帽区条带渐变模糊（亚克力帽）+ 主体轻平滑底图（液态玻璃折射源） */
     private fun applyLiveBackdrop(raw: Bitmap) {
+        if (vdActive) return  // VD 模式：宿主面板自管帧，无需悬浮窗占位
         // v0.3.0 重构：模糊暂不实现——实时帧直接喂 blurSlot 占位（无流=黑，有流=原始画面）
         if (state != STATE_ARMED && state != STATE_ENGAGED) return
         val copy = try { raw.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
@@ -675,9 +729,251 @@ class GuardService : Service() {
      * v28 渐变高斯玻璃底图（悬浮窗 Shizuku+实时模糊分支专用；其余路径保持原样式）。
      * 复用 GlassCore 同款算法（与虚拟屏 GlassPanelView/本地模拟器同源）：
      * 逐行半径剖面 radiusAt(k)=R*(1-smoothstep(0.24,0.72,k))，工作分辨率半径=R_dp*density/blurScale。
-     * 仅烘焙模糊剖面+染色（透明剖面控制随玻璃管线移除）。
+     * 仅烘焙模糊剖面+染色（保持原半透明/渐变透明观感，透明剖面仍由 DynamicIslandView 着色器 presence 控制）。
      * 失败（如硬件位图）回退旧管线。
      */
+    private fun buildGraduatedGlassV28(panel: Bitmap): Pair<Bitmap, Bitmap> {
+        return try {
+            val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
+            val work = if (panel.width > targetW * 1.5f) {
+                val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+                Bitmap.createScaledBitmap(panel, targetW, nh, true)
+            } else {
+                panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+            }
+            val w = work.width
+            val h = work.height
+            val px = IntArray(w * h)
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            val density = resources.displayMetrics.density
+            val rMaxWork = GlassCore.R_MAX_REF * (targetW / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork, GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
+            // 染色烘焙（保持原样式）：顶部 → 45% 渐无
+            val amount = prefs.blurAmount.coerceIn(0f, 1f)
+            val tintMax = (255 * lerpF(0.16f, 0.34f, amount)).toInt()
+            val tintEnd = (h * 0.45f).coerceAtLeast(1f)
+            for (y in 0 until h) {
+                val ta = (tintMax * (1f - (y.toFloat() / tintEnd).coerceIn(0f, 1f))).toInt()
+                if (ta <= 0) continue
+                val row = y * w
+                for (x in 0 until w) {
+                    val p = px[row + x]
+                    val r = (((p shr 16) and 255) * (255 - ta) + 24 * ta) / 255
+                    val gg = (((p shr 8) and 255) * (255 - ta) + 24 * ta) / 255
+                    val b = ((p and 255) * (255 - ta) + 28 * ta) / 255
+                    px[row + x] = -0x1000000 or (r shl 16) or (gg shl 8) or b
+                }
+            }
+            work.setPixels(px, 0, w, 0, 0, w, h)
+            // raw：轻平滑折射源（同旧管线）
+            val rawBmp = if (panel.width > targetW * 1.5f) {
+                val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+                Bitmap.createScaledBitmap(panel, targetW, nh, true)
+            } else {
+                panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+            }
+            Pair(work, rawBmp)
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "v28 渐变玻璃合成失败→回退旧管线", t)
+            buildGlassBackdrop(panel)
+        }
+    }
+
+    /** v0.2.8o 普通模式玻璃底图烘焙：算法与虚拟屏完全同源（GlassCore 渐进高斯，
+     *  radiusAt 剖面一致——"效果也复用"定案）。blurRadiusDp=0 → 纯衍射：1:1 全分辨率
+     *  拷贝、不降采样、不模糊（与虚拟屏 sharp 模式同语义）；色散折射由着色器承担。 */
+    private fun buildGlassBackdrop(panel: Bitmap): Pair<Bitmap, Bitmap> {
+        val rRef = prefs.blurRadiusDp.coerceIn(0f, 64f)
+        val sharpMode = rRef <= 0.5f
+        val targetW = (resources.displayMetrics.widthPixels / blurScale).coerceAtLeast(32)
+        val work = if (!sharpMode && panel.width > targetW * 1.5f) {
+            val nh = (panel.height * targetW.toFloat() / panel.width).toInt().coerceAtLeast(8)
+            Bitmap.createScaledBitmap(panel, targetW, nh, true)
+        } else {
+            panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        }
+        val w = work.width
+        val h = work.height
+        if (!sharpMode) {
+            val px = IntArray(w * h)
+            work.getPixels(px, 0, w, 0, 0, w, h)
+            // 与虚拟屏 bakeGlassBlur 同款映射：blurRadiusDp 即 1080 参考系最大半径
+            val rMaxWork = rRef * (w / 1080f)
+            GlassCore.progressiveGaussian(px, w, h, rMaxWork,
+                GlassCore.BLUR_HOLD, GlassCore.BLUR_END)
+            work.setPixels(px, 0, w, 0, 0, w, h)
+        }
+        // raw：折射源 = 原样拷贝（与虚拟屏 uRaw 语义一致，sharp 帧直供）
+        val rawBmp = panel.copy(panel.config ?: Bitmap.Config.ARGB_8888, false)
+        return Pair(work, rawBmp)
+    }
+
+
+    /** 传感器恢复（手掌移开）检查：上滑退出改造后不再自动解除，仅记录日志 */
+    private val sensorReleaseCheck = Runnable {
+        if (state == STATE_ENGAGED) {
+            ErrorLog.log("Guard", "覆盖恢复：等待边缘横条上滑退出（不自动解除）")
+        }
+    }
+
+    private val notifManager get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = Prefs(this)
+        detector = PalmDetector(prefs)
+        density = resources.displayMetrics.density
+        prepareWindowContext()
+        createChannel()
+        GuardBus.serviceRunning = true
+        instance = this
+        ErrorLog.attachCrashHook()
+        prefs.serviceWasRunning = true   // v0.2.3.10：取证标志（优雅退出清除；被杀残留=异常死亡信号）
+        ErrorLog.log("Guard", "服务创建（进程就绪，等待模式解析/前台回调）")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ErrorLog.log("Guard", "onStartCommand action=" + (intent?.action ?: "default"))
+        // v0.2.4.2：startForegroundService 契约——每个 onStartCommand 必须立即 startForeground。
+        // Android 12+：每次 startForegroundService() 后 10s 内未调 startForeground() 即抛
+        // ForegroundServiceDidNotStartInTimeException 崩溃——VD 偶现闪退（"存在一定时间把相机
+        // 还回来"≈整10秒）的最终根因：ACTION_VD_LAUNCH/REFRESH 分支从不调 startForeground。
+        try {
+            startForeground(
+                NOTIF_ID, buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } catch (t: Throwable) {
+            ErrorLog.err("Guard", "startForeground 失败（服务即将被系统回收）", t)
+        }
+        when (intent?.action) {
+            ACTION_STOP -> {
+                // v0.2.8o 用户定案：停止守护=无条件全面清扫（无论状态是否正常）——
+                // 兜底保险：孤儿编码器/残留镜像会话曾偶现全局卡顿且难复现，
+                // 停止即清扫，保证 shell 侧不残留任何我们的进程资源
+                try {
+                    if (state != STATE_IDLE) disarmAll() else detachWindows()
+                } catch (_: Throwable) {}
+                forceCleanupShellSide()
+                stopForegroundCompat()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_PROJECTION -> {
+                // 实验室"实时模糊背景"：投屏授权回调窗口内，先升级前台类型（Android 14+ 强制），
+                // 再创建 MediaProjection + 低分辨率 VirtualDisplay（ImageReader RGBA）
+                startForeground(
+                    NOTIF_ID, buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+                val code = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
+                val data = intent.getParcelableExtra<android.content.Intent>(EXTRA_RESULT_DATA)
+                if (code != Int.MIN_VALUE && data != null) {
+                    try {
+                        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val mp = mpm.getMediaProjection(code, data)
+                        if (mp == null) {
+                            ErrorLog.log("Guard", "实时模糊：getMediaProjection 返回 null（授权数据无效或重复授权）")
+                        } else {
+                            startProjection(mp)
+                            ErrorLog.log("Guard", "实时模糊：投屏采集已建立")
+                        }
+                    } catch (t: Throwable) {
+                        ErrorLog.err("Guard", "实时模糊：投屏建立失败", t)
+                    }
+                }
+                if (state == STATE_ARMED || state == STATE_ENGAGED) ensureStarted()
+            }
+            ACTION_PROJECTION_STOP -> {
+                // v0.2.8o 苏库走 shell 录屏管线，旧投影语义仅无通道模式保留
+                stopShellLiveCapture()
+                if (ShellRunner.channel == ShellRunner.Channel.SHIZUKU ||
+                    ShellRunner.channel == ShellRunner.Channel.ROOT) {
+                    ErrorLog.log("Guard", "苏库通道：投影停止请求即停止 shell 录屏管线")
+                } else {
+                    releaseProjection()
+                }
+            }
+            ACTION_SHELL_LIVE -> {
+                // v0.2.8o 苏库录屏管线开关（实验室实时模糊 toggle）
+                val enable = intent?.getBooleanExtra("enable", true) ?: true
+                if (enable) startShellLiveCapture() else stopShellLiveCapture()
+            }
+            ACTION_VD_LAUNCH -> {
+                // v0.2.8h 防抖：黑屏期用户连点会堆叠多轮 teardown+setup+直启（"系统跳转三四道、
+                // 相机与虚拟屏反复拉扯"）。2.5s 内的重复请求直接忽略。
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (nowMs - lastVdLaunchMs < 2500) {
+                    ErrorLog.log("VD", "防抖：忽略 2.5s 内重复的虚拟屏启动请求")
+                    return START_STICKY
+                }
+                lastVdLaunchMs = nowMs
+                // v0.2.8c 会话代际：新会话建立即递增，作废旧会话的一切在途监测/回调
+                vdSessionGen++
+                vdStallHealCount = 0   // 手动启动重置自愈预算（重建式自愈不重置，防无限循环）
+                if (state != STATE_IDLE) disarmAll()
+                releaseProjection()
+                vdLaunching = true
+                Thread { startVdSessionInternal() }.start()
+            }
+            ACTION_VD_REFRESH -> {
+                // v0.2.3.6：虚拟屏独立业务——武装不再自动建屏（移除旧语义）；开关关=关闭进行中的 VD 会话
+                val on = vdEnabled()
+                ErrorLog.log("Guard", "虚拟屏开关刷新：目标=" + (if (on) "开" else "关") + " 当前=" + vdActive)
+                if (!on && vdActive) {
+                    releaseProjection()
+                    Thread { teardownVirtualDisplay() }.start()
+                }
+            }
+            ACTION_EXIT -> {
+                // 通知"停止"按钮：完全退出 APP
+                // 先置退出标志（拦截在途回调重发通知），再安全关闭守护，
+                // 最后显式 cancel 通知并结束进程（所有 Activity 一并关闭）。
+                // 修复：停止瞬间其它线程的回调可能再次 notify()，进程退出后
+                // 该通知成为孤儿常驻——exiting 标志 + 退出前 cancel 双保险。
+                exiting = true
+                releaseProjection()
+                stopForegroundCompat()
+                ErrorLog.log("Guard", "收到完全退出指令")
+                main.postDelayed({
+                    try {
+                        notifManager.cancel(NOTIF_ID)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        stopSelf()
+                    } catch (_: Throwable) {
+                    }
+                    Runtime.getRuntime().exit(0)
+                }, 350)
+                return START_NOT_STICKY
+            }
+            else -> {
+                startForeground(
+                    NOTIF_ID, buildNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+                // v0.2.3.10：START_STICKY 系统重启（intent=null）且主开关未启用时仅待命——
+                // 此前会 ensureStarted → 相机任务回弹主屏（白名单）→ 自动 arm() → 守护"诡异复活"
+                if (intent == null && !prefs.guardEnabled) {
+                    // v0.2.8o 粘性重启闸门：无任何进行中业务（守护关+无VD）→ 彻底退出，
+                    // 杜绝"VD 退出空闲 stopSelf → 粘性复活 → 再退出"的循环churn（用户报的误启动）
+                    if (!vdActive && vdDisplayId <= 0 && !vdLaunching && state == STATE_IDLE) {
+                        ErrorLog.log("Guard", "粘性重启但无任何业务 → 彻底退出（START_NOT_STICKY）")
+                        stopForegroundCompat()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                    ErrorLog.log("Guard", "系统重启服务但守护主开关未启用——仅待命")
+                } else {
+                    ensureStarted()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
     private fun ensureStarted() {
         // 注意：本函数初始化 ForegroundManager（前台检测引擎）与 Shizuku 预绑定，
         // 与投屏开关无关——早退会导致前台检测全死（"无可用模式"回归，已修复）。
@@ -852,6 +1148,7 @@ class GuardService : Service() {
         // 闭包捕获陷阱（恢复读到被重置的空列表）导致胶囊永久 INVISIBLE（rootVis=4）。
         // v0.3.0 重构：截图采集玻璃底图管线随玻璃移除——武装即直接挂载胶囊
         if (gen == armGen && !exiting) {
+
             showPill()
             if (pillView == null) {  // 胶囊添加失败则不武装
                 ErrorLog.err("Guard", "胶囊挂载失败，武装中止", null)
@@ -882,7 +1179,7 @@ class GuardService : Service() {
             startRawStream()
             main.removeCallbacks(rawHeartbeat)
             main.postDelayed(rawHeartbeat, 3000)
-        }
+                }
     }
 
     /**
@@ -899,10 +1196,17 @@ class GuardService : Service() {
         lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
         lpP.y = (40f * density).toInt()   // v0.3.0 挖孔安全区之下（无视状态栏：NO_LIMITS 绝对坐标）
         val iv = GuardOverlayView(this)
+        iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
         iv.setBottomAnchored(prefs.inverted)
-        iv.topGapPx = 0f   // 窗口自身已下移至挖孔之下，视图内胶囊占满窗口
+        iv.topGapPx = 0f    // 窗口自身已下移至挖孔之下（lpP.y），视图内胶囊占满窗口
         iv.panelHeightPx = halfHeightPx
-        iv.setBlurAmount(prefs.blurAmount)  // v0.3.0 暂不接线
+        lpPill = lpP
+        if (!attachWindow(iv, lpP)) {
+            ErrorLog.err("Guard", "悬浮胶囊挂载失败（overlay 权限/窗口管理器拒绝？）", null)
+            lpPill = null
+            return
+        }
+        iv.setOnTouchListener(pillTouchListener)
         pillView = iv
         // v0.2.8o 取证：窗口参数全量记录（定位"挂载成功但屏幕上没有"）
         ErrorLog.log("Guard", "悬浮胶囊已挂载（${pillW}x$pillH @x=${lpP.x},y=${lpP.y} " +
@@ -969,10 +1273,10 @@ class GuardService : Service() {
             .also { it.y = topY }
         pullLp = lp
         val iv = GuardOverlayView(this)
+        iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
         iv.setBottomAnchored(prefs.inverted)
         iv.panelHeightPx = halfHeightPx
-        iv.topGapPx = 0f   // 面板窗口贴边，视图内面板占满窗口
-        iv.setBlurAmount(prefs.blurAmount)  // v0.3.0 暂不接线
+        iv.topGapPx = 0f    // 面板窗口贴边，视图内面板占满窗口
         pullPanel = iv
         if (!attachWindow(iv, lp)) {
             pullPanel = null
@@ -980,7 +1284,11 @@ class GuardService : Service() {
             pillPulling = false
             return
         }
-        pillView?.hideFluid()
+        // v0.2.8o 窗口格式取证（用户多轮透明问题）：确认面板窗口 surface 格式与 opaque 参数
+        ErrorLog.log("Guard", "面板窗口已挂载（" + resources.displayMetrics.widthPixels + "x" +
+            halfHeightPx + " fmt=" + lp.format + " opaque=true " +
+            (if (lp.format == android.graphics.PixelFormat.OPAQUE) "OPAQUE生效" else "非OPAQUE!") + "）")
+        pillView?.animate().alpha(0f).setDuration(180L).start()  // v0.3.0 胶囊渐隐（通用 View 动画）
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
 
@@ -1008,7 +1316,6 @@ class GuardService : Service() {
                     }
                 } else {
                     detachWindow(panel as? View)
-                    if (state == STATE_ARMED) pillView?.showFluid()
                 }
             }
         }
@@ -1278,10 +1585,10 @@ class GuardService : Service() {
             lpIsland = lpW
             try {
                 val iv = GuardOverlayView(this)
+                iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
                 iv.setBottomAnchored(prefs.inverted)
                 iv.panelHeightPx = halfHeightPx
                 iv.topGapPx = 0f
-                iv.setBlurAmount(prefs.blurAmount)  // v0.3.0 暂不接线
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
                     iv.expand()
@@ -1295,15 +1602,7 @@ class GuardService : Service() {
             }
         }
         removePill()
-        if (!vdActive) {
-            // v0.2.8o 闪烁修复（用户实测"展开瞬间消失约半秒"）：engage 不再重新采集——
-            // 缓存底图在武装采集时已建、跟手期间已喂给面板 → 直接复用，无缝续展；
-            // 实时管线开着时 applyLiveBackdrop 会持续刷新底图（时效性由实时帧保证）。
-            // v0.3.0 重构：玻璃管线移除——无流时 blurSlot 黑底占位（显性形态）
-            if (prefs.realtimeBlur && !shellLiveRunning) {
-                ErrorLog.log("Guard", "实时模糊开：面板占位黑底，等待实时帧")
-            }
-
+        // v0.3.0 重构：玻璃管线移除——无流时 blurSlot 黑底占位（显性形态），实时帧到达后自动刷新
         liveLogged = false
         ErrorLog.log("Guard", "防误触生效（$reason）")
         updateNotification()
@@ -2638,7 +2937,7 @@ class GuardService : Service() {
     /**
      * 拦截层：仅 ENGAGED 态可触摸（拦截）。
      * 边缘拉出退出（唯一解除方式）：起手必须落在小横条附近的判定区
-     * （视觉条由悬浮窗视图绘制在流体云底端边缘），
+     * （视觉条由 DynamicIslandView.drawExitBar 绘制在流体云底端边缘），
      * 方向=往面板锚定的屏幕边框方向拉：顶部模式严格上滑（推回顶缘）、
      * 反转模式（面板在底部）严格下滑（按出底缘）。
      * 纵向位移 > 55dp、横向 < 40dp、全程 < 700ms，震动反馈后解除防误触。
