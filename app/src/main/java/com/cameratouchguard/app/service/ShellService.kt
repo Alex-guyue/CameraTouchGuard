@@ -230,6 +230,72 @@ class ShellService : IShellService.Stub() {
             }
         }
 
+    override fun openScreenStreamV2(sizeW: Int, sizeH: Int, bitRateKbps: Int, cb: com.cameratouchguard.app.service.IShellStreamCallback?): Boolean =
+        synchronized(screenLock) {
+            // v0.2.8o binder 流回调版（用户要求弃用文件中转防存储增长）：直启 screenrecord，
+            // 本服务线程读 p.inputStream（子进程 stdout，方向正确、无 cast），64KB 分块经
+            // binder 回调回传 app 侧；读取线程阻塞式（stdout 管道自然限速=反压安全）。
+            try {
+                val pk = RUNTIME.exec(arrayOf("sh", "-c",
+                    "pkill -f 'screenrecord --output-format=h26[4]' 2>/dev/null; echo K"))
+                pk.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                try { pk.destroy() } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+            stopScreenStreamInternal()
+            if (cb == null) return@synchronized false
+            try {
+                val pb = ProcessBuilder(listOf(
+                    "screenrecord", "--output-format=h264",
+                    "--size", "${sizeW}x${sizeH}",
+                    "--bit-rate", "${bitRateKbps}000",
+                    "--time-limit", "180", "-"))
+                pb.redirectError(java.io.File("/data/local/tmp/ctg_sr_err.txt"))
+                val p = pb.start()
+                screenStreamProc = p
+                val src = p.inputStream  // 子进程 stdout（H.264 裸流）——读取方向正确
+                // 启动验证：1.2s 内 stdout 有首段字节（确认编码器起播），失败即判负
+                var started = false
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val head = java.io.ByteArrayOutputStream()
+                while (android.os.SystemClock.elapsedRealtime() - t0 < 1200) {
+                    if (!p.isAlive) break
+                    if (src.available() > 2048) { started = true; break }
+                    try { Thread.sleep(50) } catch (_: Throwable) {}
+                }
+                if (!started) {
+                    val alive = try { p.isAlive } catch (_: Throwable) { false }
+                    writeOpenErr("1.2s stdout 无编码输出 isAlive=$alive (stderr见ctg_sr_err.txt)")
+                    try { p.destroy() } catch (_: Throwable) {}
+                    try { p.destroyForcibly() } catch (_: Throwable) {}
+                    screenStreamProc = null
+                    return@synchronized false
+                }
+                val pump = Thread {
+                    val buf = ByteArray(64 * 1024)
+                    try {
+                        while (true) {
+                            val n = src.read(buf)
+                            if (n <= 0) break
+                            cb.onData(java.util.Arrays.copyOfRange(buf, 0, n))
+                        }
+                        cb.onData(ByteArray(0))  // 流结束标记
+                    } catch (_: Throwable) {
+                        try { cb.onData(ByteArray(0)) } catch (_: Throwable) {}
+                    }
+                }
+                pump.isDaemon = true
+                pump.start()
+                Log.i(TAG, "screenrecord 流已启动 ${sizeW}x${sizeH}@${bitRateKbps}kbps（binder流回调）")
+                true
+            } catch (t: Throwable) {
+                Log.e(TAG, "openScreenStreamV2 失败", t)
+                writeOpenErr("openScreenStreamV2 异常: ${t.javaClass.simpleName}: ${t.message}")
+                try { (screenStreamProc ?: return@synchronized false).destroy() } catch (_: Throwable) {}
+                screenStreamProc = null
+                false
+            }
+        }
+
     override fun stopScreenStream() = synchronized(screenLock) { stopScreenStreamInternal() }
 
     /** v0.2.8o 启动失败原因落盘（ShellService 是独立进程，Log 用户抓不到——

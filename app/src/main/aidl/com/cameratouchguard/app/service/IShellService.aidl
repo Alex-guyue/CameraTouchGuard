@@ -29,6 +29,11 @@ interface IShellService {
     // ===== v0.2.8o shell 实时录屏（无需用户态 MediaProjection 授权）=====
     // screenrecord --output-format=h264 经管道输出 H.264 裸流；返回读端 FD（失败 null）。
     // shell uid 持 READ_FRAME_BUFFER，无授权弹窗、无跳转；180s 上限由应用侧自动重启续流。
+    // v0.2.8o 废弃：ART 上 Process 管道流不能 cast FileOutputStream 且 outputStream 是
+    // 写向子进程 stdin 的写端（方向错误）；FD 跨进程方案整体不可行，改用 binder 流回调。
     ParcelFileDescriptor openScreenStream(int sizeW, int sizeH, int bitRateKbps);
+    // v0.2.8o binder 流回调版：stdout→ShellService 读线程→onData 分块回传（无文件中转）
+    // 返回 true=已启动（1.2s 内确认编码输出）；应用侧长按同一 stopScreenStream() 停止。
+    boolean openScreenStreamV2(int sizeW, int sizeH, int bitRateKbps, com.cameratouchguard.app.service.IShellStreamCallback cb);
     void stopScreenStream();
 }

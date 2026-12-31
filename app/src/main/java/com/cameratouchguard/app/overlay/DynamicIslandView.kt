@@ -400,6 +400,10 @@ half4 main(float2 fragCoord) {
             paint.style = Paint.Style.FILL
             val r = panelRect(w, h, progress)
             val dark = Color.argb(255, 24, 24, 28)
+            // v0.2.8o 终极画布填充（用户多轮实测透出取景器）：SRC 模式直接替换整个画布
+            // 像素——绕过 alpha 混合、绕过任何后续分支的"半透明"输出；玻璃效果若正常，
+            // 其不透明输出仍覆盖此层，视觉不受影响；效果缺失时物理保证全黑。
+            canvas.drawColor(dark, android.graphics.PorterDuff.Mode.SRC)
             val capH = r.height() / 3f
 
             if (progress < 0.5f) {

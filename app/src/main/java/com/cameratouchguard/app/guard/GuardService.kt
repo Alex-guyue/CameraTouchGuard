@@ -116,6 +116,8 @@ class GuardService : Service() {
     @Volatile private var shellLiveFrameCount = 0
     /** v0.2.8o 熔断计数：连续启动失败次数（成功后清零） */
     @Volatile private var openFailStreak = 0
+    /** v0.2.8o 当前会话流结束标志（onData 空数组/停止时置位 → 关管道写端解锁解码读） */
+    @Volatile private var streamEndFlag = false
 
     private fun startShellLiveCapture() {
         // v0.2.8o 诊断显性化：此前两个静默 early-return 造成"实时模糊失效且无日志"排查盲区
@@ -141,16 +143,30 @@ class GuardService : Service() {
                     try { Thread.sleep(1500) } catch (_: Throwable) {}
                     continue
                 }
-                val pfd = try { svc.openScreenStream(liveW, liveH, 3500) } catch (t: Throwable) {
-                    ErrorLog.warn("Guard", "openScreenStream 失败: " + (t.message ?: "?"))
-                    null
+                // v0.2.8o binder 流回调版（用户要求弃用文件中转）：shell 侧读 screenrecord
+                // stdout 分块经 onData 回传；app 侧接收线程写入管道 → 解码线程照常阻塞读
+                val inPipe = java.io.PipedOutputStream()
+                val inStream = java.io.PipedInputStream(inPipe, 1 shl 20)  // 1MB 缓冲
+                val firstData = java.util.concurrent.atomic.AtomicBoolean(false)
+                val cb = object : com.cameratouchguard.app.service.IShellStreamCallback {
+                    override fun onData(chunk: ByteArray?) {
+                        try {
+                            inPipe.write(chunk ?: return)
+                            if (chunk.isNotEmpty()) firstData.set(true)
+                        } catch (_: Throwable) {}
+                    }
                 }
-                if (pfd == null) {
+                var started = false
+                try { started = svc.openScreenStreamV2(liveW, liveH, 3500, cb) } catch (t: Throwable) {
+                    ErrorLog.err("Guard", "openScreenStreamV2 失败: " + (t.message ?: "?") +
+                        "（若反复失败请重启 Shizuku 服务刷新 UserService）")
+                }
+                if (!started) {
                     // v0.2.8o 失败原因透传（ShellService 独立进程 Log 抓不到——回读落盘文件）
                     val why = try {
                         ShellRunner.exec("cat /data/local/tmp/ctg_open_err.txt 2>/dev/null").take(160)
                     } catch (_: Throwable) { "" }
-                    ErrorLog.err("Guard", "openScreenStream 返回 null (#" + openFailStreak + ")：" +
+                    ErrorLog.err("Guard", "openScreenStreamV2 返回 false (#" + openFailStreak + ")：" +
                         if (why.isBlank()) "无落盘原因（binder 层失败）" else why)
                     // v0.2.8o 熔断：连续 3 次启动失败 → 本会话停用管线（显性黑底），
                     // 杜绝 1.5s 无限重试叠加镜像会话拖垮系统合成
@@ -161,14 +177,26 @@ class GuardService : Service() {
                         ErrorLog.err("Guard", "实时管线连续 3 次启动失败 → 本会话熔断停用（悬浮窗显性黑底；重进相机或重开实时模糊开关可恢复）")
                         break
                     }
+                    try { inPipe.close() } catch (_: Throwable) {}
+                    try { inStream.close() } catch (_: Throwable) {}
                     try { Thread.sleep(1500) } catch (_: Throwable) {}
                     continue
                 }
                 openFailStreak = 0
-                try { decodeScreenStream(pfd, liveW, liveH) } catch (t: Throwable) {
+                // 接收结束哨兵：onData(空数组)=流结束 → 关闭管道写端（解码线程 read 立即 -1）
+                streamEndFlag = false
+                val endWatcher = Thread {
+                    while (!streamEndFlag && !shellLiveStop) {
+                        try { Thread.sleep(80) } catch (_: Throwable) { return@Thread }
+                    }
+                    try { inPipe.close() } catch (_: Throwable) {}
+                }
+                endWatcher.isDaemon = true
+                endWatcher.start()
+                try { decodeScreenStream(inStream, liveW, liveH, firstData) } catch (t: Throwable) {
                     ErrorLog.warn("Guard", "screenrecord 解码流异常: " + (t.message ?: "?"))
                 }
-                try { pfd.close() } catch (_: Throwable) {}
+                streamEndFlag = true
                 try { svc.stopScreenStream() } catch (_: Throwable) {}
                 if (!shellLiveStop) {
                     // v0.2.8o 流中断诊断：screenrecord 的报错走 stderr，落盘后回读
@@ -191,9 +219,9 @@ class GuardService : Service() {
         shellLiveRunning = false
         try { shellLiveThread?.interrupt() } catch (_: Throwable) {}
         shellLiveThread = null
-        try { shellLiveDecoder?.stop() } catch (_: Throwable) {}
-        try { shellLiveDecoder?.release() } catch (_: Throwable) {}
-        shellLiveDecoder = null
+        // v0.2.8o 竞态修复（用户日志 Invalid to call during stop()）：不再并发 stop/release
+        // codec——置 stop 标志后由 decodeScreenStream 的 finally 统一释放；流关闭由
+        // endWatcher/ShellService 停止级联完成
         try { shellLiveReader?.close() } catch (_: Throwable) {}
         shellLiveReader = null
         // v0.2.8o 双保险终止：read 管道不可中断（线程会挂着直到进程死），remote null
@@ -212,7 +240,7 @@ class GuardService : Service() {
 
     /** screenrecord H.264 裸流 → MediaCodec → ImageReader(RGBA) → 帧回调。
      *  解码输出直接走 ImageReader Surface（零 YUV 转换）；SPS/PPS 随流带内馈入。 */
-    private fun decodeScreenStream(pfd: android.os.ParcelFileDescriptor, liveW: Int, liveH: Int) {
+    private fun decodeScreenStream(input: java.io.PipedInputStream, liveW: Int, liveH: Int, firstData: java.util.concurrent.atomic.AtomicBoolean) {
         val reader = ImageReader.newInstance(liveW, liveH, PixelFormat.RGBA_8888, 3)
         shellLiveReader = reader
         val cbHandler = shellLiveCbHandler ?: run {
@@ -230,8 +258,8 @@ class GuardService : Service() {
         shellLiveDecoder = codec
         codec.configure(fmt, reader.surface, null, 0)
         codec.start()
-        val input = java.io.FileInputStream(pfd.fileDescriptor)
         val buf = ByteArray(64 * 1024)
+        var ptsUs = 0L
         reader.setOnImageAvailableListener({ r ->
             val img = try { r.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
             try {
@@ -298,7 +326,6 @@ class GuardService : Service() {
         }
         watchdog.start()
         try {
-        var eofStreak = 0
         while (!shellLiveStop && !eos) {
             // 馈入
             val idx = codec.dequeueInputBuffer(10_000)
@@ -306,20 +333,17 @@ class GuardService : Service() {
                 val ib = codec.getInputBuffer(idx) ?: break
                 val n = input.read(buf)
                 if (n > 0) {
-                    ib.clear(); ib.put(buf, 0, n)
-                    codec.queueInputBuffer(idx, 0, n, 0, 0)
-                    eofStreak = 0
-                } else {
-                    // v0.2.8o 文件中转模式：EOF=写到文件当前末尾（文件仍在增长）——
-                    // 短暂等待而非结束；连续 ~2.4s 无新数据才判本段结束（180s 到限/进程死亡）
-                    eofStreak++
-                    if (eofStreak > 160) {
-                        codec.queueInputBuffer(idx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        eos = true
-                    } else {
-                        codec.queueInputBuffer(idx, 0, 0, 0, 0)  // 归还空 buffer
-                        try { Thread.sleep(15) } catch (_: Throwable) {}
+                    if (!firstData.getAndSet(true)) {
+                        ErrorLog.log("Guard", "实时流首段数据已到达（" + n + " 字节，binder 流正常）")
                     }
+                    ib.clear(); ib.put(buf, 0, n)
+                    // v0.2.8o PTS 递增（30fps 假设）：此前恒 0 会让解码器/渲染端丢帧
+                    ptsUs += 33_333
+                    codec.queueInputBuffer(idx, 0, n, ptsUs, 0)
+                } else {
+                    // 管道模式：EOF=写端关闭（流结束/停止）→ 本段结束
+                    codec.queueInputBuffer(idx, 0, 0, ptsUs, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    eos = true
                 }
             }
             // 取出（解码直写 reader.surface，无需取字节）
@@ -1306,6 +1330,10 @@ class GuardService : Service() {
             pillPulling = false
             return
         }
+        // v0.2.8o 窗口格式取证（用户多轮透明问题）：确认面板窗口 surface 格式与 opaque 参数
+        ErrorLog.log("Guard", "面板窗口已挂载（" + resources.displayMetrics.widthPixels + "x" +
+            halfHeightPx + " fmt=" + lp.format + " opaque=true " +
+            (if (lp.format == android.graphics.PixelFormat.OPAQUE) "OPAQUE生效" else "非OPAQUE!") + "）")
         pillView?.hideFluid()
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
