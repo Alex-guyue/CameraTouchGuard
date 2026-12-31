@@ -149,10 +149,10 @@ class GuardService : Service() {
                 val inStream = java.io.PipedInputStream(inPipe, 1 shl 20)  // 1MB 缓冲
                 val firstData = java.util.concurrent.atomic.AtomicBoolean(false)
                 val cb = object : com.cameratouchguard.app.service.IShellStreamCallback {
-                    override fun onData(chunk: ByteArray?) {
+                    override fun onData(chunk: ByteArray) {
                         try {
-                            inPipe.write(chunk ?: return)
                             if (chunk.isNotEmpty()) firstData.set(true)
+                            inPipe.write(chunk)
                         } catch (_: Throwable) {}
                     }
                 }
