@@ -1194,7 +1194,11 @@ class GuardService : Service() {
         val pillH = (56 * density).toInt()
         val lpP = overlayLp(pillW, pillH, touchable = true)
         lpP.x = ((resources.displayMetrics.widthPixels - pillW) / 2).coerceAtLeast(0)
-        lpP.y = (40f * density).toInt()   // v0.3.0 挖孔安全区之下（无视状态栏：NO_LIMITS 绝对坐标）
+        lpP.y = if (prefs.inverted) {
+            (screenHPx - halfHeightPx + 8f * density).toInt()  // 面板上边缘内 8dp（inverted 面板贴底）
+        } else {
+            (40f * density).toInt()   // v0.3.0 挖孔安全区之下（无视状态栏：NO_LIMITS 绝对坐标）
+        }
         val iv = GuardOverlayView(this)
         iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
         iv.setBottomAnchored(prefs.inverted)
@@ -1276,8 +1280,9 @@ class GuardService : Service() {
         iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
         iv.setBottomAnchored(prefs.inverted)
         iv.panelHeightPx = halfHeightPx
-        iv.topGapPx = 0f    // 面板窗口贴边，视图内面板占满窗口
-        pullPanel = iv
+        // v0.3.0 形变终点对齐：面板视图内胶囊位（topGap）=真胶囊窗口屏幕位（y=40dp），
+        // 收回手势形变到胶囊位后与胶囊窗口无缝切换（否则胶囊跳位=旧动画观感）
+        iv.topGapPx = if (prefs.inverted) 0f else 40f * density
         if (!attachWindow(iv, lp)) {
             pullPanel = null
             pullLp = null
@@ -1588,7 +1593,7 @@ class GuardService : Service() {
                 iv.setBlurAmount(prefs.blurAmount)   // v0.3.0 暂不接线
                 iv.setBottomAnchored(prefs.inverted)
                 iv.panelHeightPx = halfHeightPx
-                iv.topGapPx = 0f
+                iv.topGapPx = if (prefs.inverted) 0f else 40f * density
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
                     iv.expand()

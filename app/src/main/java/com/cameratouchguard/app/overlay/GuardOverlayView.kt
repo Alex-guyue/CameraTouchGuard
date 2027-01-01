@@ -55,10 +55,19 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
 
     private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
-    /** 实时模糊占位：无流=黑；有流=GuardService 经 setLiveFrame 喂帧 */
+    /** 实时模糊占位：无流=黑；有流=GuardService 经 setLiveFrame 喂帧；
+     *  圆角裁剪跟随形变半径（无裁剪时直角背景会盖住 body 圆角 → 视觉直角） */
     val blurSlot: ImageView = ImageView(context).apply {
         setBackgroundColor(DARK)
         scaleType = ImageView.ScaleType.CENTER_CROP
+        clipToOutline = true
+        outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height,
+                    lerp(view.height / 2f, 34f * resources.displayMetrics.density,
+                        (parent as? GuardOverlayView)?.progress ?: 0f))
+            }
+        }
     }
 
     private val body = BodyView(context)
@@ -183,6 +192,7 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
         slp.width = r.width().toInt()
         slp.height = r.height().toInt()
         blurSlot.layoutParams = slp
+        blurSlot.invalidateOutline()
 
         val textInCapsule = progress < 0.5f
         pillText.visibility = if (textInCapsule) VISIBLE else INVISIBLE
