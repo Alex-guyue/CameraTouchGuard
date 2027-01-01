@@ -1189,7 +1189,14 @@ class GuardService : Service() {
      */
     private fun showPill() {
         val manager = wm ?: return
-        if (pillView != null) return
+        if (pillView != null) {
+            // v0.3.0 胶囊生命周期闭环（用户实测"下拉失败后胶囊变透明"）：pull 开始时胶囊
+            // 渐隐（alpha=0，窗口保留承接手势），失败收起后必须恢复——否则 alpha=0 的
+            // 透明窗口永久卡死，后续 showPill 全部在此早退。
+            pillView?.animate()?.cancel()
+            pillView?.alpha = 1f
+            return
+        }
         val pillW = (230 * density).toInt()
         val pillH = (56 * density).toInt()
         val lpP = overlayLp(pillW, pillH, touchable = true)
@@ -1225,6 +1232,7 @@ class GuardService : Service() {
     private var pullPanel: com.cameratouchguard.app.guard.PullTarget? = null
     private var pullLp: WindowManager.LayoutParams? = null
     private var animIsland: GuardOverlayView? = null
+        private set  // 由 disengage/disarmAll 管理
 
     /** 本次手势是否见过 DOWN（防止解除瞬间陈旧 MOVE 用旧 pillPullStartY 触发误下拉） */
     private var pillTouchDownSeen = false
@@ -1323,6 +1331,11 @@ class GuardService : Service() {
                     }
                 } else {
                     detachWindow(panel as? View)
+                }
+                // v0.3.0 胶囊生命周期闭环：失败收起后恢复渐隐的胶囊（alpha=0 → 1）
+                if (!vdActive && state == STATE_ARMED) {
+                    pillView?.animate()?.cancel()
+                    pillView?.alpha = 1f
                 }
             }
         }

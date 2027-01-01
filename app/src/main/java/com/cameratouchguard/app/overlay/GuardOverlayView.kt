@@ -232,10 +232,6 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
             paint.style = Paint.Style.FILL
             paint.color = DARK
             canvas.drawRoundRect(r, radius, radius, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1f * dp
-            paint.color = 0x1AFFFFFF
-            canvas.drawRoundRect(r, radius, radius, paint)
             drawExitBar(canvas, r)
         }
 
