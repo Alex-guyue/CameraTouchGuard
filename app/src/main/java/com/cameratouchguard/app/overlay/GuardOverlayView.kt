@@ -226,7 +226,7 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
                 firstDrawLogged = true
                 android.util.Log.i("Guard", "占位视图首帧绘制: w=" + w + " h=" + h +
                     " progress=" + progress + " 黑底色=" + Integer.toHexString(DARK) +
-                    " rect=" + r.shortString())
+                    " rect=" + r.toString())
             }
             val radius = lerp(r.height() / 2f, 34f * dp, progress)
             paint.style = Paint.Style.FILL
