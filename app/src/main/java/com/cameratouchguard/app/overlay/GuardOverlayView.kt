@@ -114,19 +114,19 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
         invalidate()
     }
 
-    /** 实时帧喂入（占位实现：直接显示原始画面；将来替换为模糊烘焙输出） */
+    /** 实时帧喂入（占位实现：直接显示原始画面；将来替换为模糊烘焙输出）。
+     *  黑底恒定打底：帧走 foreground——帧内容异常/透明区域也显示为黑，绝不透出窗口底下内容 */
     fun setLiveFrame(bmp: android.graphics.Bitmap?) {
         if (bmp == null || bmp.isRecycled) {
             clearLiveFrame()
         } else {
-            blurSlot.setBackgroundColor(Color.TRANSPARENT)
-            blurSlot.setImageDrawable(BitmapDrawable(resources, bmp))
+            blurSlot.setForeground(BitmapDrawable(resources, bmp))
         }
     }
 
     /** 无流/停止：恢复整体黑 */
     fun clearLiveFrame() {
-        blurSlot.setImageDrawable(null)
+        blurSlot.setForeground(null)
         blurSlot.setBackgroundColor(DARK)
     }
 
