@@ -1289,6 +1289,8 @@ class GuardService : Service() {
             pillPulling = false
             return
         }
+        ErrorLog.log("Guard", "面板窗口已挂载（fmt=" + lp.format + " y=" + lp.y +
+            " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
         // v0.2.8o 窗口格式取证（用户多轮透明问题）：确认面板窗口 surface 格式与 opaque 参数
         ErrorLog.log("Guard", "面板窗口已挂载（" + resources.displayMetrics.widthPixels + "x" +
             halfHeightPx + " fmt=" + lp.format + " opaque=true " +
@@ -1580,6 +1582,8 @@ class GuardService : Service() {
         if (pulledPanel != null) {
             // 下拉手势路径：进度已跟手，接管后展开到全屏（仅悬浮窗模式有窗口实体）
             islandView = pulledPanel as? GuardOverlayView
+            ErrorLog.log("Guard", "面板接管: 同实例=" + (islandView === pulledPanel) +
+                " 实例=" + Integer.toHexString(System.identityHashCode(islandView)))
             lpIsland = pullLp
             pullLp = null
             pulledPanel.expand()

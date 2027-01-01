@@ -215,11 +215,19 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
     private inner class BodyView(ctx: Context) : View(ctx) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+        private var firstDrawLogged = false
+
         override fun onDraw(canvas: Canvas) {
             val w = width
             val h = height
             if (w == 0 || h == 0) return
             val r = shapeRect(w.toFloat(), h.toFloat(), progress)
+            if (!firstDrawLogged) {
+                firstDrawLogged = true
+                android.util.Log.i("Guard", "占位视图首帧绘制: w=" + w + " h=" + h +
+                    " progress=" + progress + " 黑底色=" + Integer.toHexString(DARK) +
+                    " rect=" + r.shortString())
+            }
             val radius = lerp(r.height() / 2f, 34f * dp, progress)
             paint.style = Paint.Style.FILL
             paint.color = DARK
