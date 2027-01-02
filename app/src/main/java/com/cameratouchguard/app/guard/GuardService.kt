@@ -1099,7 +1099,13 @@ class GuardService : Service() {
             try { releaseProjection() } catch (_: Throwable) {}
         }
         val topY = if (prefs.inverted) screenH - halfHeightPx else 0
-        ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted} build=${com.cameratouchguard.app.BuildConfig.VERSION_NAME}/${com.cameratouchguard.app.BuildConfig.VERSION_CODE}")
+        run {
+            val ver = try {
+                val pi = packageManager.getPackageInfo(packageName, 0)
+                (pi.versionName ?: "?") + "/" + pi.longVersionCode
+            } catch (_: Exception) { "?" }
+            ErrorLog.log("Guard", "武装: half=$halfHeightPx topY=$topY inverted=${prefs.inverted} build=$ver")
+        }
 
         // v0.2.8o 用户定案（本轮）：默认动态模糊，武装期自动启动 shell 实时录屏管线，
         // 静态截图只作首帧/兜底。历史风险记录：screenrecord 镜像会话 + 开发者选项的
