@@ -164,6 +164,9 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
     private fun setProgressInternal(p: Float) {
         progress = p
         layoutByProgress()
+        // v0.3.3 精准重绘：body 自绘形变主体，直接 invalidate body 确保每帧上屏
+        body.invalidate()
+        blurSlot.invalidateOutline()
         invalidate()
     }
 
@@ -187,11 +190,14 @@ class GuardOverlayView(context: Context) : FrameLayout(context), PullTarget {
         val h = height.coerceAtLeast(1)
         val r = shapeRect(w.toFloat(), h.toFloat(), progress)
         val slp = blurSlot.layoutParams as LayoutParams
-        slp.leftMargin = r.left.toInt()
-        slp.topMargin = r.top.toInt()
-        slp.width = r.width().toInt()
-        slp.height = r.height().toInt()
-        blurSlot.layoutParams = slp
+        val nl = r.left.toInt(); val nt = r.top.toInt()
+        val nw = r.width().toInt(); val nh = r.height().toInt()
+        // v0.3.3 布局变化检测：尺寸没变就不重设 layoutParams——触摸洪流中每帧
+        // requestLayout 会触发 measure/layout 风暴，吞掉渲染帧（跟手动画缺失嫌疑）
+        if (slp.leftMargin != nl || slp.topMargin != nt || slp.width != nw || slp.height != nh) {
+            slp.leftMargin = nl; slp.topMargin = nt; slp.width = nw; slp.height = nh
+            blurSlot.layoutParams = slp
+        }
         blurSlot.invalidateOutline()
 
         val textInCapsule = progress < 0.5f

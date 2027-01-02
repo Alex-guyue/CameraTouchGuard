@@ -1636,6 +1636,16 @@ class GuardService : Service() {
                     ErrorLog.log("Guard", "面板窗口已挂载（非pull fmt=" + lpW.format +
                         " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
                     iv.expand()
+                    // v0.3.3 展开后 400ms 视图状态快照（定位"面板透明"：视图尺寸/子视图几何）
+                    main.postDelayed({
+                        if (islandView === iv && state == STATE_ENGAGED) {
+                            val slot = iv.blurSlot
+                            ErrorLog.log("Guard", "面板视图快照: view=" + iv.width + "x" + iv.height +
+                                " body=" + (iv.getChildAt(0)?.width ?: -1) + "x" + (iv.getChildAt(0)?.height ?: -1) +
+                                " slot=" + slot.left + "," + slot.top + " " + slot.width + "x" + slot.height +
+                                " visible=" + (slot.visibility == android.view.View.VISIBLE))
+                        }
+                    }, 400)
                 } else {
                     lpIsland = null
                 }
