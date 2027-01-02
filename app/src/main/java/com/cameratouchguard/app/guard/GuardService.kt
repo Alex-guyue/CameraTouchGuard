@@ -1306,22 +1306,30 @@ class GuardService : Service() {
         }
         ErrorLog.log("Guard", "面板窗口已挂载（fmt=" + lp.format + " y=" + lp.y +
             " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
-        // v0.3.3 手势超时兜底（用户日志铁证：面板窗口挂载后 ACTION_UP/CANCEL 被 Flyme
-        // 丢弃——21 个面板窗口全部残留叠加=闪烁/黑矩形/"另一个胶囊"/0 次 engage）：
-        // 1.2s 未收到 UP 也强制 finishPull，面板窗口必然被处理（engage 或收起）
-        main.removeCallbacks(pullTimeoutRun)
-        main.postDelayed(pullTimeoutRun, 1200L)
+        // v0.3.4 看门狗启动（拖动静止 450ms → 结算，不依赖 UP/DOWN）
+        pullLastMoveAt = System.currentTimeMillis()
+        main.removeCallbacks(pullWatchdogRun)
+        main.postDelayed(pullWatchdogRun, 300L)
         pillView?.animate()?.alpha(0f)?.setDuration(180L)?.start()  // v0.3.0 胶囊渐隐（通用 View 动画）
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
 
-    /** v0.3.3 下拉手势超时兜底：UP/CANCEL 丢失时强制结算手势（面板窗口不残留） */
-    private val pullTimeoutRun = Runnable {
-        // v0.3.3 条件=pullPanel!=null（面板窗口在就必须结算）——pillPulling 会被
-        // 新手势的 DOWN 重置，那会导致残留窗口永远逃过兜底
-        if (pullPanel != null) {
-            ErrorLog.log("Guard", "下拉手势超时兜底（1.2s 未收到 UP，Flyme 触摸序列中断）→ 强制结算")
-            finishPull()
+    /** v0.3.4 下拉手势看门狗：判据=拖动静止 450ms（完全不依赖 UP/DOWN 到达）。
+     *  Flyme 实测：面板窗口挂载后 UP/CANCEL 全部丢失、且后续手势挤进同一永不结束的
+     *  触摸序列（真 DOWN 稀少）——固定超时会被 MOVE 重置、DOWN 结算不会触发。
+     *  唯一可靠的"手势结束"信号=MOVE 停止：拖动死了，面板窗口必须结算。 */
+    private var pullLastMoveAt = 0L
+
+    private val pullWatchdogRun = object : Runnable {
+        override fun run() {
+            if (pullPanel == null) return  // 已结算，看门狗自然终止
+            val idle = System.currentTimeMillis() - pullLastMoveAt
+            if (idle > 450L) {
+                ErrorLog.log("Guard", "看门狗：拖动已静止 " + idle + "ms（UP 丢失，触摸序列未结束）→ 强制结算")
+                finishPull()
+            } else {
+                main.postDelayed(this, 300L)
+            }
         }
     }
 
@@ -1329,6 +1337,7 @@ class GuardService : Service() {
     private var pullSampleCount = 0
 
     private fun updatePull(drag: Float) {
+        pullLastMoveAt = System.currentTimeMillis()
         pullProgress = ((drag - 18f * density) / (halfHeightPx * 0.6f)).coerceIn(0f, 0.9f)
         pullPanel?.setPullProgress(pullProgress)
         // v0.3.1 取证：拖动进度采样（定位"13 连败"的 progress 真实值）
@@ -1340,7 +1349,7 @@ class GuardService : Service() {
 
     /** 松手：拉出超过 35% => 正式进入防误触；否则收起动画并恢复胶囊 */
     private fun finishPull() {
-        main.removeCallbacks(pullTimeoutRun)
+        main.removeCallbacks(pullWatchdogRun)
         pillPulling = false
         val panel = pullPanel
         pullPanel = null
@@ -1545,7 +1554,7 @@ class GuardService : Service() {
     }
 
     private fun detachWindows() {
-        main.removeCallbacks(pullTimeoutRun)
+        main.removeCallbacks(pullWatchdogRun)
         sensorMonitor?.stop()
         sensorMonitor = null
         stopRawStream()
