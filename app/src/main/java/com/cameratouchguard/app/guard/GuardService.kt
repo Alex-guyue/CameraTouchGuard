@@ -1299,8 +1299,21 @@ class GuardService : Service() {
         }
         ErrorLog.log("Guard", "面板窗口已挂载（fmt=" + lp.format + " y=" + lp.y +
             " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
+        // v0.3.3 手势超时兜底（用户日志铁证：面板窗口挂载后 ACTION_UP/CANCEL 被 Flyme
+        // 丢弃——21 个面板窗口全部残留叠加=闪烁/黑矩形/"另一个胶囊"/0 次 engage）：
+        // 1.2s 未收到 UP 也强制 finishPull，面板窗口必然被处理（engage 或收起）
+        main.removeCallbacks(pullTimeoutRun)
+        main.postDelayed(pullTimeoutRun, 1200L)
         pillView?.animate()?.alpha(0f)?.setDuration(180L)?.start()  // v0.3.0 胶囊渐隐（通用 View 动画）
         ErrorLog.log("Guard", "流体云下拉手势开始")
+    }
+
+    /** v0.3.3 下拉手势超时兜底：UP/CANCEL 丢失时强制结算手势（面板窗口不残留） */
+    private val pullTimeoutRun = Runnable {
+        if (pillPulling) {
+            ErrorLog.log("Guard", "下拉手势超时兜底（1.2s 未收到 UP，Flyme 触摸序列中断）→ 强制结算")
+            finishPull()
+        }
     }
 
     /** 拖动跟手：面板进度直接映射拖动距离（无插值） */
@@ -1318,6 +1331,7 @@ class GuardService : Service() {
 
     /** 松手：拉出超过 35% => 正式进入防误触；否则收起动画并恢复胶囊 */
     private fun finishPull() {
+        main.removeCallbacks(pullTimeoutRun)
         pillPulling = false
         val panel = pullPanel
         pullPanel = null
@@ -1522,6 +1536,7 @@ class GuardService : Service() {
     }
 
     private fun detachWindows() {
+        main.removeCallbacks(pullTimeoutRun)
         sensorMonitor?.stop()
         sensorMonitor = null
         stopRawStream()
@@ -1618,6 +1633,8 @@ class GuardService : Service() {
                 iv.topGapPx = if (prefs.inverted) 0f else 40f * density
                 if (attachWindow(iv, lpW)) {
                     islandView = iv
+                    ErrorLog.log("Guard", "面板窗口已挂载（非pull fmt=" + lpW.format +
+                        " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
                     iv.expand()
                 } else {
                     lpIsland = null
