@@ -1308,9 +1308,16 @@ class GuardService : Service() {
     }
 
     /** 拖动跟手：面板进度直接映射拖动距离（无插值） */
+    private var pullSampleCount = 0
+
     private fun updatePull(drag: Float) {
         pullProgress = ((drag - 18f * density) / (halfHeightPx * 0.6f)).coerceIn(0f, 0.9f)
         pullPanel?.setPullProgress(pullProgress)
+        // v0.3.1 取证：拖动进度采样（定位"13 连败"的 progress 真实值）
+        pullSampleCount++
+        if (pullSampleCount % 8 == 1) {
+            ErrorLog.log("Guard", "拖动采样: rawY位移=" + drag.toInt() + "px progress=" + pullProgress)
+        }
     }
 
     /** 松手：拉出超过 35% => 正式进入防误触；否则收起动画并恢复胶囊 */
@@ -1320,23 +1327,25 @@ class GuardService : Service() {
         pullPanel = null
         if (panel == null) return
         if (pullProgress >= 0.35f) {
+            ErrorLog.log("Guard", "下拉判定成功（progress=" + pullProgress + "）→ 接管面板")
             engage("流体云下拉手势", panel)
         } else {
-            panel.collapse {
-                if (vdActive) {
-                    main.post {
-                        val act = VDGuardActivity.instance
-                        if (state == STATE_ARMED) act?.collapseHostPanel((230 * density).toInt(), (56 * density).toInt())
-                        else act?.hideHostUi()
-                    }
-                } else {
-                    detachWindow(panel as? View)
+            // v0.3.1 失败收起：立即移除窗口——collapse 动画的 onEnd detach 时序曾致
+            // 面板窗口残留叠加（多窗口交替=高速闪烁）+黑矩形残留
+            ErrorLog.log("Guard", "下拉失败（progress=" + pullProgress + " < 0.35）→ 立即收起")
+            if (vdActive) {
+                main.post {
+                    val act = VDGuardActivity.instance
+                    if (state == STATE_ARMED) act?.collapseHostPanel((230 * density).toInt(), (56 * density).toInt())
+                    else act?.hideHostUi()
                 }
-                // v0.3.0 胶囊生命周期闭环：失败收起后恢复渐隐的胶囊（alpha=0 → 1）
-                if (!vdActive && state == STATE_ARMED) {
-                    pillView?.animate()?.cancel()
-                    pillView?.alpha = 1f
-                }
+            } else {
+                detachWindow(panel as? View)
+            }
+            // 胶囊生命周期闭环：失败收起后恢复渐隐的胶囊（alpha=0 → 1）
+            if (!vdActive && state == STATE_ARMED) {
+                pillView?.animate()?.cancel()
+                pillView?.alpha = 1f
             }
         }
         pullLp = null
