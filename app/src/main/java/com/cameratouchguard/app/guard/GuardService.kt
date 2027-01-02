@@ -1281,7 +1281,7 @@ class GuardService : Service() {
         val manager = wm ?: return
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         // 局部变量承载 lp（类级可变字段不做智能转换，直接传参会是可空类型）
-        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false, opaque = true)
+        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
             .also { it.y = topY }
         pullLp = lp
         val iv = GuardOverlayView(this)
@@ -1299,10 +1299,6 @@ class GuardService : Service() {
         }
         ErrorLog.log("Guard", "面板窗口已挂载（fmt=" + lp.format + " y=" + lp.y +
             " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
-        // v0.2.8o 窗口格式取证（用户多轮透明问题）：确认面板窗口 surface 格式与 opaque 参数
-        ErrorLog.log("Guard", "面板窗口已挂载（" + resources.displayMetrics.widthPixels + "x" +
-            halfHeightPx + " fmt=" + lp.format + " opaque=true " +
-            (if (lp.format == android.graphics.PixelFormat.OPAQUE) "OPAQUE生效" else "非OPAQUE!") + "）")
         pillView?.animate()?.alpha(0f)?.setDuration(180L)?.start()  // v0.3.0 胶囊渐隐（通用 View 动画）
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
@@ -1611,7 +1607,7 @@ class GuardService : Service() {
             pulledPanel.expand()
         } else {
             // 面板窗口本体不带模糊标志：模糊只属于帽区窗口
-            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false, opaque = true)
+            val lpW = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
             lpW.y = topY
             lpIsland = lpW
             try {
