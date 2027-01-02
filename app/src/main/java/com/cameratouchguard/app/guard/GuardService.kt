@@ -1249,9 +1249,10 @@ class GuardService : Service() {
     private val pillTouchListener = View.OnTouchListener { _, e ->
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // v0.3.3 残留结算闭环（用户日志：21 个面板窗口残留叠加的帮凶）：
-                // 上个手势 UP 丢失时面板窗口无人管理，新手势 DOWN 会重置 pillPulling
-                // 使其永远逃过收起——必须在此结算（engage 或收起）
+                // v0.3.5 终极取证：每次 DOWN 全量日志（宿主/位置/状态）——事件流断点一次性看清
+                ErrorLog.log("Guard", "触摸DOWN y=" + e.rawY.toInt() +
+                    " 残留面板=" + (pullPanel != null) + " pulling=" + pillPulling)
+                // v0.3.3 残留结算闭环：上个手势 UP 丢失时面板窗口无人管理，必须在此结算
                 if (pullPanel != null) {
                     ErrorLog.log("Guard", "新手势发现残留面板窗口 → 先结算上个手势")
                     finishPull()
@@ -1269,6 +1270,8 @@ class GuardService : Service() {
                 true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                ErrorLog.log("Guard", "触摸UP/CANCEL action=" + e.actionMasked +
+                    " y=" + e.rawY.toInt() + " pulling=" + pillPulling + " progress=" + pullProgress)
                 pillTouchDownSeen = false
                 if (pillPulling) finishPull()
                 true
@@ -1294,7 +1297,10 @@ class GuardService : Service() {
         val manager = wm ?: return
         val topY = if (prefs.inverted) screenHPx - halfHeightPx else 0
         // 局部变量承载 lp（类级可变字段不做智能转换，直接传参会是可空类型）
-        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = false)
+        // v0.3.5 面板窗口 touchable=true：新手势的 DOWN 必达面板窗口（胶囊窗口的触摸
+        // 序列被 Flyme 杀——面板盖住胶囊后手势 2+ 的 DOWN 落点成谜，这是唯一可靠事件源）。
+        // 生命周期=挂载到结算（成功接管/失败移除），残留期间拦截上半屏可接受。
+        val lp = overlayLp(WindowManager.LayoutParams.MATCH_PARENT, halfHeightPx, touchable = true)
             .also { it.y = topY }
         pullLp = lp
         val iv = GuardOverlayView(this)
@@ -1305,12 +1311,15 @@ class GuardService : Service() {
         // 收回手势形变到胶囊位后与胶囊窗口无缝切换（否则胶囊跳位=旧动画观感）
         iv.topGapPx = if (prefs.inverted) 0f else 40f * density
         if (!attachWindow(iv, lp)) {
+            ErrorLog.log("Guard", "下拉中止：面板窗口挂载失败")
             pullPanel = null
             pullLp = null
             pillPulling = false
             return
         }
+        iv.setOnTouchListener(pillTouchListener)  // v0.3.5 双窗口共享 listener（状态类字段共享）
         ErrorLog.log("Guard", "面板窗口已挂载（fmt=" + lp.format + " y=" + lp.y +
+            " touchable=" + (lp.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE == 0) +
             " 实例=" + Integer.toHexString(System.identityHashCode(iv)) + "）")
         // v0.3.4 看门狗启动（拖动静止 450ms → 结算，不依赖 UP/DOWN）
         pullLastMoveAt = System.currentTimeMillis()
@@ -1358,6 +1367,7 @@ class GuardService : Service() {
 
     /** 松手：拉出超过 35% => 正式进入防误触；否则收起动画并恢复胶囊 */
     private fun finishPull() {
+        ErrorLog.log("Guard", "finishPull入口 panel=" + (pullPanel != null) + " progress=" + pullProgress)
         main.removeCallbacks(pullWatchdogRun)
         pillPulling = false
         val panel = pullPanel
