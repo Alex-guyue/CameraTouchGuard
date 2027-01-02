@@ -1243,6 +1243,13 @@ class GuardService : Service() {
     private val pillTouchListener = View.OnTouchListener { _, e ->
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // v0.3.3 残留结算闭环（用户日志：21 个面板窗口残留叠加的帮凶）：
+                // 上个手势 UP 丢失时面板窗口无人管理，新手势 DOWN 会重置 pillPulling
+                // 使其永远逃过收起——必须在此结算（engage 或收起）
+                if (pullPanel != null) {
+                    ErrorLog.log("Guard", "新手势发现残留面板窗口 → 先结算上个手势")
+                    finishPull()
+                }
                 pillTouchDownSeen = true
                 pillPullStartY = e.rawY
                 pillPulling = false
@@ -1310,7 +1317,9 @@ class GuardService : Service() {
 
     /** v0.3.3 下拉手势超时兜底：UP/CANCEL 丢失时强制结算手势（面板窗口不残留） */
     private val pullTimeoutRun = Runnable {
-        if (pillPulling) {
+        // v0.3.3 条件=pullPanel!=null（面板窗口在就必须结算）——pillPulling 会被
+        // 新手势的 DOWN 重置，那会导致残留窗口永远逃过兜底
+        if (pullPanel != null) {
             ErrorLog.log("Guard", "下拉手势超时兜底（1.2s 未收到 UP，Flyme 触摸序列中断）→ 强制结算")
             finishPull()
         }
