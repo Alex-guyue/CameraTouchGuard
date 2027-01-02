@@ -1310,7 +1310,10 @@ class GuardService : Service() {
         pullLastMoveAt = System.currentTimeMillis()
         main.removeCallbacks(pullWatchdogRun)
         main.postDelayed(pullWatchdogRun, 300L)
-        pillView?.animate()?.alpha(0f)?.setDuration(180L)?.start()  // v0.3.0 胶囊渐隐（通用 View 动画）
+        // v0.3.4 胶囊渐隐已删除——重构前(hideFluid,窗口alpha恒1)触摸正常、重构后
+        // (alpha→0)UP/CANCEL全丢：Flyme 对 alpha=0 视图/窗口丢弃触摸序列=13+21个面板
+        // 窗口残留+0次engage的总根源。胶囊保持 alpha=1；面板窗口后挂载 Z 序更高、
+        // 形变长大时自然遮住胶囊（视觉等效渐隐且触摸序列不被干扰）
         ErrorLog.log("Guard", "流体云下拉手势开始")
     }
 
